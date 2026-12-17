@@ -13,6 +13,7 @@ interface Props {
   visibleTiles?: TileState[];
   aiConfig?: AIProviderConfig;
   aiWarmup?: AIWarmupState;
+  serverUtc?: string;
   activeTab: DockTab;
   targetTimezone: string;
   onChangeTab: (tab: DockTab) => void;
@@ -54,6 +55,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
   visibleTiles = [],
   aiConfig,
   aiWarmup,
+  serverUtc,
   activeTab,
   targetTimezone,
   onChangeTab,
@@ -71,13 +73,17 @@ export const SpeechFeedPanel: React.FC<Props> = ({
   const [chatScope, setChatScope] = useState<string>("ALL");
   const [chatWindowMin, setChatWindowMin] = useState<number>(15);
   const [chatInput, setChatInput] = useState("");
-  const [chatLoading, setChatLoading] = useState(false);
+  const [chatLoadingKey, setChatLoadingKey] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [chatThreads, setChatThreads] = useState<Record<string, AIChatMessage[]>>({});
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [warmupTriggering, setWarmupTriggering] = useState(false);
   const chatStartedAtRef = useRef<number>(0);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const chatThreadKey = `${chatScope}::${chatWindowMin}`;
+  const chatLoading = chatLoadingKey !== null;
+  const chatLoadingForCurrentScope = chatLoadingKey === chatThreadKey;
 
   const isLocalAIProvider =
     aiConfig?.provider === "ollama" || aiConfig?.provider === "lmstudio" || aiConfig?.provider === "llamacpp";
@@ -91,10 +97,17 @@ export const SpeechFeedPanel: React.FC<Props> = ({
     return () => window.clearInterval(id);
   }, [isWarmingUp, chatLoading]);
 
+  // M9: Anchor server-origin started_utc against server_utc so browser clock skew never inflates or freezes elapsed seconds!
+  const serverSkewMs = useMemo(() => {
+    if (!serverUtc) return 0;
+    const sMs = Date.parse(serverUtc);
+    return Number.isNaN(sMs) ? 0 : Date.now() - sMs;
+  }, [serverUtc]);
+
   const warmupElapsedS = (() => {
     if (!isWarmingUp || !aiWarmup?.started_utc) return 0;
     const ms = Date.parse(aiWarmup.started_utc);
-    return Number.isNaN(ms) ? 0 : Math.max(0, Math.floor((nowTick - ms) / 1000));
+    return Number.isNaN(ms) ? 0 : Math.max(0, Math.floor((nowTick - serverSkewMs - ms) / 1000));
   })();
 
   const chatElapsedS = chatLoading && chatStartedAtRef.current > 0
@@ -113,7 +126,6 @@ export const SpeechFeedPanel: React.FC<Props> = ({
     }
   };
 
-  const chatThreadKey = `${chatScope}::${chatWindowMin}`;
   const chatMessages = chatThreads[chatThreadKey] || [];
 
   useEffect(() => {
@@ -141,7 +153,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
     if (!promptOverride) setChatInput("");
     chatStartedAtRef.current = Date.now();
     setNowTick(chatStartedAtRef.current);
-    setChatLoading(true);
+    setChatLoadingKey(activeKey);
     try {
       const res = await api.aiChat({
         question: q,
@@ -167,7 +179,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
     } catch (err: any) {
       setChatError(err?.message || bi(lang, "AI 回覆失敗", "AI request failed"));
     } finally {
-      setChatLoading(false);
+      setChatLoadingKey(null);
     }
   };
 
@@ -649,17 +661,15 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                   <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
                   <div>
                     <div className="font-semibold">
-                      {bi(
-                        lang,
-                        `本機模型預熱中（已進行 ${warmupElapsedS}s）`,
-                        `Warming up local model (${warmupElapsedS}s)`
-                      )}
+                      {aiWarmup?.is_local
+                        ? bi(lang, `本機模型預熱中（已進行 ${warmupElapsedS}s）`, `Warming up local model (${warmupElapsedS}s)`)
+                        : bi(lang, `AI 模型預熱中（已進行 ${warmupElapsedS}s）`, `Warming up AI model (${warmupElapsedS}s)`)}
                     </div>
                     <div className="text-[10.5px] opacity-90">
                       {bi(
                         lang,
-                        "正在把權重載入記憶體，首次載入需時稍長；預熱完成後回覆會即時加速（你仍可先提問，系統會自動銜接）。",
-                        "Loading model weights into memory for the first time; replies become fast once ready (you can still ask now and it will queue seamlessly)."
+                        "正在把權重載入記憶體，首次載入需時稍長；預熱完成後回覆會即時加速（你仍可先發問，模型載入完成後即返回回覆）。",
+                        "Loading model weights into memory for the first time; replies become fast once ready (you can still ask now and the reply will return once loaded)."
                       )}
                     </div>
                   </div>
@@ -711,7 +721,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                 </div>
               ))}
 
-              {chatLoading && (
+              {chatLoadingForCurrentScope && (
                 <div
                   role="status"
                   className="flex items-start gap-2 rounded-md border px-2.5 py-2 text-[11px] leading-relaxed"

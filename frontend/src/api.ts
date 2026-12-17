@@ -96,12 +96,36 @@ export const api = {
   deleteCustomChannel: (cid: string) =>
     req<any>(`/api/channels/custom/${enc(cid)}`, { method: "DELETE" }),
   exportChannels: () => req<{ version: string; channels: any[] }>("/api/channels/export"),
+  exportChannelsText: async (): Promise<string> => {
+    const res = await fetch("/api/channels/export.txt");
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    return await res.text();
+  },
   importChannels: (channels: any[]) =>
     req<{ ok: boolean; imported: number; skipped: number; channel_ids: string[] }>("/api/channels/import", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ channels }),
     }),
+  importChannelsText: (text: string) =>
+    req<{ ok: boolean; imported: number; skipped: number; channel_ids: string[] }>("/api/channels/import_text", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    }),
+  exportFullBackup: () =>
+    req<{ version: string; kind: string; exported_utc: string; channels: any[]; overrides: Record<string, any>; settings: any }>(
+      "/api/backup/export"
+    ),
+  restoreFullBackup: (payload: Record<string, any>) =>
+    req<{ ok: boolean; imported_channels: number; skipped_channels: number; restored_overrides: number; restored_settings: boolean }>(
+      "/api/backup/restore",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    ),
   setSlotCamKind: (cid: string, cam_kind: string) =>
     req<any>(`/api/slots/${enc(cid)}/cam_kind`, {
       method: "POST",

@@ -522,8 +522,10 @@ class FaceLiveAdapter:
             (p for p in _DEFAULT_TASK_CANDIDATES if p.exists()),
             FACE_TASK_PATH,
         )
+        self._resolved_model_path: Path = resolved_path
         self.landmarker = None
         self._pip_landmarker = None
+        self._pip_init_attempted = False
         self._video_mode = False
         if HAS_MEDIAPIPE and resolved_path.exists():
             try:
@@ -550,9 +552,21 @@ class FaceLiveAdapter:
                     self.landmarker = mp_vision.FaceLandmarker.create_from_options(opts_img)
                 except Exception:
                     self.landmarker = None
+
+        self._last_mp_ts_ms: int = 0
+        self._primary_center: tuple[float, float, float] | None = None
+        self.cam_kind_override: str | None = None
+        self._init_state()
+
+    def _ensure_pip_landmarker(self) -> Any:
+        """Lazily create IMAGE-mode PiP corner landmarker only on streams that actually need corner discovery (H2)."""
+        if self._pip_landmarker is not None or self._pip_init_attempted:
+            return self._pip_landmarker
+        self._pip_init_attempted = True
+        if HAS_MEDIAPIPE and self._resolved_model_path.exists():
             try:
                 opts_pip = mp_vision.FaceLandmarkerOptions(
-                    base_options=BaseOptions(model_asset_path=str(resolved_path)),
+                    base_options=BaseOptions(model_asset_path=str(self._resolved_model_path)),
                     running_mode=mp_vision.RunningMode.IMAGE,
                     output_face_blendshapes=True,
                     output_facial_transformation_matrixes=True,
@@ -563,11 +577,7 @@ class FaceLiveAdapter:
                 self._pip_landmarker = mp_vision.FaceLandmarker.create_from_options(opts_pip)
             except Exception:
                 self._pip_landmarker = None
-
-        self._last_mp_ts_ms: int = 0
-        self._primary_center: tuple[float, float, float] | None = None
-        self.cam_kind_override: str | None = None
-        self._init_state()
+        return self._pip_landmarker
 
     def _init_state(self) -> None:
         self._slots: dict[str, PersonFaceSlot] = {}
@@ -645,13 +655,20 @@ class FaceLiveAdapter:
         )
         return oldest
 
-    def _detect_pip_crops(self, bgr: np.ndarray, zones: list[list[float]]) -> list[tuple[Any, int, int, int, int, int]]:
-        """Detect small PiP corner/strip webcam faces using IMAGE-mode landmarker (deduplicated across zones)."""
-        if self._pip_landmarker is None:
+    def _detect_pip_crops(
+        self,
+        bgr: np.ndarray,
+        zones: list[list[float]],
+        existing_centers: list[tuple[float, float]] | None = None,
+        max_new: int = 4,
+    ) -> list[tuple[Any, int, int, int, int, int]]:
+        """Detect small PiP corner/strip webcam faces using lazily-loaded IMAGE-mode landmarker (deduplicated)."""
+        pip_lm = self._ensure_pip_landmarker()
+        if pip_lm is None or max_new <= 0:
             return []
         h, w = bgr.shape[:2]
         hits: list[tuple[Any, int, int, int, int, int]] = []
-        seen_centers: list[tuple[float, float]] = []
+        seen_centers: list[tuple[float, float]] = list(existing_centers or [])
         for roi_norm in zones:
             rx, ry, rw, rh = roi_norm
             x0 = max(0, min(w - 16, int(rx * w)))
@@ -662,7 +679,7 @@ class FaceLiveAdapter:
             rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             try:
-                res = self._pip_landmarker.detect(mp_img)
+                res = pip_lm.detect(mp_img)
             except Exception:
                 continue
             if not res or not res.face_landmarks:
@@ -674,9 +691,24 @@ class FaceLiveAdapter:
                     continue
                 seen_centers.append((cx, cy))
                 hits.append((res, idx, x0, y0, cw, ch))
-                if len(hits) >= 4:
+                if len(hits) >= max_new:
                     return hits
         return hits
+
+    def _build_pip_rois_from_hits(self, hits: list[tuple[Any, int, int, int, int, int]], w: int, h: int) -> list[list[float]]:
+        rois: list[list[float]] = []
+        for dres, didx, dx0, dy0, dcw, dch in hits:
+            dlm = dres.face_landmarks[didx]
+            xs = [(dx0 + p.x * dcw) / w for p in dlm]
+            ys = [(dy0 + p.y * dch) / h for p in dlm]
+            bx0, bx1 = min(xs), max(xs)
+            by0, by1 = min(ys), max(ys)
+            bw, bh = bx1 - bx0, by1 - by0
+            px, py = max(0.06, bw * 1.4), max(0.08, bh * 1.4)
+            rx0, ry0 = max(0.0, bx0 - px), max(0.0, by0 - py * 0.9)
+            rx1, ry1 = min(1.0, bx1 + px), min(1.0, by1 + py * 1.1)
+            rois.append([round(rx0, 3), round(ry0, 3), round(rx1 - rx0, 3), round(ry1 - ry0, 3)])
+        return rois[:4]
 
     def process_frame(self, bgr: np.ndarray, t_s: float, user_webcam_roi: list[float] | None = None) -> dict[str, Any]:
         if self.landmarker is None or bgr is None or bgr.size == 0:
@@ -706,32 +738,34 @@ class FaceLiveAdapter:
 
         # Build unified list of detected face tuples: (mp_res, lm_idx, x0, y0, cw, ch)
         detections: list[tuple[Any, int, int, int, int, int]] = []
+        existing_centers: list[tuple[float, float]] = []
         if res.face_landmarks:
             for idx in range(min(4, len(res.face_landmarks))):
                 detections.append((res, idx, x0, y0, cw, ch))
-            # Full-frame lock succeeded -> clear stale PiP cache if multi-host or big cam found
-            if roi is None and len(detections) >= 1:
+                lm = res.face_landmarks[idx]
+                existing_centers.append((
+                    sum((x0 + p.x * cw) / w for p in lm) / max(1, len(lm)),
+                    sum((y0 + p.y * ch) / h for p in lm) / max(1, len(lm)),
+                ))
+            if roi is None and len(detections) >= 4:
                 self._auto_pip_rois = []
-        elif user_webcam_roi is None and self._pip_landmarker is not None:
-            # PiP Corner Auto-Discovery: trading streams put webcams in 15%-25% corners which shrink below BlazeFace threshold in full 16:9!
+
+        # H2 & L11: Run PiP corner discovery BOTH on 0 full-frame faces AND on partial multi-host hits (< 4)!
+        if user_webcam_roi is None and len(detections) < 4:
+            need_more = 4 - len(detections)
+            pip_hits: list[tuple[Any, int, int, int, int, int]] = []
             if self._auto_pip_rois and (t_s - self._last_pip_scan_s) < 4.5:
-                detections = self._detect_pip_crops(bgr, self._auto_pip_rois)
-            if not detections and (t_s - self._last_pip_scan_s) >= 3.0:
+                pip_hits = self._detect_pip_crops(bgr, self._auto_pip_rois, existing_centers=existing_centers, max_new=need_more)
+                if not pip_hits and not detections:
+                    # L11: Host moved/left cached PiP box -> allow faster full corner rescan (1.5s) instead of waiting 3s
+                    self._auto_pip_rois = []
+            rescan_interval = 1.5 if not detections else 4.5
+            if not pip_hits and (t_s - self._last_pip_scan_s) >= rescan_interval:
                 self._last_pip_scan_s = t_s
-                detections = self._detect_pip_crops(bgr, list(_PIP_SCAN_ZONES))
-                new_rois: list[list[float]] = []
-                for dres, didx, dx0, dy0, dcw, dch in detections:
-                    dlm = dres.face_landmarks[didx]
-                    xs = [(dx0 + p.x * dcw) / w for p in dlm]
-                    ys = [(dy0 + p.y * dch) / h for p in dlm]
-                    bx0, bx1 = min(xs), max(xs)
-                    by0, by1 = min(ys), max(ys)
-                    bw, bh = bx1 - bx0, by1 - by0
-                    px, py = max(0.06, bw * 1.4), max(0.08, bh * 1.4)
-                    rx0, ry0 = max(0.0, bx0 - px), max(0.0, by0 - py * 0.9)
-                    rx1, ry1 = min(1.0, bx1 + px), min(1.0, by1 + py * 1.1)
-                    new_rois.append([round(rx0, 3), round(ry0, 3), round(rx1 - rx0, 3), round(ry1 - ry0, 3)])
-                self._auto_pip_rois = new_rois[:4]
+                pip_hits = self._detect_pip_crops(bgr, list(_PIP_SCAN_ZONES), existing_centers=existing_centers, max_new=need_more)
+                self._auto_pip_rois = self._build_pip_rois_from_hits(pip_hits, w, h)
+            if pip_hits:
+                detections.extend(pip_hits)
 
         if not detections:
             # Inspect manual webcam ROI (if provided) to distinguish static PNG logo vs non-human 2D avatar vs no_cam

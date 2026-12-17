@@ -644,6 +644,146 @@ class TestV3ReviewRegressions(unittest.TestCase):
             finally:
                 s.store.close()
 
+    def test_grok47_fixes_hls_adts_warmup_race_and_error_redaction(self):
+        """Verify Grok 4.7 audit fixes: HLS helper, ADTS header check, error key redaction, lazy PiP, and H3 chat/model-switch race."""
+        from backend.face_live_adapter import FaceLiveAdapter
+        from backend.llm_provider import sanitize_error_text
+        from backend.pyav_ingest import is_hls_stream_url, parse_adts_header
+        import backend.orchestrator as orch_mod
+
+        # M6: HLS URL detection across path/query/variant/ttvnw
+        self.assertTrue(is_hls_stream_url("https://manifest.googlevideo.com/api/manifest/hls_variant/id/abc"))
+        self.assertTrue(is_hls_stream_url("https://video-edge.hls.ttvnw.net/v1/segment"))
+        self.assertTrue(is_hls_stream_url("https://cdn.example.com/live?fmt=index.m3u8"))
+        self.assertFalse(is_hls_stream_url("https://cdn.example.com/replay.mp4"))
+
+        # M5: ADTS header parser (AAC-LC 48kHz stereo: profile=1 -> aot=2, sr=3, ch=2)
+        adts_lc_48k_2ch = bytes([0xFF, 0xF1, (1 << 6) | (3 << 2) | 0, (2 << 6), 0x00, 0x1F, 0xFC])
+        self.assertEqual(parse_adts_header(adts_lc_48k_2ch), (2, 3, 2))
+        self.assertIsNone(parse_adts_header(b"\x00\x00\x00\x01"))
+
+        # M7: Upstream key prefix redaction
+        redacted = sanitize_error_text("Incorrect API key provided: sk-proj-abc123456789 (Bearer tok_99887766)")
+        self.assertNotIn("sk-proj", redacted)
+        self.assertNotIn("tok_99887766", redacted)
+
+        # H2: Lazy PiP landmarker (not built on __init__)
+        fa = FaceLiveAdapter()
+        self.assertIsNone(fa._pip_landmarker)
+        fa.close()
+
+        # H3: In-flight chat on model A finishing after switching to model B must NOT cancel/mark model B ready!
+        with tempfile.TemporaryDirectory() as td:
+            s = self._make_isolated_state(td)
+            s.offline = False
+            orig_global = orch_mod.state
+            orch_mod.state = s
+            try:
+                async def _run_h3():
+                    s.settings.ai = AIProviderConfig(provider="ollama", model="model-a")
+                    started_chat = asyncio.Event()
+                    release_chat = asyncio.Event()
+
+                    async def _slow_chat(q, ctx, cfg, history=None, lang="zh"):
+                        started_chat.set()
+                        await release_chat.wait()
+                        return {"answer": "done", "meta": {"provider": cfg.provider, "model": cfg.model, "latency_ms": 50}}
+
+                    async def _slow_warm(cfg, timeout_s=50.0):
+                        await asyncio.sleep(5.0)
+                        return {"ok": True, "provider": cfg.provider, "model": cfg.model, "latency_ms": 5000}
+
+                    class _FakeReq:
+                        async def json(self):
+                            return {"question": "summary", "window_minutes": 15}
+
+                    with (
+                        mock.patch("backend.orchestrator.ai_desk_chat", side_effect=_slow_chat),
+                        mock.patch("backend.orchestrator.warmup_ai_backend", side_effect=_slow_warm),
+                    ):
+                        chat_task = asyncio.create_task(orch_mod.api_ai_chat(_FakeReq()))
+                        await started_chat.wait()
+                        # Switch settings to model-b while model-a chat is still in flight
+                        s.settings.ai = AIProviderConfig(provider="ollama", model="model-b")
+                        s.sync_ai_warmup_state(auto_start=True)
+                        self.assertEqual(s.ai_warmup["state"], "warming")
+                        self.assertEqual(s.ai_warmup["model"], "model-b")
+                        # Finish slow model-a chat -> model-b warmup MUST remain active!
+                        release_chat.set()
+                        await chat_task
+                        self.assertEqual(s.ai_warmup["state"], "warming")
+                        self.assertEqual(s.ai_warmup["model"], "model-b")
+                        self.assertIsNotNone(s._ai_warmup_task)
+                        self.assertFalse(s._ai_warmup_task.done())
+                        s._ai_warmup_task.cancel()
+
+                asyncio.run(_run_h3())
+            finally:
+                orch_mod.state = orig_global
+                s.store.close()
+
+    def test_plain_text_import_and_full_workspace_backup_restore(self):
+        """Plain-text/CSV/URL bulk import, .txt export, and sanitized full workspace backup/restore."""
+        import backend.orchestrator as orch_mod
+        raw_txt = """
+        # Example channels list
+        https://www.youtube.com/@ExampleDeskA/live
+        Desk Beta | https://www.twitch.tv/example_beta | ES | zh
+        Desk Gamma, https://kick.com/example_gamma, XAUUSD, en
+        """
+        parsed = orch_mod.parse_channels_text(raw_txt)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[0]["platform"], "youtube")
+        self.assertEqual(parsed[0]["name"], "ExampleDeskA")
+        self.assertEqual(parsed[1]["platform"], "twitch")
+        self.assertEqual(parsed[1]["default_instruments"], ["ES"])
+        self.assertEqual(parsed[1]["language"], "zh")
+        self.assertEqual(parsed[2]["platform"], "kick")
+        self.assertEqual(parsed[2]["default_instruments"], ["XAUUSD"])
+
+        with tempfile.TemporaryDirectory() as td:
+            s = self._make_isolated_state(td)
+            orig_global = orch_mod.state
+            orch_mod.state = s
+            try:
+                class _FakeReq:
+                    def __init__(self, body):
+                        self._body = body
+                    async def json(self):
+                        return self._body
+
+                async def _run_backup():
+                    s.settings.ai = AIProviderConfig(provider="openai", model="gpt-4o-mini", api_key="sk-local-secret-9999")
+                    s.settings = s.store.save_settings(s.settings)
+                    imp = await orch_mod.api_import_channels_text(_FakeReq({"text": raw_txt}))
+                    self.assertEqual(imp["imported"], 3)
+                    # Duplicate import must skip all 3
+                    imp2 = await orch_mod.api_import_channels_text(_FakeReq({"text": raw_txt}))
+                    self.assertEqual(imp2["imported"], 0)
+                    self.assertEqual(imp2["skipped"], 3)
+
+                    txt_resp = await orch_mod.api_export_channels_txt()
+                    txt_body = txt_resp.body.decode("utf-8")
+                    self.assertIn("Desk Beta | https://www.twitch.tv/example_beta | ES | zh", txt_body)
+
+                    # Full backup MUST strip plaintext API keys!
+                    bak = await orch_mod.api_export_full_backup()
+                    self.assertEqual(bak["kind"], "proppulse_workspace_backup")
+                    self.assertEqual(len(bak["channels"]), 3)
+                    self.assertEqual(bak["settings"]["ai"]["api_key"], "")
+                    self.assertFalse(bak["settings"]["ai"]["has_api_key"])
+
+                    # Restore preserves existing local API key when backup key is empty!
+                    res = await orch_mod.api_restore_full_backup(_FakeReq(bak))
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(res["restored_settings"])
+                    self.assertEqual(s.settings.ai.api_key, "sk-local-secret-9999")
+
+                asyncio.run(_run_backup())
+            finally:
+                orch_mod.state = orig_global
+                s.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

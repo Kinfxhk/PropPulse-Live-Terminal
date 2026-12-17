@@ -148,6 +148,8 @@ export default function App() {
   const [quickLang, setQuickLang] = useState<"en" | "zh">("en");
   const [quickInst, setQuickInst] = useState("NQ");
   const [quickBusy, setQuickBusy] = useState(false);
+  const [quickPasteOpen, setQuickPasteOpen] = useState(false);
+  const [quickPasteText, setQuickPasteText] = useState("");
   const quickImportRef = useRef<HTMLInputElement | null>(null);
 
   // Standby Schedule Table filters
@@ -410,18 +412,44 @@ export default function App() {
     }
   };
 
-  const handleQuickImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleQuickImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text());
-      const list = Array.isArray(parsed) ? parsed : parsed?.channels;
-      if (!Array.isArray(list)) throw new Error("Invalid JSON");
-      await api.importChannels(list);
+      const raw = await file.text();
+      const trimmed = raw.trim();
+      const looksJson = file.name.toLowerCase().endsWith(".json") || trimmed.startsWith("{") || trimmed.startsWith("[");
+      if (looksJson) {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && !Array.isArray(parsed) && (parsed.kind === "proppulse_workspace_backup" || parsed.settings || parsed.overrides)) {
+          await api.restoreFullBackup(parsed);
+        } else {
+          const list = Array.isArray(parsed) ? parsed : parsed?.channels;
+          if (!Array.isArray(list)) throw new Error("Invalid JSON");
+          await api.importChannels(list);
+        }
+      } else {
+        await api.importChannelsText(raw);
+      }
     } catch (err: any) {
-      notifyError(`${bi(lang, "匯入 JSON 失敗：", "Import JSON failed: ")}${err?.message || "Invalid JSON"}`);
+      notifyError(`${bi(lang, "匯入檔案失敗：", "Import file failed: ")}${err?.message || "Invalid file"}`);
     } finally {
       if (quickImportRef.current) quickImportRef.current.value = "";
+    }
+  };
+
+  const handleQuickPasteImport = async () => {
+    const txt = quickPasteText.trim();
+    if (!txt || quickBusy) return;
+    setQuickBusy(true);
+    try {
+      await api.importChannelsText(txt);
+      setQuickPasteText("");
+      setQuickPasteOpen(false);
+    } catch (err: any) {
+      notifyError(`${bi(lang, "批量匯入連結失敗：", "Bulk paste import failed: ")}${err?.message || "Invalid URLs"}`);
+    } finally {
+      setQuickBusy(false);
     }
   };
 
@@ -687,13 +715,22 @@ export default function App() {
                       <input
                         ref={quickImportRef}
                         type="file"
-                        accept=".json,application/json"
-                        onChange={handleQuickImportJson}
+                        accept=".txt,.csv,.json,text/plain,application/json"
+                        onChange={handleQuickImportFile}
                         className="hidden"
                       />
                       <button type="button" onClick={() => quickImportRef.current?.click()} className="pp-btn">
                         <Upload className="h-3.5 w-3.5" />
-                        {bi(lang, "批量匯入頻道 JSON", "Import Channels JSON")}
+                        {bi(lang, "匯入文字檔 / JSON 備份", "Import .txt / .json Backup")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setQuickPasteOpen((v) => !v)}
+                        aria-pressed={quickPasteOpen}
+                        className="pp-btn"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        {bi(lang, "貼上多行連結", "Paste Multiple URLs")}
                       </button>
                       <button
                         type="button"
@@ -705,9 +742,34 @@ export default function App() {
                       </button>
                     </div>
                     <span className="text-[11px]" style={{ color: "var(--muted)" }}>
-                      {bi(lang, "範例格式見 data/channels.example.json", "Template: data/channels.example.json")}
+                      {bi(lang, "支援每行一條網址的 .txt 或完整備份 .json", "Supports 1-URL-per-line .txt or workspace backup .json")}
                     </span>
                   </div>
+                  {quickPasteOpen && (
+                    <div className="space-y-2 rounded-md border p-2.5" style={{ background: "var(--bg)", borderColor: "var(--line)" }}>
+                      <textarea
+                        rows={4}
+                        value={quickPasteText}
+                        onChange={(e) => setQuickPasteText(e.target.value)}
+                        placeholder={bi(
+                          lang,
+                          "直接貼上多行直播網址（支援「名稱 | 網址 | 品種」或純網址）：\nhttps://www.youtube.com/@ChannelA/live\nDesk B | https://www.twitch.tv/channel_b | NQ",
+                          "Paste multiple livestream URLs (one per line, or 'Name | URL | Instrument'):\nhttps://www.youtube.com/@ChannelA/live\nDesk B | https://www.twitch.tv/channel_b | NQ"
+                        )}
+                        className="pp-input pp-mono w-full px-2.5 py-1.5 text-xs"
+                      />
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          disabled={quickBusy || !quickPasteText.trim()}
+                          onClick={handleQuickPasteImport}
+                          className="pp-btn pp-btn-solid px-3"
+                        >
+                          {quickBusy ? bi(lang, "匯入中…", "Importing…") : bi(lang, "一次匯入全部連結", "Import All Links")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (
@@ -1032,6 +1094,7 @@ export default function App() {
             visibleTiles={snapshot.visible_tiles}
             aiConfig={s.ai}
             aiWarmup={snapshot.ai_warmup}
+            serverUtc={snapshot.server_utc}
             activeTab={dockTab}
             targetTimezone={s.target_timezone}
             onChangeTab={setDockTab}
@@ -1072,6 +1135,7 @@ export default function App() {
           initialTab={settingsTab}
           settings={s}
           aiWarmup={snapshot.ai_warmup}
+          serverUtc={snapshot.server_utc}
           allChannels={snapshot.all_channels_summary}
           demoActive={snapshot.demo_active}
           onClose={() => setSettingsOpen(false)}

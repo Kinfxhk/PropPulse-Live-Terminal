@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import struct
 import tempfile
@@ -51,6 +52,8 @@ from backend.llm_provider import (
     resolve_effective_base_url,
     resolve_effective_model,
     sanitize_ai_config_dict,
+    sanitize_error_text,
+    unload_ollama_model,
     warmup_ai_backend,
 )
 from backend.models_schema import (
@@ -1707,11 +1710,19 @@ class AppState:
 
     def sync_ai_warmup_state(self, *, auto_start: bool = False) -> dict[str, Any]:
         cfg = self.settings.ai
+        old_key = self._ai_warmup_key
         new_key = self._ai_target_key(cfg)
-        if new_key != self._ai_warmup_key:
+        if new_key != old_key:
             if self._ai_warmup_task and not self._ai_warmup_task.done():
                 self._ai_warmup_task.cancel()
             self._ai_warmup_task = None
+            # M7: Unload previously warmed Ollama model so old weights do not stay pinned in RAM!
+            if old_key[0] == "ollama" and old_key[2] and not self.offline:
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(unload_ollama_model(old_key[1], old_key[2]))
+                except RuntimeError:
+                    pass
             self._ai_warmup_key = new_key
             self.ai_warmup = self._make_idle_warmup(cfg)
         if auto_start and not self.offline and cfg.provider in LOCAL_WARMUP_PROVIDERS:
@@ -1793,7 +1804,7 @@ class AppState:
                     "started_utc": self.ai_warmup.get("started_utc"),
                     "ready_utc": None,
                     "latency_ms": None,
-                    "error": str(exc)[:220],
+                    "error": sanitize_error_text(str(exc), max_len=140) or "warmup_failed",
                     "is_local": target_cfg.provider in LOCAL_WARMUP_PROVIDERS,
                 }
             finally:
@@ -2321,8 +2332,10 @@ async def api_ai_chat(request: Request):
     history = body.get("history") if isinstance(body.get("history"), list) else []
     lang = str(body.get("lang") or state.settings.ui_language or "zh")
     ctx = state.build_ai_desk_context(channel_id=channel_id, window_minutes=window_minutes)
+    # H3: Capture AI config BEFORE await so a mid-flight model switch is never falsely marked ready!
+    req_ai_cfg = state.settings.ai.model_copy(deep=True)
     try:
-        res = await ai_desk_chat(question, ctx, state.settings.ai, history=history, lang=lang)
+        res = await ai_desk_chat(question, ctx, req_ai_cfg, history=history, lang=lang)
         res["context_stats"] = {
             "scope_label": ctx["scope_label"],
             "window_minutes": ctx["window_minutes"],
@@ -2332,11 +2345,11 @@ async def api_ai_chat(request: Request):
             "predictions_count": len(ctx["predictions"]),
         }
         if not res.get("offline_fallback"):
-            state.mark_ai_ready(state.settings.ai, latency_ms=(res.get("meta") or {}).get("latency_ms"))
+            state.mark_ai_ready(req_ai_cfg, latency_ms=(res.get("meta") or {}).get("latency_ms"))
             await state.broadcast_state()
         return res
     except Exception as exc:
-        raise HTTPException(502, f"AI backend error: {str(exc)[:280]}")
+        raise HTTPException(502, f"AI backend error: {sanitize_error_text(str(exc), max_len=240)}")
 
 
 @app.post("/api/slots/{channel_id}/vlm_inspect")
@@ -2617,6 +2630,103 @@ async def api_set_slot_cam_kind(channel_id: str, request: Request):
     return {"ok": True, "cam_kind": tile.cam_kind, "cam_kind_override": tile.cam_kind_override}
 
 
+def _infer_platform_and_name(url: str) -> tuple[str, str]:
+    """Infer platform (`youtube`/`twitch`/`kick`/`custom`) and clean default channel name from a stream URL."""
+    parsed = urlparse(url.strip())
+    host = (parsed.netloc or "").lower()
+    path_parts = [p for p in (parsed.path or "").split("/") if p]
+    if "youtube.com" in host or "youtu.be" in host:
+        plat = "youtube"
+        name = ""
+        for p in path_parts:
+            if p.startswith("@"):
+                name = p[1:]
+                break
+        if not name and path_parts:
+            name = path_parts[-1] if path_parts[-1].lower() not in ("live", "watch", "streams") else (path_parts[-2] if len(path_parts) >= 2 else "YouTube Live")
+        if not name or name.lower() == "watch":
+            qs = dict(kv.split("=", 1) for kv in (parsed.query or "").split("&") if "=" in kv)
+            name = f"YouTube ({qs.get('v', 'Live')[:11]})"
+        return plat, name[:48]
+    if "twitch.tv" in host:
+        slug = path_parts[0] if path_parts else "Twitch Live"
+        return "twitch", slug[:48]
+    if "kick.com" in host:
+        slug = path_parts[0] if path_parts else "Kick Live"
+        return "kick", slug[:48]
+    fallback = (path_parts[-1] if path_parts else host) or "Custom Stream"
+    return "custom", fallback[:48]
+
+
+def parse_channels_text(raw_text: str) -> list[dict[str, Any]]:
+    """
+    Parse plain-text / CSV / multi-line pasted livestream links into CustomChannelCreate payloads.
+    Supported line formats (ignoring blank lines & `#` comments):
+      - `https://www.youtube.com/@Handle/live`
+      - `Desk Name | https://www.twitch.tv/handle`
+      - `Desk Name | https://www.youtube.com/watch?v=... | NQ`
+      - `Desk Name, https://kick.com/handle, ES, en`
+    """
+    out: list[dict[str, Any]] = []
+    for raw_line in (raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        # Support `|`, `\t`, or `,` delimiters (never split inside URLs!)
+        parts: list[str]
+        if "|" in line:
+            parts = [p.strip() for p in line.split("|")]
+        elif "\t" in line:
+            parts = [p.strip() for p in line.split("\t")]
+        elif "," in line and ("http://" in line or "https://" in line):
+            parts = [p.strip() for p in line.split(",")]
+        else:
+            parts = [line]
+
+        url_idx = next((i for i, p in enumerate(parts) if p.lower().startswith(("http://", "https://"))), -1)
+        if url_idx < 0:
+            # Also try extracting bare URL embedded in a text line (e.g. "My Desk https://...")
+            m = re.search(r"https?://\S+", line)
+            if not m:
+                continue
+            url = m.group(0).rstrip(".,;)")
+            prefix = line[: m.start()].strip(" -:|,")
+            plat, inferred = _infer_platform_and_name(url)
+            out.append({
+                "name": prefix[:48] or inferred,
+                "url": url,
+                "platform": plat,
+                "language": "en",
+                "default_instruments": ["NQ"],
+            })
+            continue
+
+        url = parts[url_idx].strip()
+        plat, inferred = _infer_platform_and_name(url)
+        name = (parts[0] if url_idx > 0 and parts[0] else inferred)[:48]
+        inst = "NQ"
+        lang = "en"
+        for extra in parts[url_idx + 1 :]:
+            tok = extra.strip()
+            if not tok:
+                continue
+            low = tok.lower()
+            if low in ("en", "zh", "zh-tw", "zh-hk"):
+                lang = "zh" if low.startswith("zh") else "en"
+            elif low in ("youtube", "twitch", "kick", "custom"):
+                plat = low
+            elif len(tok) <= 10 and tok.replace("/", "").isalnum():
+                inst = tok.upper()
+        out.append({
+            "name": name,
+            "url": url,
+            "platform": plat,
+            "language": lang,
+            "default_instruments": [inst],
+        })
+    return out
+
+
 @app.get("/api/channels/export")
 async def api_export_channels():
     """Export user's custom channels as clean portable JSON for sharing/backup."""
@@ -2633,7 +2743,148 @@ async def api_export_channels():
             "prop_firms": ch.get("prop_firms") or [],
             "default_instruments": ch.get("default_instruments") or ["NQ"],
         })
-    return {"version": "2.5", "channels": items}
+    return {"version": "3.1", "channels": items}
+
+
+@app.get("/api/channels/export.txt")
+async def api_export_channels_txt():
+    """Export user's custom channels as clean human-readable plain text (`Name | URL | Instrument`)."""
+    lines = [
+        f"# PropPulse Live Terminal — Channels List Backup ({utc_now_iso()[:10]})",
+        "# Format: Name | URL | Instrument | Language",
+    ]
+    for ch in state.store.list_custom_channels():
+        mirrors = ch.get("mirrors") or []
+        m0 = mirrors[0] if mirrors else {}
+        url = (m0.get("url") or m0.get("channel_url") or "").strip()
+        if not url:
+            continue
+        name = str(ch.get("name") or "").replace("|", " ").strip()
+        inst = ((ch.get("default_instruments") or ["NQ"])[0] or "NQ").strip()
+        lang = str(ch.get("language") or "en").strip()
+        lines.append(f"{name} | {url} | {inst} | {lang}")
+    return Response(
+        content="\n".join(lines) + "\n",
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="proppulse-channels-{utc_now_iso()[:10]}.txt"'},
+    )
+
+
+@app.post("/api/channels/import_text")
+async def api_import_channels_text(request: Request):
+    """Bulk-import channels from plain text (.txt / .csv / multi-line pasted URLs)."""
+    body = await request.json()
+    raw_text = str(body.get("text") or "")
+    parsed_items = parse_channels_text(raw_text)
+    if not parsed_items:
+        raise HTTPException(400, "No valid http/https livestream URLs found in text")
+    added = []
+    skipped = 0
+    existing_urls = {
+        (m.get("url") or m.get("channel_url") or "").strip().lower()
+        for ch in state.store.list_custom_channels()
+        for m in (ch.get("mirrors") or [])
+    }
+    for item in parsed_items[:60]:
+        try:
+            req = CustomChannelCreate(**item)
+        except Exception:
+            skipped += 1
+            continue
+        if req.url.strip().lower() in existing_urls:
+            skipped += 1
+            continue
+        existing_urls.add(req.url.strip().lower())
+        ch = await api_add_custom_channel(req)
+        added.append(ch["id"])
+    return {"ok": True, "imported": len(added), "skipped": skipped, "channel_ids": added}
+
+
+@app.get("/api/backup/export")
+async def api_export_full_backup():
+    """Export complete portable workspace backup (channels + pin/ROI overrides + sanitized settings; NEVER exports API keys!)."""
+    ch_payload = await api_export_channels()
+    sanitized = state.sanitized_settings_dict()
+    if isinstance(sanitized.get("ai"), dict):
+        sanitized["ai"]["api_key"] = ""
+        sanitized["ai"]["has_api_key"] = False
+    return {
+        "version": "3.1",
+        "kind": "proppulse_workspace_backup",
+        "exported_utc": utc_now_iso(),
+        "channels": ch_payload["channels"],
+        "overrides": state.store.get_channel_overrides(),
+        "settings": sanitized,
+    }
+
+
+@app.post("/api/backup/restore")
+async def api_restore_full_backup(request: Request):
+    """Restore workspace backup JSON (channels + pin/ROI overrides + non-secret settings; preserves local API key)."""
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid backup JSON object")
+    imported_channels = 0
+    skipped_channels = 0
+    raw_channels = body.get("channels")
+    if isinstance(raw_channels, list) and raw_channels:
+        existing_urls = {
+            (m.get("url") or m.get("channel_url") or "").strip().lower()
+            for ch in state.store.list_custom_channels()
+            for m in (ch.get("mirrors") or [])
+        }
+        for item in raw_channels[:60]:
+            try:
+                req = CustomChannelCreate(**item)
+            except Exception:
+                skipped_channels += 1
+                continue
+            if req.url.strip().lower() in existing_urls:
+                skipped_channels += 1
+                continue
+            existing_urls.add(req.url.strip().lower())
+            await api_add_custom_channel(req)
+            imported_channels += 1
+
+    restored_overrides = 0
+    raw_overrides = body.get("overrides")
+    if isinstance(raw_overrides, dict):
+        for cid, ov in raw_overrides.items():
+            if not isinstance(ov, dict):
+                continue
+            state._upsert_override(
+                str(cid),
+                pinned=ov.get("pinned"),
+                enabled=ov.get("enabled"),
+                webcam_roi=ov.get("webcam_roi"),
+                dom_roi=ov.get("dom_roi"),
+            )
+            restored_overrides += 1
+
+    restored_settings = False
+    raw_settings = body.get("settings")
+    if isinstance(raw_settings, dict):
+        merged = {**state.settings.model_dump(), **raw_settings}
+        if isinstance(raw_settings.get("ai"), dict):
+            ai_merged = {**state.settings.ai.model_dump(), **raw_settings["ai"]}
+            # Always keep local secret key if backup had blank/masked key
+            if not ai_merged.get("api_key") or is_masked_api_key(ai_merged.get("api_key")):
+                ai_merged["api_key"] = state.settings.ai.api_key if ai_merged.get("provider") == state.settings.ai.provider else ""
+            merged["ai"] = ai_merged
+        new_s = UserSettings(**merged)
+        state.settings = state.store.save_settings(new_s)
+        state.sync_ai_warmup_state(auto_start=True)
+        restored_settings = True
+
+    await state.sync_workers_to_visible()
+    await state.broadcast_state()
+    return {
+        "ok": True,
+        "imported_channels": imported_channels,
+        "skipped_channels": skipped_channels,
+        "restored_overrides": restored_overrides,
+        "restored_settings": restored_settings,
+    }
 
 
 @app.post("/api/channels/import")

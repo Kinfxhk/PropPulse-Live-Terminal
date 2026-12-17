@@ -79,6 +79,16 @@ def provider_supports_vision(cfg: AIProviderConfig) -> tuple[bool, str]:
 _MASK_TOKEN = "••••"
 
 
+def sanitize_error_text(text: str | None, max_len: int = 180) -> str:
+    """Strip any echoed API key prefixes or Bearer tokens from upstream error messages (M7)."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]+", r"\1[REDACTED]", s)
+    s = re.sub(r"\b(?:sk|pk|rk|api|xai|gsk|AIza)[A-Za-z0-9._\-]{4,}\b", "[REDACTED_KEY]", s)
+    return s[:max_len]
+
+
 def mask_api_key(key: str | None) -> str:
     """Return a masked representation (`sk-••••1234`) safe for UI display & API responses."""
     raw = (key or "").strip()
@@ -353,6 +363,14 @@ async def _run_local_cli(
             except Exception:
                 pass
             raise TimeoutError(f"CLI '{cfg.cli_tool}' timed out after {int(timeout_s)}s")
+        except BaseException:
+            # M8: Ensure CancelledError on settings/model switch also terminates the spawned CLI cleanly!
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            raise
 
         out_text = (stdout_b or b"").decode("utf-8", errors="replace").strip()
         err_text = (stderr_b or b"").decode("utf-8", errors="replace").strip()
@@ -381,12 +399,31 @@ async def _run_local_cli(
 # ---------------------------------------------------------------------------
 # Lightweight Local Model Warmup (Preload weights into RAM/VRAM with clear status)
 # ---------------------------------------------------------------------------
+async def unload_ollama_model(base_url: str, model: str) -> None:
+    """Best-effort unload of a previous Ollama model (`keep_alive: 0`) on model switch so RAM is freed (M7)."""
+    mdl = (model or "").strip()
+    if not mdl:
+        return
+    root = (base_url or DEFAULT_BASE_URLS["ollama"]).strip().rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3]
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            await client.post(
+                f"{root.rstrip('/')}/api/generate",
+                json={"model": mdl, "prompt": "", "stream": False, "keep_alive": 0},
+            )
+    except Exception:
+        pass
+
+
 async def warmup_ai_backend(cfg: AIProviderConfig, *, timeout_s: float = 45.0) -> dict[str, Any]:
     """
     Preload a configured AI model so the first Live Desk AI Chat reply does not stall unexpectedly.
-    - Ollama: uses native zero-token `/api/chat` preload (`messages: []`, `keep_alive: "15m"`).
+    - Ollama: uses `/api/generate` with empty prompt + `keep_alive: "15m"` (universally supported across Ollama versions).
     - LM Studio / llama.cpp: runs a minimal 4-token completion to force weights resident in memory.
     - Cloud / CLI (only when explicitly triggered by user): minimal ping via `ai_chat_complete`.
+    Never includes raw upstream error bodies (which may echo API key prefixes) in raised exceptions (M7).
     """
     if cfg.provider == "disabled":
         return {"ok": False, "skipped": True, "provider": "disabled", "model": "", "latency_ms": 0}
@@ -400,14 +437,14 @@ async def warmup_ai_backend(cfg: AIProviderConfig, *, timeout_s: float = 45.0) -
         target_model = model or "qwen2.5:7b"
         payload = {
             "model": target_model,
-            "messages": [],
+            "prompt": "",
             "stream": False,
             "keep_alive": "15m",
         }
         async with httpx.AsyncClient(timeout=timeout_s) as client:
-            r = await client.post(f"{root.rstrip('/')}/api/chat", json=payload)
+            r = await client.post(f"{root.rstrip('/')}/api/generate", json=payload)
             if r.status_code != 200:
-                raise RuntimeError(f"Ollama warmup HTTP {r.status_code}: {r.text[:220]}")
+                raise RuntimeError(f"Ollama warmup failed (HTTP {r.status_code})")
         return {
             "ok": True,
             "provider": "ollama",
@@ -433,7 +470,7 @@ async def warmup_ai_backend(cfg: AIProviderConfig, *, timeout_s: float = 45.0) -
         async with httpx.AsyncClient(timeout=timeout_s) as client:
             r = await client.post(f"{base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
             if r.status_code != 200:
-                raise RuntimeError(f"{cfg.provider} warmup HTTP {r.status_code}: {r.text[:220]}")
+                raise RuntimeError(f"{cfg.provider} warmup failed (HTTP {r.status_code})")
         return {
             "ok": True,
             "provider": cfg.provider,
@@ -441,12 +478,15 @@ async def warmup_ai_backend(cfg: AIProviderConfig, *, timeout_s: float = 45.0) -
             "latency_ms": int((time.monotonic() - t0) * 1000),
         }
 
-    # Explicit manual warmup for cloud/CLI backends
-    _, meta = await ai_chat_complete(
-        [{"role": "user", "content": "Reply OK"}],
-        cfg,
-        timeout_s=min(timeout_s, 25.0),
-    )
+    # Explicit manual warmup for cloud/CLI backends (sanitize errors so upstream key prefixes never leak!)
+    try:
+        _, meta = await ai_chat_complete(
+            [{"role": "user", "content": "Reply OK"}],
+            cfg,
+            timeout_s=min(timeout_s, 25.0),
+        )
+    except Exception as exc:
+        raise RuntimeError(sanitize_error_text(str(exc), max_len=140) or f"{cfg.provider} warmup failed") from None
     return {
         "ok": True,
         "provider": meta.get("provider") or cfg.provider,
@@ -475,7 +515,7 @@ async def ai_chat_complete(
             role = (m.get("role") or "user").upper()
             lines.append(f"[{role}]\n{m.get('content', '')}")
         prompt_text = "\n\n".join(lines)
-        return await _run_local_cli(cfg, prompt_text, image_bytes=image_bytes, timeout_s=max(timeout_s, 45.0))
+        return await _run_local_cli(cfg, prompt_text, image_bytes=image_bytes, timeout_s=timeout_s)
 
     base_url = resolve_effective_base_url(cfg)
     model = resolve_effective_model(cfg, for_vision=bool(image_bytes))

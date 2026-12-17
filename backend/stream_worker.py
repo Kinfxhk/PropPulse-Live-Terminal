@@ -47,7 +47,7 @@ if str(ROOT) not in sys.path:
 from backend.action_order_detector import ActionOrderDetector
 from backend.face_live_adapter import FaceLiveAdapter
 from backend.platform_hw import detect_ffmpeg_bin, detect_ffmpeg_hwaccel_flags, detect_ytdlp_bin
-from backend.pyav_ingest import run_pyav_single_ingest
+from backend.pyav_ingest import is_hls_stream_url, run_pyav_single_ingest
 from backend.vad_audio import AUDIO_SR, SileroAudioSegmenter
 
 CV_W, CV_H = 480, 270
@@ -548,24 +548,27 @@ class StreamWorker:
             # PRIMARY ENGINE (Phase 2): Single-Connection PyAV Zero-Reencode Demuxer!
             use_pyav = os.environ.get("PROPPULSE_DISABLE_PYAV") != "1"
             if use_pyav:
-                handled, pyav_frames, reason = run_pyav_single_ingest(
-                    v_url=v_url,
-                    a_url=a_url,
-                    http_headers=http_hdrs,
-                    is_local_file=is_local_file,
-                    is_live=is_live,
-                    orchestrator_url=self.orchestrator_url,
-                    channel_id=self.channel_id,
-                    auth_headers=self._auth_hdrs,
-                    stop_event=self.stop_event,
-                    resync_live_event=self.resync_live_event,
-                    get_analysis_mode=lambda: self.analysis_mode,
-                    get_cv_fps=lambda: self.cv_fps,
-                    is_ad_break=lambda: self._ad_break,
-                    on_video_frame=lambda bgr, pts_ms, m_s: self._handle_decoded_video_frame(bgr, pts_ms, m_s, is_local_file),
-                    on_audio_pcm=self._handle_audio_pcm_chunk,
-                    on_engine_ready=lambda eng: setattr(self, "_ingest_engine", eng),
-                )
+                try:
+                    handled, pyav_frames, reason = run_pyav_single_ingest(
+                        v_url=v_url,
+                        a_url=a_url,
+                        http_headers=http_hdrs,
+                        is_local_file=is_local_file,
+                        is_live=is_live,
+                        orchestrator_url=self.orchestrator_url,
+                        channel_id=self.channel_id,
+                        auth_headers=self._auth_hdrs,
+                        stop_event=self.stop_event,
+                        resync_live_event=self.resync_live_event,
+                        get_analysis_mode=lambda: self.analysis_mode,
+                        get_cv_fps=lambda: self.cv_fps,
+                        is_ad_break=lambda: self._ad_break,
+                        on_video_frame=lambda bgr, pts_ms, m_s: self._handle_decoded_video_frame(bgr, pts_ms, m_s, is_local_file),
+                        on_audio_pcm=self._handle_audio_pcm_chunk,
+                        on_engine_ready=lambda eng: setattr(self, "_ingest_engine", eng),
+                    )
+                except Exception as exc:
+                    handled, pyav_frames, reason = (False, 0, f"pyav_exception:{str(exc)[:100]}")
                 if handled:
                     if pyav_frames == 0 and not self.stop_event.is_set():
                         emit({"type": "worker_status", "running": False, "error": f"pyav produced 0 frames ({reason})"})
@@ -607,12 +610,10 @@ class StreamWorker:
                     "-rw_timeout", "8000000",
                     "-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
                 ])
-                t_low = target_url.lower()
-                is_hls = (".m3u8" in t_low) or ("hls_playlist" in t_low) or ("playlist.ttvnw.net" in t_low)
-                if not is_hls:
-                    flags.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
-                if ".m3u8" in urlparse(target_url).path.lower():
+                if is_hls_stream_url(target_url):
                     flags.extend(["-live_start_index", "-2"])
+                else:
+                    flags.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
             else:
                 flags.extend(["-re"])
             if not is_local_file:

@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
-import { CheckCircle2, Cpu, Download, Flame, Loader2, Pin, Plus, RefreshCw, RotateCcw, Settings, Sparkles, Terminal, Trash2, Upload, X } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Archive, CheckCircle2, ClipboardPaste, Cpu, FileText, Flame, Loader2, Pin, Plus, RefreshCw, RotateCcw, Settings, Sparkles, Terminal, Trash2, Upload, X } from "lucide-react";
 import { api, fmtCountdown, fmtSubs } from "../api";
 import { bi, type UILang } from "../i18n";
 import type { AIDiscoveryResult, AIProviderConfig, AIProviderKind, AIWarmupState, CLIToolKind, ChannelSummary, UserSettings } from "../types";
@@ -11,6 +11,7 @@ interface Props {
   initialTab?: SettingsTab;
   settings: UserSettings;
   aiWarmup?: AIWarmupState;
+  serverUtc?: string;
   allChannels: ChannelSummary[];
   demoActive?: boolean;
   onClose: () => void;
@@ -71,6 +72,7 @@ export const SettingsDrawer: React.FC<Props> = ({
   initialTab = "system",
   settings,
   aiWarmup,
+  serverUtc,
   allChannels,
   demoActive,
   onClose,
@@ -101,10 +103,16 @@ export const SettingsDrawer: React.FC<Props> = ({
     return () => window.clearInterval(id);
   }, [isWarmingLocal]);
 
+  const serverSkewMs = useMemo(() => {
+    if (!serverUtc) return 0;
+    const sMs = Date.parse(serverUtc);
+    return Number.isNaN(sMs) ? 0 : Date.now() - sMs;
+  }, [serverUtc]);
+
   const settingsWarmupElapsedS = (() => {
     if (!isWarmingLocal || !aiWarmup?.started_utc) return 0;
     const ms = Date.parse(aiWarmup.started_utc);
-    return Number.isNaN(ms) ? 0 : Math.max(0, Math.floor((aiWarmupNow - ms) / 1000));
+    return Number.isNaN(ms) ? 0 : Math.max(0, Math.floor((aiWarmupNow - serverSkewMs - ms) / 1000));
   })();
 
   // H13: Never wipe unsaved AI draft when 4 Hz WebSocket snapshots arrive with identical server config!
@@ -201,6 +209,10 @@ export const SettingsDrawer: React.FC<Props> = ({
   const [newSubs, setNewSubs] = useState<string>("0");
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState("");
+  const [bulkStatus, setBulkStatus] = useState<string | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Local debounced slider values so dragging never floods PUT /api/settings
@@ -263,32 +275,113 @@ export const SettingsDrawer: React.FC<Props> = ({
     }
   };
 
-  const handleExportChannels = async () => {
+  const handleExportTxt = async () => {
     try {
-      const payload = await api.exportChannels();
+      const txt = await api.exportChannelsText();
+      const blob = new Blob([txt], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `proppulse-channels-${new Date().toISOString().slice(0, 10)}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setBulkStatus(bi(lang, "已匯出純文字清單 (.txt)", "Exported plain-text list (.txt)"));
+    } catch (err: any) {
+      onNotifyError?.(`${bi(lang, "匯出文字檔失敗：", "Export TXT failed: ")}${err?.message || "Unknown"}`);
+    }
+  };
+
+  const handleExportFullBackup = async () => {
+    try {
+      const payload = await api.exportFullBackup();
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `proppulse-channels-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `proppulse-backup-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       URL.revokeObjectURL(url);
+      setBulkStatus(
+        bi(
+          lang,
+          `已下載完整備份 (${payload.channels?.length ?? 0} 台＋設定＋ROI，不含明文 API Key)`,
+          `Backup downloaded (${payload.channels?.length ?? 0} channels + settings + ROIs, API keys excluded)`
+        )
+      );
     } catch (err: any) {
-      onNotifyError?.(`${bi(lang, "匯出失敗：", "Export failed: ")}${err?.message || "Unknown"}`);
+      onNotifyError?.(`${bi(lang, "完整備份失敗：", "Backup failed: ")}${err?.message || "Unknown"}`);
+    }
+  };
+
+  const handlePasteImport = async () => {
+    const txt = pasteText.trim();
+    if (!txt || bulkBusy) return;
+    setBulkBusy(true);
+    setBulkStatus(null);
+    try {
+      const res = await api.importChannelsText(txt);
+      setPasteText("");
+      setPasteOpen(false);
+      setBulkStatus(
+        bi(
+          lang,
+          `已匯入 ${res.imported} 個直播台${res.skipped ? `（略過重複/無效 ${res.skipped}）` : ""}`,
+          `Imported ${res.imported} channels${res.skipped ? ` (${res.skipped} skipped)` : ""}`
+        )
+      );
+    } catch (err: any) {
+      onNotifyError?.(`${bi(lang, "批量貼上匯入失敗：", "Paste import failed: ")}${err?.message || "Invalid links"}`);
+    } finally {
+      setBulkBusy(false);
     }
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setBulkBusy(true);
+    setBulkStatus(null);
     try {
-      const parsed = JSON.parse(await file.text());
-      const list = Array.isArray(parsed) ? parsed : parsed?.channels;
-      if (!Array.isArray(list)) throw new Error("Invalid JSON: expected { channels: [...] }");
-      await api.importChannels(list);
+      const raw = await file.text();
+      const trimmed = raw.trim();
+      const looksJson = file.name.toLowerCase().endsWith(".json") || trimmed.startsWith("{") || trimmed.startsWith("[");
+      if (looksJson) {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && !Array.isArray(parsed) && (parsed.kind === "proppulse_workspace_backup" || parsed.settings || parsed.overrides)) {
+          const res = await api.restoreFullBackup(parsed);
+          setBulkStatus(
+            bi(
+              lang,
+              `已還原備份：+${res.imported_channels} 頻道、${res.restored_overrides} 項釘選/ROI${res.restored_settings ? "、系統設定" : ""}`,
+              `Restored backup: +${res.imported_channels} channels, ${res.restored_overrides} overrides${res.restored_settings ? ", settings" : ""}`
+            )
+          );
+        } else {
+          const list = Array.isArray(parsed) ? parsed : parsed?.channels;
+          if (!Array.isArray(list)) throw new Error("Invalid JSON: expected { channels: [...] } or workspace backup");
+          const res = await api.importChannels(list);
+          setBulkStatus(
+            bi(
+              lang,
+              `已匯入 ${res.imported} 個直播台${res.skipped ? `（略過 ${res.skipped}）` : ""}`,
+              `Imported ${res.imported} channels${res.skipped ? ` (${res.skipped} skipped)` : ""}`
+            )
+          );
+        }
+      } else {
+        const res = await api.importChannelsText(raw);
+        setBulkStatus(
+          bi(
+            lang,
+            `已從文字檔匯入 ${res.imported} 個直播台${res.skipped ? `（略過 ${res.skipped}）` : ""}`,
+            `Imported ${res.imported} channels from text${res.skipped ? ` (${res.skipped} skipped)` : ""}`
+          )
+        );
+      }
     } catch (err: any) {
-      onNotifyError?.(`${bi(lang, "匯入頻道清單失敗：", "Import failed: ")}${err?.message || "Invalid JSON"}`);
+      onNotifyError?.(`${bi(lang, "匯入／還原失敗：", "Import / Restore failed: ")}${err?.message || "Invalid file"}`);
     } finally {
+      setBulkBusy(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
@@ -1168,23 +1261,96 @@ export const SettingsDrawer: React.FC<Props> = ({
                 className="space-y-2 rounded-md border p-2.5"
                 style={{ background: "var(--bg)", borderColor: "var(--line)" }}
               >
-                <div className="flex items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <div className="flex items-center gap-1 font-semibold" style={{ color: "var(--ink)" }}>
                     <Plus className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
-                    {bi(lang, "新增自訂直播網址", "Add Livestream URL")}
+                    {bi(lang, "新增 / 匯入與備份直播台", "Add, Import & Backup Streams")}
                   </div>
-                  <div className="flex items-center gap-1">
-                    <input ref={fileInputRef} type="file" accept=".json,application/json" onChange={handleImportFile} className="hidden" />
-                    <button type="button" onClick={() => fileInputRef.current?.click()} className="pp-btn h-[22px] text-[10.5px]">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".txt,.csv,.json,text/plain,application/json"
+                      onChange={handleImportFile}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={bulkBusy}
+                      onClick={() => fileInputRef.current?.click()}
+                      className="pp-btn h-[22px] text-[10.5px]"
+                      title={bi(lang, "匯入 .txt 文字檔、.csv、頻道 .json 或完整工作區備份 .json", "Import .txt, .csv, channels .json, or full workspace backup .json")}
+                    >
                       <Upload className="h-3 w-3" />
-                      {bi(lang, "匯入 JSON", "Import")}
+                      {bi(lang, "匯入檔/還原", "Import/Restore")}
                     </button>
-                    <button type="button" onClick={handleExportChannels} className="pp-btn h-[22px] text-[10.5px]">
-                      <Download className="h-3 w-3" />
-                      {bi(lang, "匯出", "Export")}
+                    <button
+                      type="button"
+                      onClick={() => setPasteOpen((v) => !v)}
+                      aria-pressed={pasteOpen}
+                      className="pp-btn h-[22px] text-[10.5px]"
+                      title={bi(lang, "直接貼上多行 YouTube / Twitch / Kick 連結（每行一條）", "Paste multiple YouTube / Twitch / Kick URLs (one per line)")}
+                    >
+                      <ClipboardPaste className="h-3 w-3" />
+                      {bi(lang, "貼上連結", "Paste Links")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportTxt}
+                      className="pp-btn h-[22px] text-[10.5px]"
+                      title={bi(lang, "匯出純文字連結清單 (.txt)", "Export plain-text channel list (.txt)")}
+                    >
+                      <FileText className="h-3 w-3" />
+                      {bi(lang, "匯出 .txt", "Export .txt")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportFullBackup}
+                      className="pp-btn h-[22px] text-[10.5px]"
+                      title={bi(lang, "下載完整工作區備份 (.json：含頻道、釘選/ROI、設定；自動去除 API Key)", "Download full workspace backup (.json: channels, pins/ROIs & settings; API keys excluded)")}
+                    >
+                      <Archive className="h-3 w-3" />
+                      {bi(lang, "完整備份", "Backup")}
                     </button>
                   </div>
                 </div>
+                {pasteOpen && (
+                  <div className="space-y-1.5 rounded border p-2" style={{ background: "var(--paper)", borderColor: "var(--line)" }}>
+                    <textarea
+                      rows={4}
+                      value={pasteText}
+                      onChange={(e) => setPasteText(e.target.value)}
+                      placeholder={bi(
+                        lang,
+                        "每行一條網址，或用「名稱 | 網址 | 品種」：\nhttps://www.youtube.com/@ChannelA/live\nDesk B | https://www.twitch.tv/trader_b | NQ",
+                        "One URL per line, or 'Name | URL | Instrument':\nhttps://www.youtube.com/@ChannelA/live\nDesk B | https://www.twitch.tv/trader_b | NQ"
+                      )}
+                      className="pp-input pp-mono w-full px-2 py-1.5 text-[11px]"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px]" style={{ color: "var(--muted)" }}>
+                        {bi(lang, "自動識別 YouTube / Twitch / Kick 並略過重複網址", "Auto-detects YouTube / Twitch / Kick & skips duplicates")}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={bulkBusy || !pasteText.trim()}
+                        onClick={handlePasteImport}
+                        className="pp-btn pp-btn-solid h-[24px] px-2.5 text-[11px]"
+                      >
+                        {bulkBusy ? bi(lang, "匯入中…", "Importing…") : bi(lang, "批量匯入", "Import Lines")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {bulkStatus && (
+                  <div
+                    role="status"
+                    className="rounded border px-2 py-1 text-[11px]"
+                    style={{ background: "var(--up-bg)", borderColor: "var(--up)", color: "var(--up)" }}
+                  >
+                    ✓ {bulkStatus}
+                  </div>
+                )}
                 <div className="grid grid-cols-3 gap-1.5">
                   <input
                     value={newName}

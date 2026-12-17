@@ -17,12 +17,39 @@ import queue
 import threading
 import time
 from typing import Callable
+from urllib.parse import urlparse
 
 import av
 import httpx
 import numpy as np
 
 AUDIO_SR = 16000
+
+
+def is_hls_stream_url(url: str) -> bool:
+    """Detect HLS playlist URLs across YouTube, Twitch, Kick, and custom CDNs (path, query, or host)."""
+    u = (url or "").strip().lower()
+    if not u:
+        return False
+    parsed = urlparse(u)
+    haystack = f"{parsed.netloc}{parsed.path}?{parsed.query}"
+    return any(
+        tok in haystack
+        for tok in (".m3u8", "hls_playlist", "hls_variant", "playlist.ttvnw.net", "hls.ttvnw.net")
+    )
+
+
+def parse_adts_header(raw: bytes) -> tuple[int, int, int] | None:
+    """
+    Parse a 7-byte MPEG-2/4 ADTS header.
+    Returns (audio_object_type, sample_rate_index, channel_config) or None if not ADTS.
+    """
+    if len(raw) < 7 or raw[0] != 0xFF or (raw[1] & 0xF0) != 0xF0:
+        return None
+    aot = ((raw[2] >> 6) & 0x03) + 1  # 2 == AAC-LC
+    sr_idx = (raw[2] >> 2) & 0x0F
+    ch_cfg = ((raw[2] & 0x01) << 2) | ((raw[3] >> 6) & 0x03)
+    return (aot, sr_idx, ch_cfg)
 
 
 class _QueueSinkStream(io.RawIOBase):
@@ -121,10 +148,11 @@ def run_pyav_single_ingest(
         if is_live:
             av_opts["rw_timeout"] = "8000000"
             av_opts["fflags"] = "nobuffer+discardcorrupt"
-            v_low = v_url.lower()
-            is_hls = (".m3u8" in v_low) or ("hls_playlist" in v_low) or ("playlist.ttvnw.net" in v_low)
-            # libavformat HLS demuxer handles segment retries natively; HTTP reconnect_streamed deadlocks Twitch HLS!
-            if not is_hls:
+            is_hls = is_hls_stream_url(v_url)
+            # libavformat HLS demuxer handles segment retries natively; HTTP reconnect_streamed deadlocks Twitch/CDN HLS!
+            if is_hls:
+                av_opts["live_start_index"] = "-2"
+            else:
                 av_opts["reconnect"] = "1"
                 av_opts["reconnect_streamed"] = "1"
                 av_opts["reconnect_delay_max"] = "4"
@@ -148,6 +176,29 @@ def run_pyav_single_ingest(
     if v_codec != "h264" or v_width > 1920 or (a_codec is not None and a_codec != "aac"):
         in_c.close()
         return (False, 0, f"codec_needs_transcode:{v_codec}/{a_codec}/{v_width}w")
+
+    # Validate AAC profile/channels for ADTS streams (M5: reject HE-AAC / unknown channel config cleanly -> FFmpeg fallback)
+    needs_adts_bsf = bool(in_a is not None and not in_a.codec_context.extradata)
+    adts_asc: bytes | None = None
+    if needs_adts_bsf and in_a is not None:
+        try:
+            a_prof = str(getattr(in_a.codec_context, "profile", "") or "").lower()
+            if "he" in a_prof or "sbr" in a_prof or "ps" in a_prof:
+                in_c.close()
+                return (False, 0, f"aac_profile_needs_transcode:{a_prof}")
+            _SR_IDX = {
+                96000: 0, 88200: 1, 64000: 2, 48000: 3, 44100: 4, 32000: 5,
+                24000: 6, 22050: 7, 16000: 8, 12000: 9, 11025: 10, 8000: 11,
+            }
+            sr_val = int(getattr(in_a.codec_context, "sample_rate", 0) or 0)
+            ch_val = int(getattr(in_a.codec_context, "channels", 0) or 0)
+            if sr_val not in _SR_IDX or ch_val < 1 or ch_val > 7:
+                in_c.close()
+                return (False, 0, f"aac_unknown_layout:{sr_val}hz/{ch_val}ch")
+            adts_asc = ((2 << 11) | (_SR_IDX[sr_val] << 7) | (ch_val << 3)).to_bytes(2, "big")
+        except Exception as exc:
+            in_c.close()
+            return (False, 0, f"aac_probe_failed:{str(exc)[:80]}")
 
     out_q: queue.Queue[bytes | None] = queue.Queue(maxsize=48)
     sink = _QueueSinkStream(out_q, flush_threshold=4096)
@@ -175,36 +226,33 @@ def run_pyav_single_ingest(
     t_post.start()
 
     out_c = None
+    aac_bsf = None
     frames_emitted = 0
+    setup_fallback_reason: str | None = None
     try:
-        out_c = av.open(
-            sink,
-            mode="w",
-            format="mp4",
-            options={
-                "movflags": "frag_keyframe+empty_moov+default_base_moof",
-                "frag_duration": "250000",  # 250ms micro-fragments eliminate 4-8s Twitch/YouTube GOP stalls!
-            },
-        )
-        out_v = out_c.add_stream_from_template(in_v)
-        out_a = out_c.add_stream_from_template(in_a) if in_a else None
-        # Live HLS MPEG-TS audio arrives as ADTS-wrapped AAC with empty extradata;
-        # Chrome MSE strictly requires raw AAC (aac_adtstoasc) + 2-byte AudioSpecificConfig in moov/esds!
-        aac_bsf = None
-        if in_a is not None and out_a is not None and not in_a.codec_context.extradata:
-            _SR_IDX = {
-                96000: 0, 88200: 1, 64000: 2, 48000: 3, 44100: 4, 32000: 5,
-                24000: 6, 22050: 7, 16000: 8, 12000: 9, 11025: 10, 8000: 11,
-            }
-            sr_i = _SR_IDX.get(int(in_a.codec_context.sample_rate or 48000), 3)
-            ch_cfg = min(7, max(1, int(in_a.codec_context.channels or 2)))
-            out_a.codec_context.extradata = ((2 << 11) | (sr_i << 7) | (ch_cfg << 3)).to_bytes(2, "big")
-            try:
+        try:
+            out_c = av.open(
+                sink,
+                mode="w",
+                format="mp4",
+                options={
+                    "movflags": "frag_keyframe+empty_moov+default_base_moof",
+                    "frag_duration": "250000",  # 250ms micro-fragments eliminate 4-8s Twitch/YouTube GOP stalls!
+                },
+            )
+            out_v = out_c.add_stream_from_template(in_v)
+            out_a = out_c.add_stream_from_template(in_a) if in_a else None
+            # Live HLS MPEG-TS audio arrives as ADTS-wrapped AAC with empty extradata;
+            # Chrome MSE strictly requires raw AAC (aac_adtstoasc) + 2-byte AudioSpecificConfig in moov/esds!
+            if needs_adts_bsf and in_a is not None and out_a is not None and adts_asc is not None:
+                out_a.codec_context.extradata = adts_asc
                 aac_bsf = av.BitStreamFilterContext("aac_adtstoasc", in_a)
-            except Exception:
-                aac_bsf = None
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO_SR) if in_a else None
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO_SR) if in_a else None
+        except Exception as exc:
+            setup_fallback_reason = f"pyav_mux_setup_failed:{str(exc)[:100]}"
+            return (False, 0, setup_fallback_reason)
 
+        adts_verified = not needs_adts_bsf
         on_engine_ready("pyav_copy")
 
         streams_to_demux = [in_v, in_a] if in_a else [in_v]
@@ -318,21 +366,40 @@ def run_pyav_single_ingest(
                         except Exception:
                             pass
 
+                    # M5: Verify first live ADTS header matches AAC-LC (aot==2) and valid sr/ch; bail to FFmpeg if mismatch!
+                    if not adts_verified:
+                        hdr = parse_adts_header(bytes(pkt))
+                        if hdr is not None:
+                            aot, sr_i, ch_c = hdr
+                            expected_asc = ((2 << 11) | (sr_i << 7) | (ch_c << 3)).to_bytes(2, "big")
+                            if aot != 2 or sr_i == 15 or ch_c == 0 or (adts_asc is not None and expected_asc != adts_asc):
+                                return (False, 0, f"adts_mismatch:aot={aot}/sr={sr_i}/ch={ch_c}")
+                        adts_verified = True
+
                     if base_a_dts is None:
                         base_a_dts = pkt.dts
-                    new_dts = (pkt.dts - base_a_dts) + loop_a_offset
-                    if new_dts <= last_a_dts_out:
-                        new_dts = last_a_dts_out + 1
-                    last_a_dts_out = new_dts
-                    mux_pkts = [pkt]
+                    base_out_dts = (pkt.dts - base_a_dts) + loop_a_offset
+                    if base_out_dts <= last_a_dts_out:
+                        base_out_dts = last_a_dts_out + 1
+
+                    # H1: NEVER mux raw ADTS bytes when esds declares raw AAC; skip packet on BSF failure!
                     if aac_bsf is not None:
                         try:
                             mux_pkts = list(aac_bsf.filter(pkt))
                         except Exception:
-                            mux_pkts = [pkt]
-                    for mpkt in mux_pkts:
-                        mpkt.dts = new_dts
-                        mpkt.pts = new_dts
+                            continue
+                    else:
+                        mux_pkts = [pkt]
+
+                    # M4: Advance DTS monotonically per emitted packet (handles multi-frame BSF output cleanly)
+                    a_frame_dur = max(1, int(round((1024.0 / max(8000, int(in_a.codec_context.sample_rate or 48000))) / max(1e-6, float(in_a.time_base or (1.0 / 90000.0))))))
+                    for idx_p, mpkt in enumerate(mux_pkts):
+                        out_dts = base_out_dts if idx_p == 0 else max(last_a_dts_out + 1, base_out_dts + idx_p * a_frame_dur)
+                        if out_dts <= last_a_dts_out:
+                            out_dts = last_a_dts_out + 1
+                        last_a_dts_out = out_dts
+                        mpkt.dts = out_dts
+                        mpkt.pts = out_dts
                         mpkt.stream = out_a
                         try:
                             was_kf = bool(mpkt.is_keyframe)
@@ -346,6 +413,12 @@ def run_pyav_single_ingest(
             if is_local_file and eof_hit and not stop_event.is_set():
                 # Seamless local file loop for continuous replay demos
                 try:
+                    if aac_bsf is not None:
+                        try:
+                            list(aac_bsf.filter(None))
+                        except Exception:
+                            pass
+                        aac_bsf = av.BitStreamFilterContext("aac_adtstoasc", in_a) if in_a else None
                     in_c.seek(0)
                     loop_v_offset = last_v_dts_out + max(1, int(0.04 / float(in_v.time_base or 1 / 90000)))
                     if in_a:
@@ -360,6 +433,12 @@ def run_pyav_single_ingest(
             break
     finally:
         post_stop.set()
+        if aac_bsf is not None:
+            try:
+                list(aac_bsf.filter(None))
+            except Exception:
+                pass
+            aac_bsf = None
         if out_c is not None:
             try:
                 out_c.close()
