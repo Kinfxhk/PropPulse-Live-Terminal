@@ -572,6 +572,7 @@ export default function App() {
         lang={lang}
         onToggleLang={handleToggleLang}
         memory={snapshot.memory}
+        aiWarmup={snapshot.ai_warmup}
         visibleTiles={snapshot.visible_tiles}
         demoActive={snapshot.demo_active}
         offlineMode={snapshot.offline}
@@ -1030,6 +1031,7 @@ export default function App() {
             judgments={judgments}
             visibleTiles={snapshot.visible_tiles}
             aiConfig={s.ai}
+            aiWarmup={snapshot.ai_warmup}
             activeTab={dockTab}
             targetTimezone={s.target_timezone}
             onChangeTab={setDockTab}
@@ -1069,6 +1071,7 @@ export default function App() {
           lang={lang}
           initialTab={settingsTab}
           settings={s}
+          aiWarmup={snapshot.ai_warmup}
           allChannels={snapshot.all_channels_summary}
           demoActive={snapshot.demo_active}
           onClose={() => setSettingsOpen(false)}

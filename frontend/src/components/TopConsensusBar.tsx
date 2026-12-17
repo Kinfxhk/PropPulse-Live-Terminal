@@ -23,7 +23,7 @@ import { api } from "../api";
 import { bi, type UILang } from "../i18n";
 import { Appearance } from "./Appearance";
 import type { DockTab } from "./SpeechFeedPanel";
-import type { ConsensusPayload, InstrumentConsensus, MemoryInfo, TileState, UserSettings } from "../types";
+import type { AIWarmupState, ConsensusPayload, InstrumentConsensus, MemoryInfo, TileState, UserSettings } from "../types";
 
 interface Props {
   consensus: ConsensusPayload;
@@ -31,6 +31,7 @@ interface Props {
   lang: UILang;
   onToggleLang: () => void;
   memory: MemoryInfo;
+  aiWarmup?: AIWarmupState;
   visibleTiles: TileState[];
   demoActive: boolean;
   offlineMode?: boolean;
@@ -69,6 +70,7 @@ export const TopConsensusBar: React.FC<Props> = ({
   lang,
   onToggleLang,
   memory,
+  aiWarmup,
   visibleTiles,
   demoActive,
   offlineMode,
@@ -402,10 +404,23 @@ export const TopConsensusBar: React.FC<Props> = ({
             onClick={() => onOpenDockTab("ai_chat")}
             aria-pressed={speechOpen && dockTab === "ai_chat"}
             className="pp-btn hidden sm:inline-flex"
-            title={bi(lang, "打開即時 AI 交易室問答與多台總結（LM Studio / Ollama / llama.cpp / API / CLI）", "Open Live Desk AI Chat & Multi-Stream Summary")}
+            title={
+              aiWarmup?.state === "warming"
+                ? bi(lang, "本機 AI 模型預熱載入中…（點擊打開 AI 助手）", "Warming up local AI model… (Click to open AI Chat)")
+                : bi(lang, "打開即時 AI 交易室問答與多台總結（LM Studio / Ollama / llama.cpp / API / CLI）", "Open Live Desk AI Chat & Multi-Stream Summary")
+            }
           >
             <Sparkles className="h-3.5 w-3.5" />
             <span className="hidden xl:inline">{bi(lang, "AI 助手", "AI Chat")}</span>
+            {aiWarmup?.state === "warming" && (
+              <span
+                className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[9.5px] font-semibold"
+                style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
+              >
+                <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full" style={{ background: "var(--warn)" }} />
+                {bi(lang, "預熱中", "Warming")}
+              </span>
+            )}
           </button>
 
           <button

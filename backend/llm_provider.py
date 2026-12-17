@@ -65,6 +65,7 @@ DEFAULT_MODELS: dict[str, str] = {
 
 ALLOWED_CLI_TOOLS: tuple[str, ...] = ("claude", "codex", "gemini", "ollama", "llama-cli", "grok")
 VISION_CAPABLE_CLIS: tuple[str, ...] = ("claude", "codex", "gemini", "ollama")
+LOCAL_WARMUP_PROVIDERS: tuple[str, ...] = ("ollama", "lmstudio", "llamacpp")
 
 
 def provider_supports_vision(cfg: AIProviderConfig) -> tuple[bool, str]:
@@ -375,6 +376,83 @@ async def _run_local_cli(
                 tmp_dir_ctx.cleanup()
             except Exception:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Local Model Warmup (Preload weights into RAM/VRAM with clear status)
+# ---------------------------------------------------------------------------
+async def warmup_ai_backend(cfg: AIProviderConfig, *, timeout_s: float = 45.0) -> dict[str, Any]:
+    """
+    Preload a configured AI model so the first Live Desk AI Chat reply does not stall unexpectedly.
+    - Ollama: uses native zero-token `/api/chat` preload (`messages: []`, `keep_alive: "15m"`).
+    - LM Studio / llama.cpp: runs a minimal 4-token completion to force weights resident in memory.
+    - Cloud / CLI (only when explicitly triggered by user): minimal ping via `ai_chat_complete`.
+    """
+    if cfg.provider == "disabled":
+        return {"ok": False, "skipped": True, "provider": "disabled", "model": "", "latency_ms": 0}
+
+    t0 = time.monotonic()
+    base_url = resolve_effective_base_url(cfg)
+    model = resolve_effective_model(cfg, for_vision=False)
+
+    if cfg.provider == "ollama":
+        root = base_url[:-3] if base_url.endswith("/v1") else base_url
+        target_model = model or "qwen2.5:7b"
+        payload = {
+            "model": target_model,
+            "messages": [],
+            "stream": False,
+            "keep_alive": "15m",
+        }
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            r = await client.post(f"{root.rstrip('/')}/api/chat", json=payload)
+            if r.status_code != 200:
+                raise RuntimeError(f"Ollama warmup HTTP {r.status_code}: {r.text[:220]}")
+        return {
+            "ok": True,
+            "provider": "ollama",
+            "model": target_model,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    if cfg.provider in ("lmstudio", "llamacpp"):
+        if not model:
+            async with httpx.AsyncClient() as c:
+                ok, mods, _ = await _probe_openai_models(c, base_url)
+                model = mods[0] if (ok and mods) else "local-model"
+        headers = {"Content-Type": "application/json"}
+        if (cfg.api_key or "").strip():
+            headers["Authorization"] = f"Bearer {cfg.api_key.strip()}"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.0,
+            "max_tokens": 4,
+            "stream": False,
+        }
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            r = await client.post(f"{base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
+            if r.status_code != 200:
+                raise RuntimeError(f"{cfg.provider} warmup HTTP {r.status_code}: {r.text[:220]}")
+        return {
+            "ok": True,
+            "provider": cfg.provider,
+            "model": model,
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    # Explicit manual warmup for cloud/CLI backends
+    _, meta = await ai_chat_complete(
+        [{"role": "user", "content": "Reply OK"}],
+        cfg,
+        timeout_s=min(timeout_s, 25.0),
+    )
+    return {
+        "ok": True,
+        "provider": meta.get("provider") or cfg.provider,
+        "model": meta.get("model") or model,
+        "latency_ms": int(meta.get("latency_ms") or ((time.monotonic() - t0) * 1000)),
+    }
 
 
 # ---------------------------------------------------------------------------

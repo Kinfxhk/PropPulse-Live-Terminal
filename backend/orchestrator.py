@@ -41,13 +41,17 @@ from backend.discovery import (
 )
 from backend.fusion_engine import FusionEngine
 from backend.llm_provider import (
+    LOCAL_WARMUP_PROVIDERS,
     ai_chat_complete,
     ai_desk_chat,
     ai_vision_inspect_chart,
     is_masked_api_key,
     probe_local_ai_backends,
     provider_supports_vision,
+    resolve_effective_base_url,
+    resolve_effective_model,
     sanitize_ai_config_dict,
+    warmup_ai_backend,
 )
 from backend.models_schema import (
     AIProviderConfig,
@@ -387,6 +391,9 @@ class AppState:
         self._manual_ocr_watermark: dict[str, float | None] = {}
         self._demo_stashed_tiles: dict[str, dict[str, Any]] = {}
         self._bg_tasks: list[asyncio.Task] = []
+        self._ai_warmup_key: tuple[str, str, str] = ("", "", "")
+        self._ai_warmup_task: asyncio.Task | None = None
+        self.ai_warmup: dict[str, Any] = self._make_idle_warmup(self.settings.ai)
 
         self.supervisor = StreamSupervisor(
             orchestrator_port=PORT,
@@ -1679,6 +1686,130 @@ class AppState:
             "i_told_you": ity,
         }
 
+    def _ai_target_key(self, cfg: AIProviderConfig) -> tuple[str, str, str]:
+        return (
+            cfg.provider,
+            resolve_effective_base_url(cfg),
+            resolve_effective_model(cfg, for_vision=False) if cfg.provider != "cli" else f"{cfg.cli_tool}:{cfg.model}",
+        )
+
+    def _make_idle_warmup(self, cfg: AIProviderConfig) -> dict[str, Any]:
+        return {
+            "state": "idle",
+            "provider": cfg.provider,
+            "model": resolve_effective_model(cfg, for_vision=False) if cfg.provider != "cli" else (cfg.model or cfg.cli_tool),
+            "started_utc": None,
+            "ready_utc": None,
+            "latency_ms": None,
+            "error": None,
+            "is_local": cfg.provider in LOCAL_WARMUP_PROVIDERS,
+        }
+
+    def sync_ai_warmup_state(self, *, auto_start: bool = False) -> dict[str, Any]:
+        cfg = self.settings.ai
+        new_key = self._ai_target_key(cfg)
+        if new_key != self._ai_warmup_key:
+            if self._ai_warmup_task and not self._ai_warmup_task.done():
+                self._ai_warmup_task.cancel()
+            self._ai_warmup_task = None
+            self._ai_warmup_key = new_key
+            self.ai_warmup = self._make_idle_warmup(cfg)
+        if auto_start and not self.offline and cfg.provider in LOCAL_WARMUP_PROVIDERS:
+            return self.trigger_ai_warmup(force=False)
+        return dict(self.ai_warmup)
+
+    def mark_ai_ready(self, cfg: AIProviderConfig, latency_ms: int | None = None) -> None:
+        if self._ai_target_key(cfg) != self._ai_target_key(self.settings.ai):
+            return
+        if self._ai_warmup_task and not self._ai_warmup_task.done():
+            self._ai_warmup_task.cancel()
+            self._ai_warmup_task = None
+        self._ai_warmup_key = self._ai_target_key(cfg)
+        self.ai_warmup = {
+            "state": "ready",
+            "provider": cfg.provider,
+            "model": resolve_effective_model(cfg, for_vision=False) if cfg.provider != "cli" else (cfg.model or cfg.cli_tool),
+            "started_utc": self.ai_warmup.get("started_utc"),
+            "ready_utc": utc_now_iso(),
+            "latency_ms": latency_ms,
+            "error": None,
+            "is_local": cfg.provider in LOCAL_WARMUP_PROVIDERS,
+        }
+
+    def trigger_ai_warmup(self, *, force: bool = False) -> dict[str, Any]:
+        cfg = self.settings.ai
+        key = self._ai_target_key(cfg)
+        if cfg.provider == "disabled":
+            self._ai_warmup_key = key
+            self.ai_warmup = self._make_idle_warmup(cfg)
+            return dict(self.ai_warmup)
+        if key == self._ai_warmup_key and not force:
+            if self.ai_warmup.get("state") in ("warming", "ready"):
+                return dict(self.ai_warmup)
+
+        if self._ai_warmup_task and not self._ai_warmup_task.done():
+            self._ai_warmup_task.cancel()
+        self._ai_warmup_key = key
+        mdl = resolve_effective_model(cfg, for_vision=False) if cfg.provider != "cli" else (cfg.model or cfg.cli_tool)
+        self.ai_warmup = {
+            "state": "warming",
+            "provider": cfg.provider,
+            "model": mdl,
+            "started_utc": utc_now_iso(),
+            "ready_utc": None,
+            "latency_ms": None,
+            "error": None,
+            "is_local": cfg.provider in LOCAL_WARMUP_PROVIDERS,
+        }
+
+        async def _run_warmup(target_cfg: AIProviderConfig, expected_key: tuple[str, str, str]) -> None:
+            try:
+                await self.broadcast_state()
+                res = await warmup_ai_backend(target_cfg, timeout_s=50.0)
+                if self._ai_warmup_key != expected_key:
+                    return
+                if res.get("ok"):
+                    self.ai_warmup = {
+                        "state": "ready",
+                        "provider": res.get("provider") or target_cfg.provider,
+                        "model": res.get("model") or mdl,
+                        "started_utc": self.ai_warmup.get("started_utc"),
+                        "ready_utc": utc_now_iso(),
+                        "latency_ms": res.get("latency_ms"),
+                        "error": None,
+                        "is_local": target_cfg.provider in LOCAL_WARMUP_PROVIDERS,
+                    }
+                else:
+                    self.ai_warmup = self._make_idle_warmup(target_cfg)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                if self._ai_warmup_key != expected_key:
+                    return
+                self.ai_warmup = {
+                    "state": "error",
+                    "provider": target_cfg.provider,
+                    "model": mdl,
+                    "started_utc": self.ai_warmup.get("started_utc"),
+                    "ready_utc": None,
+                    "latency_ms": None,
+                    "error": str(exc)[:220],
+                    "is_local": target_cfg.provider in LOCAL_WARMUP_PROVIDERS,
+                }
+            finally:
+                try:
+                    await self.broadcast_state()
+                except Exception:
+                    pass
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._ai_warmup_task = loop.create_task(_run_warmup(cfg.model_copy(deep=True), key))
+        except RuntimeError:
+            # No running event loop (e.g. synchronous unit test)
+            self._ai_warmup_task = None
+        return dict(self.ai_warmup)
+
     def build_state_payload(self) -> dict[str, Any]:
         visible = self.get_visible_tiles()
         consensus = self.fusion.compute_top_consensus(visible, self.settings, include_non_live=self.demo_active)
@@ -1690,6 +1821,7 @@ class AppState:
             "last_discovery_utc": self.last_discovery_utc,
             "memory": self.supervisor.last_memory_snapshot,
             "asr_stats": self.asr.stats,
+            "ai_warmup": dict(self.ai_warmup),
             "settings": self.sanitized_settings_dict(),
             "consensus": consensus,
             "visible_tiles": [t.model_dump() for t in visible],
@@ -2027,7 +2159,11 @@ async def lifespan(_app: FastAPI):
     t2 = asyncio.create_task(_periodic_ws_push())
     t3 = asyncio.create_task(_periodic_oracle_verify())
     state._bg_tasks.extend([t1, t2, t3])
+    state.sync_ai_warmup_state(auto_start=True)
     yield
+    if state._ai_warmup_task and not state._ai_warmup_task.done():
+        state._ai_warmup_task.cancel()
+        await asyncio.gather(state._ai_warmup_task, return_exceptions=True)
     for t in state._bg_tasks:
         t.cancel()
     await asyncio.gather(*state._bg_tasks, return_exceptions=True)
@@ -2113,6 +2249,7 @@ async def api_update_settings(new_settings: UserSettings):
         await state.supervisor.broadcast_analysis_mode(new_settings.analysis_mode)
     if new_settings.target_timezone != old_tz:
         state._refresh_schedule()
+    state.sync_ai_warmup_state(auto_start=True)
     await state.sync_workers_to_visible()
     await state.broadcast_state()
     return state.sanitized_settings_dict()
@@ -2123,6 +2260,12 @@ async def api_update_settings(new_settings: UserSettings):
 async def api_ai_discover():
     """Auto-discover local LM Studio, Ollama, llama.cpp servers & allowlisted local CLIs."""
     return await probe_local_ai_backends(state.settings.ai)
+
+
+@app.post("/api/ai/warmup")
+async def api_ai_warmup(force: bool = Query(False)):
+    """Trigger non-blocking AI model warmup (preloads local model weights and broadcasts live status)."""
+    return state.trigger_ai_warmup(force=force)
 
 
 @app.post("/api/ai/test")
@@ -2157,6 +2300,8 @@ async def api_ai_test(request: Request):
                 "reply": reply[:160],
                 "meta": meta,
             }
+        state.mark_ai_ready(candidate, latency_ms=meta.get("latency_ms"))
+        await state.broadcast_state()
         return {"ok": True, "reply": reply[:160], "meta": meta}
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:300]}
@@ -2186,6 +2331,9 @@ async def api_ai_chat(request: Request):
             "judgments_count": len(ctx["judgments"]),
             "predictions_count": len(ctx["predictions"]),
         }
+        if not res.get("offline_fallback"):
+            state.mark_ai_ready(state.settings.ai, latency_ms=(res.get("meta") or {}).get("latency_ms"))
+            await state.broadcast_state()
         return res
     except Exception as exc:
         raise HTTPException(502, f"AI backend error: {str(exc)[:280]}")

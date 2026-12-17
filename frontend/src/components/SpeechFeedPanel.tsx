@@ -1,8 +1,8 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Headphones, Search, Send, Settings, Sparkles, Trash2, X } from "lucide-react";
+import { AlertCircle, Flame, Headphones, Loader2, Search, Send, Settings, Sparkles, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { bi, type UILang } from "../i18n";
-import type { AIChatMessage, AIProviderConfig, JudgmentItem, TileState, UtteranceItem } from "../types";
+import type { AIChatMessage, AIProviderConfig, AIWarmupState, JudgmentItem, TileState, UtteranceItem } from "../types";
 
 export type DockTab = "judgments" | "speech" | "all" | "ai_chat";
 
@@ -12,6 +12,7 @@ interface Props {
   judgments: JudgmentItem[];
   visibleTiles?: TileState[];
   aiConfig?: AIProviderConfig;
+  aiWarmup?: AIWarmupState;
   activeTab: DockTab;
   targetTimezone: string;
   onChangeTab: (tab: DockTab) => void;
@@ -52,6 +53,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
   judgments,
   visibleTiles = [],
   aiConfig,
+  aiWarmup,
   activeTab,
   targetTimezone,
   onChangeTab,
@@ -72,7 +74,44 @@ export const SpeechFeedPanel: React.FC<Props> = ({
   const [chatLoading, setChatLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [chatThreads, setChatThreads] = useState<Record<string, AIChatMessage[]>>({});
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [warmupTriggering, setWarmupTriggering] = useState(false);
+  const chatStartedAtRef = useRef<number>(0);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const isLocalAIProvider =
+    aiConfig?.provider === "ollama" || aiConfig?.provider === "lmstudio" || aiConfig?.provider === "llamacpp";
+  const isWarmingUp = aiWarmup?.state === "warming";
+
+  // 1-second lightweight ticker ONLY when warming up or generating an AI reply (0 idle timers!)
+  useEffect(() => {
+    if (!isWarmingUp && !chatLoading) return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isWarmingUp, chatLoading]);
+
+  const warmupElapsedS = (() => {
+    if (!isWarmingUp || !aiWarmup?.started_utc) return 0;
+    const ms = Date.parse(aiWarmup.started_utc);
+    return Number.isNaN(ms) ? 0 : Math.max(0, Math.floor((nowTick - ms) / 1000));
+  })();
+
+  const chatElapsedS = chatLoading && chatStartedAtRef.current > 0
+    ? Math.max(0, Math.floor((nowTick - chatStartedAtRef.current) / 1000))
+    : 0;
+
+  const handleTriggerWarmup = async (force = false) => {
+    if (warmupTriggering) return;
+    setWarmupTriggering(true);
+    try {
+      await api.warmupAI(force);
+    } catch {
+      // backend state broadcast reflects error if any
+    } finally {
+      setWarmupTriggering(false);
+    }
+  };
 
   const chatThreadKey = `${chatScope}::${chatWindowMin}`;
   const chatMessages = chatThreads[chatThreadKey] || [];
@@ -100,6 +139,8 @@ export const SpeechFeedPanel: React.FC<Props> = ({
       [activeKey]: [...(prev[activeKey] || []), userMsg].slice(-12),
     }));
     if (!promptOverride) setChatInput("");
+    chatStartedAtRef.current = Date.now();
+    setNowTick(chatStartedAtRef.current);
     setChatLoading(true);
     try {
       const res = await api.aiChat({
@@ -470,8 +511,56 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                       · {aiConfig.model}
                     </span>
                   )}
+                  {aiConfig?.provider !== "disabled" && aiWarmup?.state === "warming" && (
+                    <span
+                      className="pp-mono inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[9.5px] font-semibold"
+                      style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
+                      title={bi(lang, "本機模型正在載入記憶體預熱中", "Loading local model weights into memory")}
+                    >
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      {bi(lang, `預熱中 ${warmupElapsedS}s`, `Warming ${warmupElapsedS}s`)}
+                    </span>
+                  )}
+                  {aiConfig?.provider !== "disabled" && aiWarmup?.state === "ready" && (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[9.5px] font-semibold"
+                      style={{ background: "var(--up-bg)", color: "var(--up)" }}
+                      title={
+                        typeof aiWarmup.latency_ms === "number"
+                          ? bi(lang, `模型已預熱就緒（${(aiWarmup.latency_ms / 1000).toFixed(1)}s）`, `Model warm & ready (${(aiWarmup.latency_ms / 1000).toFixed(1)}s)`)
+                          : bi(lang, "模型已預熱就緒", "Model warm & ready")
+                      }
+                    >
+                      <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "var(--up)" }} />
+                      {bi(lang, "已就緒", "Ready")}
+                    </span>
+                  )}
+                  {aiConfig?.provider !== "disabled" && aiWarmup?.state === "error" && (
+                    <button
+                      type="button"
+                      onClick={() => handleTriggerWarmup(true)}
+                      disabled={warmupTriggering}
+                      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[9.5px] font-semibold"
+                      style={{ background: "var(--down-bg)", color: "var(--down)" }}
+                      title={aiWarmup.error || bi(lang, "模型預熱失敗，點擊重試", "Model warmup failed, click to retry")}
+                    >
+                      {bi(lang, "預熱失敗·重試", "Warmup err · Retry")}
+                    </button>
+                  )}
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
+                  {isLocalAIProvider && aiWarmup?.state === "idle" && (
+                    <button
+                      type="button"
+                      onClick={() => handleTriggerWarmup(false)}
+                      disabled={warmupTriggering}
+                      className="pp-btn h-[22px] px-1.5 text-[10px]"
+                      title={bi(lang, "預先載入本機模型權重，減少首次提問等待", "Preload local model weights for faster first reply")}
+                    >
+                      <Flame className="h-3 w-3" />
+                      {bi(lang, "預熱", "Warm up")}
+                    </button>
+                  )}
                   {chatMessages.length > 0 && (
                     <button
                       type="button"
@@ -551,6 +640,32 @@ export const SpeechFeedPanel: React.FC<Props> = ({
 
             {/* Chat Message Thread */}
             <div className="flex-1 space-y-2 overflow-y-auto p-2.5 text-[11.5px]">
+              {aiConfig?.provider !== "disabled" && isWarmingUp && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-md border px-2.5 py-2 text-[11px] leading-relaxed"
+                  style={{ background: "var(--warn-bg)", borderColor: "var(--warn)", color: "var(--warn)" }}
+                >
+                  <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
+                  <div>
+                    <div className="font-semibold">
+                      {bi(
+                        lang,
+                        `本機模型預熱中（已進行 ${warmupElapsedS}s）`,
+                        `Warming up local model (${warmupElapsedS}s)`
+                      )}
+                    </div>
+                    <div className="text-[10.5px] opacity-90">
+                      {bi(
+                        lang,
+                        "正在把權重載入記憶體，首次載入需時稍長；預熱完成後回覆會即時加速（你仍可先提問，系統會自動銜接）。",
+                        "Loading model weights into memory for the first time; replies become fast once ready (you can still ask now and it will queue seamlessly)."
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {chatMessages.length === 0 && (
                 <div
                   className="rounded-md border p-2.5 text-[11px] leading-relaxed"
@@ -598,10 +713,28 @@ export const SpeechFeedPanel: React.FC<Props> = ({
 
               {chatLoading && (
                 <div
-                  className="rounded-md border px-2.5 py-2 text-[11px]"
-                  style={{ background: "var(--bg)", borderColor: "var(--rule)", color: "var(--muted)" }}
+                  role="status"
+                  className="flex items-start gap-2 rounded-md border px-2.5 py-2 text-[11px] leading-relaxed"
+                  style={{
+                    background: isWarmingUp || (isLocalAIProvider && aiWarmup?.state !== "ready" && chatElapsedS >= 2) ? "var(--warn-bg)" : "var(--bg)",
+                    borderColor: isWarmingUp || (isLocalAIProvider && aiWarmup?.state !== "ready" && chatElapsedS >= 2) ? "var(--warn)" : "var(--rule)",
+                    color: isWarmingUp || (isLocalAIProvider && aiWarmup?.state !== "ready" && chatElapsedS >= 2) ? "var(--warn)" : "var(--muted)",
+                  }}
                 >
-                  {bi(lang, "正在整合實時轉錄與圖表數據並分析中…", "Synthesizing live transcripts & chart telemetry…")}
+                  <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
+                  <div>
+                    {isWarmingUp || (isLocalAIProvider && aiWarmup?.state !== "ready" && chatElapsedS >= 2)
+                      ? bi(
+                          lang,
+                          `正在預熱本機模型並載入權重（${chatElapsedS}s）… 首次冷啟動需時較長，載入完成後即會整理實時轉錄與圖表回覆`,
+                          `Warming up local model weights (${chatElapsedS}s)… First cold load takes a bit longer; synthesis will follow immediately`
+                        )
+                      : bi(
+                          lang,
+                          `正在整合實時轉錄與圖表數據並分析中（${chatElapsedS}s）…`,
+                          `Synthesizing live transcripts & chart telemetry (${chatElapsedS}s)…`
+                        )}
+                  </div>
                 </div>
               )}
 

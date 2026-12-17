@@ -1,4 +1,4 @@
-import type { AIDiscoveryResult, AIProviderConfig, OraclePayload, ScorecardPayload, UserSettings, UtteranceItem } from "./types";
+import type { AIDiscoveryResult, AIProviderConfig, AIWarmupState, OraclePayload, ScorecardPayload, UserSettings, UtteranceItem } from "./types";
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 
@@ -179,6 +179,11 @@ export const api = {
   startDemo: (count = 8) => req<any>(`/api/demo/start?count=${count}`, { method: "POST" }),
   stopDemo: () => req<any>("/api/demo/stop", { method: "POST" }),
   discoverAI: () => req<AIDiscoveryResult>("/api/ai/discover", { timeoutMs: 8_000 }),
+  warmupAI: (force = false) =>
+    req<AIWarmupState>(`/api/ai/warmup?force=${force ? "true" : "false"}`, {
+      method: "POST",
+      timeoutMs: 8_000,
+    }),
   testAI: (cfg?: Partial<AIProviderConfig>) =>
     req<{ ok: boolean; reply?: string; error?: string; meta?: { provider: string; model: string; latency_ms: number } }>(
       "/api/ai/test",

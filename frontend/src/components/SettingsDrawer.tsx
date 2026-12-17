@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
-import { CheckCircle2, Cpu, Download, Pin, Plus, RefreshCw, RotateCcw, Settings, Sparkles, Terminal, Trash2, Upload, X } from "lucide-react";
+import { CheckCircle2, Cpu, Download, Flame, Loader2, Pin, Plus, RefreshCw, RotateCcw, Settings, Sparkles, Terminal, Trash2, Upload, X } from "lucide-react";
 import { api, fmtCountdown, fmtSubs } from "../api";
 import { bi, type UILang } from "../i18n";
-import type { AIDiscoveryResult, AIProviderConfig, AIProviderKind, CLIToolKind, ChannelSummary, UserSettings } from "../types";
+import type { AIDiscoveryResult, AIProviderConfig, AIProviderKind, AIWarmupState, CLIToolKind, ChannelSummary, UserSettings } from "../types";
 
 export type SettingsTab = "system" | "ai" | "filters" | "channels";
 
@@ -10,6 +10,7 @@ interface Props {
   lang?: UILang;
   initialTab?: SettingsTab;
   settings: UserSettings;
+  aiWarmup?: AIWarmupState;
   allChannels: ChannelSummary[];
   demoActive?: boolean;
   onClose: () => void;
@@ -69,6 +70,7 @@ export const SettingsDrawer: React.FC<Props> = ({
   lang = "zh",
   initialTab = "system",
   settings,
+  aiWarmup,
   allChannels,
   demoActive,
   onClose,
@@ -89,6 +91,21 @@ export const SettingsDrawer: React.FC<Props> = ({
   const [aiTesting, setAiTesting] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [aiSavedNotice, setAiSavedNotice] = useState(false);
+  const [aiWarmupNow, setAiWarmupNow] = useState<number>(() => Date.now());
+  const isWarmingLocal = aiWarmup?.state === "warming";
+
+  useEffect(() => {
+    if (!isWarmingLocal) return;
+    setAiWarmupNow(Date.now());
+    const id = window.setInterval(() => setAiWarmupNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isWarmingLocal]);
+
+  const settingsWarmupElapsedS = (() => {
+    if (!isWarmingLocal || !aiWarmup?.started_utc) return 0;
+    const ms = Date.parse(aiWarmup.started_utc);
+    return Number.isNaN(ms) ? 0 : Math.max(0, Math.floor((aiWarmupNow - ms) / 1000));
+  })();
 
   // H13: Never wipe unsaved AI draft when 4 Hz WebSocket snapshots arrive with identical server config!
   useEffect(() => {
@@ -925,7 +942,69 @@ export const SettingsDrawer: React.FC<Props> = ({
                     {aiTesting ? bi(lang, "測試中…", "Testing…") : bi(lang, "測試連線", "Test Connection")}
                   </button>
                 )}
+                {(aiDraft.provider === "ollama" || aiDraft.provider === "lmstudio" || aiDraft.provider === "llamacpp") && !aiDirty && (
+                  <button
+                    type="button"
+                    disabled={isWarmingLocal}
+                    onClick={() => api.warmupAI(true).catch(() => {})}
+                    className="pp-btn px-2.5"
+                    title={bi(lang, "預先將本機模型權重載入記憶體，減少首次提問冷啟動等待", "Preload local model weights into memory to reduce cold-start delay")}
+                  >
+                    {isWarmingLocal ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Flame className="h-3.5 w-3.5" />}
+                    {isWarmingLocal
+                      ? bi(lang, `預熱中 ${settingsWarmupElapsedS}s`, `Warming ${settingsWarmupElapsedS}s`)
+                      : bi(lang, "預熱模型", "Warm Up Model")}
+                  </button>
+                )}
               </div>
+
+              {!aiDirty && aiDraft.provider !== "disabled" && aiWarmup && aiWarmup.state !== "idle" && (
+                <div
+                  role="status"
+                  className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-[11px]"
+                  style={{
+                    background:
+                      aiWarmup.state === "warming"
+                        ? "var(--warn-bg)"
+                        : aiWarmup.state === "ready"
+                        ? "var(--up-bg)"
+                        : "var(--down-bg)",
+                    borderColor:
+                      aiWarmup.state === "warming"
+                        ? "var(--warn)"
+                        : aiWarmup.state === "ready"
+                        ? "var(--up)"
+                        : "var(--down)",
+                    color:
+                      aiWarmup.state === "warming"
+                        ? "var(--warn)"
+                        : aiWarmup.state === "ready"
+                        ? "var(--up)"
+                        : "var(--down)",
+                  }}
+                >
+                  {aiWarmup.state === "warming" && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />}
+                  <span className="pp-mono">
+                    {aiWarmup.state === "warming"
+                      ? bi(
+                          lang,
+                          `模型預熱中（${aiWarmup.model || aiWarmup.provider} · ${settingsWarmupElapsedS}s）— 權重載入記憶體中，完成後即可秒回`,
+                          `Warming up model (${aiWarmup.model || aiWarmup.provider} · ${settingsWarmupElapsedS}s) — loading weights into memory`
+                        )
+                      : aiWarmup.state === "ready"
+                      ? bi(
+                          lang,
+                          `✓ 模型已預熱就緒（${aiWarmup.model || aiWarmup.provider}${typeof aiWarmup.latency_ms === "number" ? ` · ${(aiWarmup.latency_ms / 1000).toFixed(1)}s` : ""}）`,
+                          `✓ Model warm & ready (${aiWarmup.model || aiWarmup.provider}${typeof aiWarmup.latency_ms === "number" ? ` · ${(aiWarmup.latency_ms / 1000).toFixed(1)}s` : ""})`
+                        )
+                      : bi(
+                          lang,
+                          `預熱失敗：${aiWarmup.error || "無法連接本機模型服務"}`,
+                          `Warmup failed: ${aiWarmup.error || "Could not reach local model server"}`
+                        )}
+                  </span>
+                </div>
+              )}
 
               {aiSaveError && (
                 <div

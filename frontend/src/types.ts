@@ -385,6 +385,17 @@ export interface MemoryInfo {
   probe_method?: string;
 }
 
+export interface AIWarmupState {
+  state: "idle" | "warming" | "ready" | "error";
+  provider: string;
+  model: string;
+  started_utc?: string | null;
+  ready_utc?: string | null;
+  latency_ms?: number | null;
+  error?: string | null;
+  is_local?: boolean;
+}
+
 export interface StateSnapshot {
   server_utc: string;
   offline?: boolean;
@@ -402,6 +413,7 @@ export interface StateSnapshot {
     backend: string;
     model: string;
   };
+  ai_warmup?: AIWarmupState;
   settings: UserSettings;
   consensus: ConsensusPayload;
   visible_tiles: TileState[];

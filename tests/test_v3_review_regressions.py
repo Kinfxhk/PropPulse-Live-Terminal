@@ -598,6 +598,52 @@ class TestV3ReviewRegressions(unittest.TestCase):
                 orch_mod.state = orig_global
                 s.store.close()
 
+    def test_ai_warmup_lifecycle_visibility_and_stale_guard(self):
+        """AI warmup broadcasts warming -> ready, skips cloud auto-warmup, and cancels stale warmup on model switch."""
+        with tempfile.TemporaryDirectory() as td:
+            s = self._make_isolated_state(td)
+            s.offline = False
+            try:
+                # 1. Cloud providers must NOT auto-warmup on sync_ai_warmup_state(auto_start=True)
+                s.settings.ai = AIProviderConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test")
+                st_cloud = s.sync_ai_warmup_state(auto_start=True)
+                self.assertEqual(st_cloud["state"], "idle")
+                self.assertFalse(st_cloud["is_local"])
+
+                # 2. Local provider (ollama) transitions idle -> warming -> ready cleanly
+                async def _fake_warm(cfg, timeout_s=50.0):
+                    await asyncio.sleep(0.03)
+                    return {"ok": True, "provider": cfg.provider, "model": cfg.model, "latency_ms": 321}
+
+                async def _run_local_warmup():
+                    s.settings.ai = AIProviderConfig(provider="ollama", model="qwen2.5:7b")
+                    with mock.patch("backend.orchestrator.warmup_ai_backend", side_effect=_fake_warm):
+                        st0 = s.sync_ai_warmup_state(auto_start=True)
+                        self.assertEqual(st0["state"], "warming")
+                        self.assertTrue(st0["is_local"])
+                        self.assertIsNotNone(st0["started_utc"])
+                        self.assertEqual(s.build_state_payload()["ai_warmup"]["state"], "warming")
+                        await asyncio.sleep(0.08)
+                        self.assertEqual(s.ai_warmup["state"], "ready")
+                        self.assertEqual(s.ai_warmup["latency_ms"], 321)
+
+                        # 3. Switching model resets warmup cleanly and cancels any stale in-flight warmup
+                        s.settings.ai = AIProviderConfig(provider="ollama", model="qwen3:8b")
+                        st_sw = s.sync_ai_warmup_state(auto_start=True)
+                        self.assertEqual(st_sw["state"], "warming")
+                        self.assertEqual(st_sw["model"], "qwen3:8b")
+                        # Switch immediately to disabled before completion -> stale task must not overwrite state!
+                        s.settings.ai = AIProviderConfig(provider="disabled")
+                        st_dis = s.sync_ai_warmup_state(auto_start=True)
+                        self.assertEqual(st_dis["state"], "idle")
+                        await asyncio.sleep(0.08)
+                        self.assertEqual(s.ai_warmup["state"], "idle")
+                        self.assertEqual(s.ai_warmup["provider"], "disabled")
+
+                asyncio.run(_run_local_warmup())
+            finally:
+                s.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
