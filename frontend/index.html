@@ -5,14 +5,24 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23242428'/%3E%3Cpath stroke='white' stroke-width='2' d='M6 9v9m6-14v10m6-6v12'/%3E%3C/svg%3E" />
-    <title>PropPulse · 交易直播</title>
+    <title>PropPulse · Live Trading Terminal</title>
     <script>
-      // Apply the local appearance before the stylesheet loads.
+      // Apply the local appearance and language before the stylesheet loads.
       (() => {
-        let theme;
-        try { theme = localStorage.getItem('proppulse.theme'); } catch {}
+        let theme, lang;
+        try {
+          theme = localStorage.getItem('proppulse.theme');
+          lang = localStorage.getItem('proppulse.lang');
+        } catch {}
         document.documentElement.dataset.theme = ['light','dark','proton'].includes(theme)
           ? theme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        if (lang === 'en') {
+          document.documentElement.lang = 'en';
+          document.title = 'PropPulse · Live Trading Terminal';
+        } else if (lang === 'zh') {
+          document.documentElement.lang = 'zh-Hant-HK';
+          document.title = 'PropPulse · 交易直播';
+        }
       })();
     </script>
   </head>

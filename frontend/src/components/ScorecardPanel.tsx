@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Download, RotateCcw, Sparkles, Trophy, X } from "lucide-react";
 import { api } from "../api";
-import { bi, type UILang } from "../i18n";
+import { bi, tServerText, type UILang } from "../i18n";
 import type { OraclePayload, ScorecardPayload } from "../types";
 
 interface Props {
@@ -91,7 +91,10 @@ export const ScorecardPanel: React.FC<Props> = ({
       csv = "\uFEFF" + [header.map(esc).join(","), ...rows].join("\r\n");
       filename = `proppulse-oracle-${scope}-${sourceFilter}-${new Date().toISOString().slice(0, 10)}.csv`;
     } else if (data) {
-      const header = ["交易ID", "頻道", "主播", "品種", "方向", "倉位", "開倉UTC", "平倉UTC", "結果", "單筆盈虧USD", "盈虧範圍", "依據"];
+      const header =
+        lang === "en"
+          ? ["Trade ID", "Channel", "Host", "Instrument", "Direction", "Size", "Open UTC", "Close UTC", "Outcome", "PnL USD", "PnL Scope", "Evidence"]
+          : ["交易ID", "頻道", "主播", "品種", "方向", "倉位", "開倉UTC", "平倉UTC", "結果", "單筆盈虧USD", "盈虧範圍", "依據"];
       const rows = data.recent_trades.map((t) =>
         [t.id, t.channel_id, t.trader_name, t.instrument, t.direction, t.position_size, t.opened_utc, t.closed_utc, t.outcome, t.pnl_usd, t.pnl_scope ?? "trade", t.evidence]
           .map(esc)
@@ -144,7 +147,7 @@ export const ScorecardPanel: React.FC<Props> = ({
       setEditingPnlId(null);
       setPnlInput("");
     } catch (e: any) {
-      onNotifyError?.(`核實紀錄失敗：${e?.message || "未知錯誤"}`);
+      onNotifyError?.(`${bi(lang, "核實紀錄失敗：", "Failed to update record: ")}${e?.message || bi(lang, "未知錯誤", "Unknown error")}`);
     }
   };
 
@@ -155,7 +158,11 @@ export const ScorecardPanel: React.FC<Props> = ({
       !window.confirm(
         bi(
           lang,
+          bi(
+          lang,
           `確定要清空本次開機的「${lbl}」觀察紀錄、預言紀錄、發言與判斷流水？此操作無法復原。`,
+          `Clear all "${lbl}" observed trades, predictions, speech & signal logs for this session? This cannot be undone.`
+        ),
           `Clear all "${lbl}" observed logs, predictions, speech & judgments for this session? This cannot be undone.`
         )
       )
@@ -178,7 +185,7 @@ export const ScorecardPanel: React.FC<Props> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="本次觀察紀錄"
+      aria-label={bi(lang, "本次觀察紀錄", "Observed Session Log")}
       className="fixed inset-0 z-50 flex items-center justify-center p-3"
       style={{ background: "var(--shade)" }}
       onClick={onClose}
@@ -201,7 +208,7 @@ export const ScorecardPanel: React.FC<Props> = ({
             )}
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <div className="segments" role="tablist" aria-label="紀錄分類">
+                <div className="segments" role="tablist" aria-label={bi(lang, "紀錄分類", "Log View")}>
                   <button
                     type="button"
                     aria-pressed={panelView === "trades"}
@@ -240,7 +247,7 @@ export const ScorecardPanel: React.FC<Props> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <div className="segments" role="group" aria-label="資料來源篩選">
+            <div className="segments" role="group" aria-label={bi(lang, "資料來源篩選", "Source Filter")}>
               {(["live", "replay", "synthetic", "all"] as const).map((k) => (
                 <button key={k} type="button" aria-pressed={sourceFilter === k} onClick={() => setSourceFilter(k)}>
                   {lang === "en" ? SOURCE_LABELS[k][1] : SOURCE_LABELS[k][0]}
@@ -273,7 +280,7 @@ export const ScorecardPanel: React.FC<Props> = ({
               <RotateCcw className="h-3.5 w-3.5" />
               {bi(lang, "清空", "Reset")}
             </button>
-            <button type="button" onClick={onClose} className="pp-icon-btn" aria-label="關閉">
+            <button type="button" onClick={onClose} className="pp-icon-btn" aria-label={bi(lang, "關閉", "Close")}>
               <X className="h-4 w-4" />
             </button>
           </div>
@@ -396,15 +403,20 @@ export const ScorecardPanel: React.FC<Props> = ({
                               <span className="pp-mono text-[10.5px]" style={{ color: "var(--accent)" }}>{ev.instrument}</span>
                             </div>
                             <span className="pp-mono text-[10.5px]" style={{ color: "var(--muted)" }}>
-                              {new Date(ev.timestamp_utc).toLocaleTimeString()}
+                              {new Intl.DateTimeFormat("sv-SE", {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                                second: "2-digit",
+                                hour12: false,
+                              }).format(new Date(ev.timestamp_utc))}
                             </span>
                           </div>
                           <div className="text-[11.5px]" style={{ color: "var(--ink)" }}>
-                            {ev.verdict_detail}
+                            {tServerText(lang, ev.verdict_detail)}
                           </div>
                           <div className="text-[11px]" style={{ color: "var(--soft)" }}>
-                            {bi(lang, "宣稱原句：", "Claim: ")}「{ev.claim_quote}」
-                            {ev.linked_quote ? ` · ${bi(lang, "對應事前預言：", "Prior call: ")}「${ev.linked_quote}」` : ""}
+                            {bi(lang, `宣稱原句：「${ev.claim_quote}」`, `Claim: "${ev.claim_quote}"`)}
+                            {ev.linked_quote ? ` · ${bi(lang, `對應事前預言：「${ev.linked_quote}」`, `Prior call: "${ev.linked_quote}"`)}` : ""}
                           </div>
                         </div>
                       );
@@ -454,7 +466,7 @@ export const ScorecardPanel: React.FC<Props> = ({
                             </span>
                           </div>
                           <div className="truncate text-[11px]" style={{ color: "var(--soft)" }} title={p.quote_text}>
-                            「{p.quote_text}」
+                            {bi(lang, `「${p.quote_text}」`, `"${p.quote_text}"`)}
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
@@ -481,26 +493,31 @@ export const ScorecardPanel: React.FC<Props> = ({
             <>
           <div>
             <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
-              交易員觀測統計（按已決筆數排序）{loading ? "· 更新中" : ""}
+              {bi(lang, "交易員觀測統計（按已決筆數排序）", "Observed Trader Stats (Sorted by Resolved Trades)")}
+              {loading ? bi(lang, " · 更新中", " · Loading...") : ""}
             </h3>
             <div className="overflow-x-auto rounded-md border" style={{ borderColor: "var(--line)" }}>
               <table className="w-full text-left text-xs">
                 <thead style={{ background: "var(--bar)", color: "var(--soft)" }}>
                   <tr className="border-b" style={{ borderColor: "var(--rule)" }}>
-                    <th className="px-2.5 py-1.5 font-semibold">主播</th>
-                    <th className="px-2.5 py-1.5 text-right font-semibold">觀測時長</th>
-                    <th className="px-2.5 py-1.5 text-right font-semibold">勝 / 負 / 平 / ！未決</th>
-                    <th className="px-2.5 py-1.5 text-right font-semibold">已決勝率</th>
-                    <th className="px-2.5 py-1.5 text-right font-semibold">單筆累計盈虧</th>
-                    <th className="px-2.5 py-1.5 text-right font-semibold">畫面一致指</th>
-                    <th className="px-2.5 py-1.5 text-right font-semibold">下單 / 衝突</th>
+                    <th className="px-2.5 py-1.5 font-semibold">{bi(lang, "主播", "Host")}</th>
+                    <th className="px-2.5 py-1.5 text-right font-semibold">{bi(lang, "觀測時長", "Observed")}</th>
+                    <th className="px-2.5 py-1.5 text-right font-semibold">{bi(lang, "勝 / 負 / 平 / ！未決", "W / L / BE / ! Open")}</th>
+                    <th className="px-2.5 py-1.5 text-right font-semibold">{bi(lang, "已決勝率", "Win Rate")}</th>
+                    <th className="px-2.5 py-1.5 text-right font-semibold">{bi(lang, "單筆累計盈虧", "Trade P&L")}</th>
+                    <th className="px-2.5 py-1.5 text-right font-semibold">{bi(lang, "畫面一致指", "Congruence")}</th>
+                    <th className="px-2.5 py-1.5 text-right font-semibold">{bi(lang, "下單 / 衝突", "Clicks / !")}</th>
                   </tr>
                 </thead>
                 <tbody style={{ background: "var(--paper)" }}>
                   {!data || data.leaderboard.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="px-4 py-7 text-center text-xs" style={{ color: "var(--muted)" }}>
-                        目前「{lang === "en" ? SOURCE_LABELS[sourceFilter][1] : SOURCE_LABELS[sourceFilter][0]}」尚無觀測交易紀錄（僅於工具開啟期間累計）
+                        {bi(
+                          lang,
+                          `目前「${SOURCE_LABELS[sourceFilter][0]}」尚無觀測交易紀錄（僅於工具開啟期間累計）`,
+                          `No observed trades recorded in "${SOURCE_LABELS[sourceFilter][1]}" yet (session-only log).`
+                        )}
                       </td>
                     </tr>
                   ) : (
@@ -528,16 +545,20 @@ export const ScorecardPanel: React.FC<Props> = ({
                                 className="ml-1.5 rounded px-1 py-px text-[10px]"
                                 style={{ background: "var(--down-bg)", color: "var(--down)" }}
                               >
-                                日虧
+                                {bi(lang, "日虧", "Red Day")}
                               </span>
                             )}
                             {highUnresolved && (
                               <span
                                 className="pp-mono ml-1.5 rounded px-1 py-px text-[9.5px]"
                                 style={{ background: "var(--conflict-bg)", color: "var(--conflict)" }}
-                                title="未決/未知筆數比例偏高，已決勝率可能受倖存者偏差影響"
+                                title={bi(
+                                  lang,
+                                  "未決/未知筆數比例偏高，已決勝率可能受倖存者偏差影響",
+                                  "High unresolved ratio — resolved win rate may be biased"
+                                )}
                               >
-                                未知率 {row.unresolved_ratio_pct}%
+                                {bi(lang, `未知率 ${row.unresolved_ratio_pct}%`, `Unres ${row.unresolved_ratio_pct}%`)}
                               </span>
                             )}
                           </td>
@@ -548,10 +569,10 @@ export const ScorecardPanel: React.FC<Props> = ({
                             <span style={{ color: "var(--up)" }}>{row.wins}W</span> /{" "}
                             <span style={{ color: "var(--down)" }}>{row.losses}L</span> /{" "}
                             <span style={{ color: "var(--muted)" }}>{row.breakeven}BE</span> /{" "}
-                            <span className="font-semibold" style={{ color: "var(--conflict)" }}>！{row.unresolved}</span>
+                            <span className="font-semibold" style={{ color: "var(--conflict)" }}>{lang === "en" ? "!" : "！"}{row.unresolved}</span>
                           </td>
                           <td className="pp-mono px-2.5 py-1.5 text-right font-semibold" style={{ color: "var(--accent)" }}>
-                            {row.win_rate_pct !== null ? `${row.win_rate_pct}%` : "！"}
+                            {row.win_rate_pct !== null ? `${row.win_rate_pct}%` : (lang === "en" ? "!" : "！")}
                           </td>
                           <td
                             className="pp-mono px-2.5 py-1.5 text-right font-semibold"
@@ -563,14 +584,18 @@ export const ScorecardPanel: React.FC<Props> = ({
                                   ? "var(--up)"
                                   : "var(--down)",
                             }}
-                            title={`僅加總有明確單筆金額之 ${row.pnl_known_count} 筆交易，排除累計日盈虧`}
+                            title={bi(
+                              lang,
+                              `僅加總有明確單筆金額之 ${row.pnl_known_count} 筆交易，排除累計日盈虧`,
+                              `Sums only ${row.pnl_known_count} trades with explicit per-trade P&L (excludes cumulative day P&L)`
+                            )}
                           >
                             {row.pnl_known_count === 0
-                              ? "！"
+                              ? (lang === "en" ? "!" : "！")
                               : `${row.observed_pnl_usd >= 0 ? "+" : ""}$${row.observed_pnl_usd.toLocaleString()}`}
                           </td>
                           <td className="pp-mono px-2.5 py-1.5 text-right" style={{ color: "var(--soft)" }}>
-                            {row.avg_congruence !== null ? `${row.avg_congruence}` : "！"}
+                            {row.avg_congruence !== null ? `${row.avg_congruence}` : (lang === "en" ? "!" : "！")}
                           </td>
                           <td className="pp-mono px-2.5 py-1.5 text-right" style={{ color: "var(--soft)" }}>
                             {row.order_clicks} /{" "}
@@ -588,13 +613,17 @@ export const ScorecardPanel: React.FC<Props> = ({
           <div>
             <div className="mb-1.5 flex items-center justify-between">
               <h3 className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
-                最近觀測交易流水（標記「！」可手動核實結果與單筆金額，共 {totalMatching} 筆）
+                {bi(
+                  lang,
+                  `最近觀測交易流水（標記「！」可手動核實結果與單筆金額，共 ${totalMatching} 筆）`,
+                  `Recent Observed Trades (Click W/L/BE/! to Grade · ${totalMatching} total)`
+                )}
               </h3>
             </div>
             <div className="divide-y rounded-md border" style={{ borderColor: "var(--line)", background: "var(--paper)" }}>
               {!data || data.recent_trades.length === 0 ? (
                 <div className="p-4 text-center text-xs" style={{ color: "var(--muted)" }}>
-                  尚無交易事件
+                  {bi(lang, "尚無交易事件", "No trade events observed yet")}
                 </div>
               ) : (
                 data.recent_trades.map((t) => {
@@ -660,14 +689,14 @@ export const ScorecardPanel: React.FC<Props> = ({
                             {t.pnl_usd >= 0 ? "+" : ""}${t.pnl_usd}
                             {t.pnl_scope === "day" && (
                               <span className="ml-0.5 text-[9.5px] font-normal" style={{ color: "var(--muted)" }}>
-                                (日)
+                                {bi(lang, "(日)", "(day)")}
                               </span>
                             )}
                           </span>
                         )}
                         {t.evidence && (
-                          <span className="max-w-xs truncate text-[10.5px]" style={{ color: "var(--muted)" }} title={t.evidence}>
-                            {t.evidence}
+                          <span className="max-w-xs truncate text-[10.5px]" style={{ color: "var(--muted)" }} title={tServerText(lang, t.evidence)}>
+                            {tServerText(lang, t.evidence)}
                           </span>
                         )}
                       </div>
@@ -692,15 +721,15 @@ export const ScorecardPanel: React.FC<Props> = ({
                               }}
                               className="pp-btn pp-btn-solid h-[20px] px-1.5 text-[10px]"
                             >
-                              存
+                              {bi(lang, "存", "Save")}
                             </button>
                             <button
                               type="button"
                               onClick={() => handleResolve(t.id, t.outcome === "OPEN" ? "！" : t.outcome, null, true)}
                               className="pp-btn h-[20px] px-1.5 text-[10px]"
-                              title="清除誤植金額"
+                              title={bi(lang, "清除誤植金額", "Clear P&L amount")}
                             >
-                              清$
+                              {bi(lang, "清$", "Clr$")}
                             </button>
                             <button
                               type="button"
@@ -710,7 +739,7 @@ export const ScorecardPanel: React.FC<Props> = ({
                               }}
                               className="pp-btn h-[20px] px-1.5 text-[10px]"
                             >
-                              取消
+                              {bi(lang, "取消", "Cancel")}
                             </button>
                           </>
                         ) : (
@@ -721,7 +750,7 @@ export const ScorecardPanel: React.FC<Props> = ({
                               className="pp-btn h-[20px] px-1.5 text-[10px]"
                               style={{ color: "var(--up)" }}
                             >
-                              勝
+                              {bi(lang, "勝", "W")}
                             </button>
                             <button
                               type="button"
@@ -729,14 +758,14 @@ export const ScorecardPanel: React.FC<Props> = ({
                               className="pp-btn h-[20px] px-1.5 text-[10px]"
                               style={{ color: "var(--down)" }}
                             >
-                              負
+                              {bi(lang, "負", "L")}
                             </button>
                             <button
                               type="button"
                               onClick={() => handleResolve(t.id, "BREAKEVEN")}
                               className="pp-btn h-[20px] px-1.5 text-[10px]"
                             >
-                              平
+                              {bi(lang, "平", "BE")}
                             </button>
                             <button
                               type="button"
@@ -744,7 +773,7 @@ export const ScorecardPanel: React.FC<Props> = ({
                               className="pp-btn h-[20px] px-1.5 text-[10px]"
                               style={{ color: "var(--conflict)" }}
                             >
-                              ！未決
+                              {bi(lang, "！未決", "! Unres")}
                             </button>
                             <button
                               type="button"
@@ -753,7 +782,7 @@ export const ScorecardPanel: React.FC<Props> = ({
                                 setPnlInput(t.pnl_usd !== null ? String(t.pnl_usd) : "");
                               }}
                               className="pp-btn h-[20px] px-1.5 text-[10px]"
-                              title="補錄或清除單筆盈虧金額"
+                              title={bi(lang, "補錄或清除單筆盈虧金額", "Edit or clear trade P&L")}
                             >
                               $
                             </button>
@@ -773,7 +802,11 @@ export const ScorecardPanel: React.FC<Props> = ({
                   onClick={() => setTradesLimit((l) => Math.min(200, l + 50))}
                   className="pp-btn"
                 >
-                  載入更多交易（已顯示 {data.recent_trades.length} / {totalMatching}）
+                  {bi(
+                    lang,
+                    `載入更多交易（已顯示 ${data.recent_trades.length} / ${totalMatching}）`,
+                    `Load more trades (${data.recent_trades.length} / ${totalMatching})`
+                  )}
                 </button>
               </div>
             )}

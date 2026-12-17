@@ -20,7 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
-import { bi, type UILang } from "../i18n";
+import { bi, tInstrumentName, tServerText, type UILang } from "../i18n";
 import { Appearance } from "./Appearance";
 import type { DockTab } from "./SpeechFeedPanel";
 import type { AIWarmupState, ConsensusPayload, InstrumentConsensus, MemoryInfo, TileState, UserSettings } from "../types";
@@ -200,7 +200,7 @@ export const TopConsensusBar: React.FC<Props> = ({
     try {
       await api.scanDiscovery();
     } catch (e: any) {
-      onNotifyError?.(`掃描失敗：${e?.message || "未知錯誤"}`);
+      onNotifyError?.(`${bi(lang, "掃描失敗：", "Scan failed: ")}${e?.message || bi(lang, "未知錯誤", "Unknown error")}`);
     } finally {
       setScanning(false);
     }
@@ -211,21 +211,27 @@ export const TopConsensusBar: React.FC<Props> = ({
       try {
         await api.stopDemo();
       } catch (e: any) {
-        onNotifyError?.(`停止測試失敗：${e?.message || "未知錯誤"}`);
+        onNotifyError?.(`${bi(lang, "停止測試失敗：", "Stop demo failed: ")}${e?.message || bi(lang, "未知錯誤", "Unknown error")}`);
       }
       return;
     }
     const realLiveCount = visibleTiles.filter((t) => t.source_kind === "live" && t.is_live).length;
     if (
       realLiveCount > 0 &&
-      !window.confirm(`目前有 ${realLiveCount} 個實時直播正在追蹤。啟動模擬測試流會暫時覆蓋畫面，確定要啟動？`)
+      !window.confirm(
+        bi(
+          lang,
+          `目前有 ${realLiveCount} 個實時直播正在追蹤。啟動模擬測試流會暫時覆蓋畫面，確定要啟動？`,
+          `${realLiveCount} live streams are currently active. Starting Demo Mode will temporarily replace them. Continue?`
+        )
+      )
     ) {
       return;
     }
     try {
       await api.startDemo(8);
     } catch (e: any) {
-      onNotifyError?.(`啟動測試失敗：${e?.message || "未知錯誤"}`);
+      onNotifyError?.(`${bi(lang, "啟動測試失敗：", "Start demo failed: ")}${e?.message || bi(lang, "未知錯誤", "Unknown error")}`);
     }
   };
 
@@ -236,10 +242,10 @@ export const TopConsensusBar: React.FC<Props> = ({
     congruence_score?: number | null;
   }) => {
     const parts: string[] = [];
-    if (t.is_in_trade === false) parts.push("偏向");
+    if (t.is_in_trade === false) parts.push(bi(lang, "偏向", "Bias"));
     if (t.raw_contract) parts.push(t.raw_contract);
     if (t.position_size && t.position_size !== "FLAT") parts.push(t.position_size);
-    if (typeof t.congruence_score === "number") parts.push(`指${t.congruence_score}`);
+    if (typeof t.congruence_score === "number") parts.push(`${bi(lang, "指", "Score ")}${t.congruence_score}`);
     return parts.join(" · ") || "—";
   };
 
@@ -269,7 +275,7 @@ export const TopConsensusBar: React.FC<Props> = ({
           <span
             className="pp-mono hidden shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium sm:inline"
             style={{ background: "var(--paper)", color: "var(--soft)", border: "1px solid var(--rule)" }}
-            title="同屏平鋪數 / 上限（硬上限 12）"
+            title={bi(lang, "同屏平鋪數 / 上限（硬上限 12）", "Visible tiles / cap (hard max 12)")}
           >
             {visibleTiles.length}/{settings.max_tiles}
           </span>
@@ -279,7 +285,7 @@ export const TopConsensusBar: React.FC<Props> = ({
               className="hidden shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-semibold lg:inline"
               style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
             >
-              離線預覽
+              {bi(lang, "離線預覽", "Offline")}
             </span>
           )}
         </div>
@@ -466,10 +472,10 @@ export const TopConsensusBar: React.FC<Props> = ({
             type="button"
             onClick={() => setMoreMenuOpen((v) => !v)}
             aria-pressed={moreMenuOpen}
-            aria-label="更多工具"
+            aria-label={bi(lang, "更多工具", "More tools")}
             className="pp-btn xl:hidden"
             style={{ width: 26, padding: 0 }}
-            title="更多操作（全靜音、鎖位、3D、測試流、觀察紀錄）"
+            title={bi(lang, "更多操作（全靜音、鎖位、3D、測試流、觀察紀錄）", "More actions (Mute, Lock, 3D, Demo, Log)")}
           >
             <MoreHorizontal className="h-3.5 w-3.5" />
           </button>
@@ -482,19 +488,23 @@ export const TopConsensusBar: React.FC<Props> = ({
               color: (memory.shed_level || 0) >= 2 ? "var(--down)" : (memory.shed_level || 0) === 1 ? "var(--warn)" : "var(--soft)",
               border: "1px solid var(--rule)",
             }}
-            title={`本工具進程樹 ${memory.app_tree_gb ?? 0} GB / 上限 ${settings.ram_cap_gb} GB · 系統可回收 ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%`}
+            title={bi(
+              lang,
+              `本工具進程樹 ${memory.app_tree_gb ?? 0} GB / 上限 ${settings.ram_cap_gb} GB · 系統可回收 ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%`,
+              `App process tree ${memory.app_tree_gb ?? 0} GB / cap ${settings.ram_cap_gb} GB · Reclaimable ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%`
+            )}
           >
             <Cpu className="h-3 w-3" />
             {(memory.app_tree_gb ?? 0).toFixed(1)}/{settings.ram_cap_gb}G
           </div>
 
-          <Appearance />
+          <Appearance lang={lang} />
 
           <button
             type="button"
             onClick={onToggleLang}
             className="pp-btn pp-mono px-1.5 text-[10.5px] font-semibold"
-            title={bi(lang, "切換介面語言：繁體中文 / English", "Switch UI language: English / 繁體中文")}
+            title={bi(lang, "切換介面語言：繁體中文 / English", "Switch interface language to Traditional Chinese")}
             aria-label="Language"
           >
             {lang === "zh" ? "EN" : "中文"}
@@ -505,7 +515,7 @@ export const TopConsensusBar: React.FC<Props> = ({
             onClick={onOpenSettings}
             className="pp-btn relative"
             title={bi(lang, "系統設定、篩選與頻道目錄", "Settings, filters & channels")}
-            aria-label="設定"
+            aria-label={bi(lang, "設定", "Settings")}
           >
             <Settings className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">{bi(lang, "設定", "Settings")}</span>
@@ -513,7 +523,7 @@ export const TopConsensusBar: React.FC<Props> = ({
               <span
                 className="pp-mono rounded-full px-1 text-[9.5px] font-semibold"
                 style={{ background: "var(--selected)", color: "var(--accent)" }}
-                title={`已啟用 ${activeFilterCount} 項篩選`}
+                title={bi(lang, `已啟用 ${activeFilterCount} 項篩選`, `${activeFilterCount} active filters`)}
               >
                 {activeFilterCount}
               </span>
@@ -538,7 +548,7 @@ export const TopConsensusBar: React.FC<Props> = ({
             className="pp-btn justify-start"
           >
             {settings.global_overlay_enabled ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-            追蹤疊加：{settings.global_overlay_enabled ? "開" : "關"}
+            {bi(lang, `追蹤疊加：${settings.global_overlay_enabled ? "開" : "關"}`, `Tracking Overlay: ${settings.global_overlay_enabled ? "ON" : "OFF"}`)}
           </button>
           <button
             type="button"
@@ -550,7 +560,7 @@ export const TopConsensusBar: React.FC<Props> = ({
             className="pp-btn justify-start"
           >
             <Box className="h-3.5 w-3.5" />
-            3D 頭姿骨架：{settings.three_d_hud_enabled ? "開" : "關"}
+            {bi(lang, `3D 頭姿骨架：${settings.three_d_hud_enabled ? "開" : "關"}`, `3D Head-Pose HUD: ${settings.three_d_hud_enabled ? "ON" : "OFF"}`)}
           </button>
           <button
             type="button"
@@ -561,7 +571,7 @@ export const TopConsensusBar: React.FC<Props> = ({
             className="pp-btn justify-start"
           >
             <VolumeX className="h-3.5 w-3.5" />
-            全部靜音 (M)
+            {bi(lang, "全部靜音 (M)", "Mute All (M)")}
           </button>
           <button
             type="button"
@@ -573,7 +583,7 @@ export const TopConsensusBar: React.FC<Props> = ({
             className="pp-btn justify-start"
           >
             {layoutLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
-            鎖定平鋪順序 (L)：{layoutLocked ? "開" : "關"}
+            {bi(lang, `鎖定平鋪順序 (L)：${layoutLocked ? "開" : "關"}`, `Lock Tile Order (L): ${layoutLocked ? "ON" : "OFF"}`)}
           </button>
           <button
             type="button"
@@ -584,7 +594,7 @@ export const TopConsensusBar: React.FC<Props> = ({
             className="pp-btn justify-start"
           >
             <MessageSquareText className="h-3.5 w-3.5" />
-            統一語音發言串
+            {bi(lang, "統一語音發言串", "Unified Speech Feed")}
           </button>
           <button
             type="button"
@@ -606,7 +616,7 @@ export const TopConsensusBar: React.FC<Props> = ({
             className="pp-btn justify-start"
           >
             <Trophy className="h-3.5 w-3.5" />
-            本次觀察紀錄
+            {bi(lang, "本次觀察紀錄", "Observed Session Log")}
           </button>
           <button
             type="button"
@@ -617,7 +627,7 @@ export const TopConsensusBar: React.FC<Props> = ({
             className="pp-btn justify-start"
           >
             <Zap className="h-3.5 w-3.5" />
-            追到最新畫面 (S)
+            {bi(lang, "追到最新畫面 (S)", "Sync to Live Edge (S)")}
           </button>
           <button
             type="button"
@@ -629,7 +639,7 @@ export const TopConsensusBar: React.FC<Props> = ({
             className="pp-btn justify-start"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
-            重新掃描頻道
+            {bi(lang, "重新掃描頻道", "Rescan Channels")}
           </button>
           <button
             type="button"
@@ -641,7 +651,7 @@ export const TopConsensusBar: React.FC<Props> = ({
             className="pp-btn justify-start"
           >
             <FlaskConical className="h-3.5 w-3.5" />
-            {demoActive ? "停止模擬測試流" : "啟動 8 路模擬測試"}
+            {demoActive ? bi(lang, "停止模擬測試流", "Stop Demo Streams") : bi(lang, "啟動 8 路模擬測試", "Start 8-Stream Demo")}
           </button>
         </div>
       )}
@@ -734,7 +744,7 @@ export const TopConsensusBar: React.FC<Props> = ({
 
         {consensus.instruments.length === 0 ? (
           <span className="truncate text-[11px]" style={{ color: "var(--muted)" }}>
-            尚無可見直播品種（開播後即時依可見格彙算）
+            {bi(lang, "尚無可見直播品種（開播後即時依可見格彙算）", "No active instruments yet (updates live once streams connect)")}
           </span>
         ) : (
           consensus.instruments.map((inst) => {
@@ -749,16 +759,21 @@ export const TopConsensusBar: React.FC<Props> = ({
                 : "var(--warn)";
             const verdictLabel =
               inst.verdict === "LONG"
-                ? "偏多"
+                ? bi(lang, "偏多", "Bull")
                 : inst.verdict === "SHORT"
-                ? "偏空"
+                ? bi(lang, "偏空", "Bear")
                 : inst.verdict === "！"
-                ? "！分歧"
+                ? bi(lang, "！分歧", "! Split")
                 : inst.bull_count + inst.bear_count > 0
-                ? `${inst.bull_count + inst.bear_count}/${inst.total_traders}有向`
-                : "觀望";
+                ? bi(lang, `${inst.bull_count + inst.bear_count}/${inst.total_traders}有向`, `${inst.bull_count + inst.bear_count}/${inst.total_traders} Active`)
+                : bi(lang, "觀望", "Flat");
 
-            const inTradeTip = `實倉 多${inst.in_trade_bull ?? 0}/空${inst.in_trade_bear ?? 0} · 口頭偏向 多${inst.bias_bull ?? 0}/空${inst.bias_bear ?? 0}`;
+            const instDisplayName = tInstrumentName(lang, inst.instrument, inst.zh_name);
+            const inTradeTip = bi(
+              lang,
+              `實倉 多${inst.in_trade_bull ?? 0}/空${inst.in_trade_bear ?? 0} · 口頭偏向 多${inst.bias_bull ?? 0}/空${inst.bias_bear ?? 0}`,
+              `Held L:${inst.in_trade_bull ?? 0}/S:${inst.in_trade_bear ?? 0} · Verbal Bias L:${inst.bias_bull ?? 0}/S:${inst.bias_bear ?? 0}`
+            );
 
             return (
               <button
@@ -771,7 +786,11 @@ export const TopConsensusBar: React.FC<Props> = ({
                   border: `1px solid ${isSel ? "var(--accent)" : "var(--line)"}`,
                   color: "var(--ink)",
                 }}
-                title={`${inst.zh_name}（共 ${inst.total_traders} 台）· ${inTradeTip} · 觀望 ${inst.flat_count} · 待核 ${inst.uncertain_count}${inst.verdict_note ? ` · ${inst.verdict_note}` : ""}`}
+                title={bi(
+                  lang,
+                  `${instDisplayName}（共 ${inst.total_traders} 台）· ${inTradeTip} · 觀望 ${inst.flat_count} · 待核 ${inst.uncertain_count}${inst.verdict_note ? ` · ${inst.verdict_note}` : ""}`,
+                  `${instDisplayName} (${inst.total_traders} desks) · ${inTradeTip} · Flat ${inst.flat_count} · Uncertain ${inst.uncertain_count}${inst.verdict_note ? ` · ${tServerText(lang, inst.verdict_note)}` : ""}`
+                )}
               >
                 <span className="font-semibold">{inst.instrument}</span>
                 <span className="flex h-1.5 w-10 overflow-hidden rounded-full" style={{ background: "var(--track)" }}>
@@ -787,7 +806,7 @@ export const TopConsensusBar: React.FC<Props> = ({
                 </span>
                 {inst.uncertain_count > 0 && (
                   <span className="pp-mono font-bold text-[10.5px]" style={{ color: "var(--conflict)" }}>
-                    ！{inst.uncertain_count}
+                    {lang === "en" ? "!" : "！"}{inst.uncertain_count}
                   </span>
                 )}
                 <span className="text-[10.5px] font-semibold" style={{ color: verdictColor }}>
@@ -802,9 +821,9 @@ export const TopConsensusBar: React.FC<Props> = ({
           <span
             className="ml-auto shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
             style={{ background: "var(--conflict-bg)", color: "var(--conflict)" }}
-            title={consensus.global_uncertain.map((u) => `${u.trader}: ${u.reason}`).join("\n")}
+            title={consensus.global_uncertain.map((u) => `${u.trader}: ${tServerText(lang, u.reason)}`).join("\n")}
           >
-            ！ {consensus.global_uncertain.length} 台待判定
+            {bi(lang, `！ ${consensus.global_uncertain.length} 台待判定`, `! ${consensus.global_uncertain.length} Uncertain`)}
           </span>
         )}
       </div>
@@ -817,23 +836,24 @@ export const TopConsensusBar: React.FC<Props> = ({
         >
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="font-semibold" style={{ color: "var(--ink)" }}>
-              {expandedItem.instrument}（{expandedItem.zh_name}）實時分佈 — 共 {expandedItem.total_traders} 台（實倉 多{" "}
-              {expandedItem.in_trade_bull ?? 0} / 空 {expandedItem.in_trade_bear ?? 0} · 口頭偏向 多{" "}
-              {expandedItem.bias_bull ?? 0} / 空 {expandedItem.bias_bear ?? 0}）
-              {expandedItem.verdict_note ? ` · ${expandedItem.verdict_note}` : ""}
+              {bi(
+                lang,
+                `${expandedItem.instrument}（${expandedItem.zh_name}）實時分佈 — 共 ${expandedItem.total_traders} 台（實倉 多 ${expandedItem.in_trade_bull ?? 0} / 空 ${expandedItem.in_trade_bear ?? 0} · 口頭偏向 多 ${expandedItem.bias_bull ?? 0} / 空 ${expandedItem.bias_bear ?? 0}）${expandedItem.verdict_note ? ` · ${expandedItem.verdict_note}` : ""}`,
+                `${expandedItem.instrument} (${tInstrumentName(lang, expandedItem.instrument, expandedItem.zh_name)}) Live Breakdown — ${expandedItem.total_traders} desks (Held L:${expandedItem.in_trade_bull ?? 0} / S:${expandedItem.in_trade_bear ?? 0} · Verbal Bias L:${expandedItem.bias_bull ?? 0} / S:${expandedItem.bias_bear ?? 0})${expandedItem.verdict_note ? ` · ${tServerText(lang, expandedItem.verdict_note)}` : ""}`
+              )}
             </div>
             <button type="button" onClick={() => setSelectedInst(null)} className="pp-btn h-[22px] text-[11px]">
-              收合
+              {bi(lang, "收合", "Close")}
             </button>
           </div>
 
           <div className="grid grid-cols-1 gap-2 md:grid-cols-4">
             <div className="rounded-md border p-2" style={{ borderColor: "var(--rule)", background: "var(--up-bg)" }}>
               <div className="mb-1 text-[11px] font-semibold" style={{ color: "var(--up)" }}>
-                ▲ 看升（{expandedItem.bull_count} · {expandedItem.bull_pct}%）
+                {bi(lang, `▲ 看升（${expandedItem.bull_count} · ${expandedItem.bull_pct}%）`, `▲ Bullish (${expandedItem.bull_count} · ${expandedItem.bull_pct}%)`)}
               </div>
               {expandedItem.bull_traders.length === 0 ? (
-                <div className="text-[11px]" style={{ color: "var(--muted)" }}>無</div>
+                <div className="text-[11px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
               ) : (
                 expandedItem.bull_traders.map((t) => (
                   <button
@@ -857,10 +877,10 @@ export const TopConsensusBar: React.FC<Props> = ({
 
             <div className="rounded-md border p-2" style={{ borderColor: "var(--rule)", background: "var(--down-bg)" }}>
               <div className="mb-1 text-[11px] font-semibold" style={{ color: "var(--down)" }}>
-                ▼ 看跌（{expandedItem.bear_count} · {expandedItem.bear_pct}%）
+                {bi(lang, `▼ 看跌（${expandedItem.bear_count} · ${expandedItem.bear_pct}%）`, `▼ Bearish (${expandedItem.bear_count} · ${expandedItem.bear_pct}%)`)}
               </div>
               {expandedItem.bear_traders.length === 0 ? (
-                <div className="text-[11px]" style={{ color: "var(--muted)" }}>無</div>
+                <div className="text-[11px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
               ) : (
                 expandedItem.bear_traders.map((t) => (
                   <button
@@ -884,10 +904,10 @@ export const TopConsensusBar: React.FC<Props> = ({
 
             <div className="rounded-md border p-2" style={{ borderColor: "var(--rule)", background: "var(--warn-bg)" }}>
               <div className="mb-1 text-[11px] font-semibold" style={{ color: "var(--warn)" }}>
-                ─ 觀望/空倉（{expandedItem.flat_count} · {expandedItem.flat_pct}%）
+                {bi(lang, `─ 觀望/空倉（${expandedItem.flat_count} · ${expandedItem.flat_pct}%）`, `─ Flat / Watching (${expandedItem.flat_count} · ${expandedItem.flat_pct}%)`)}
               </div>
               {expandedItem.flat_traders.length === 0 ? (
-                <div className="text-[11px]" style={{ color: "var(--muted)" }}>無</div>
+                <div className="text-[11px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
               ) : (
                 expandedItem.flat_traders.map((t) => (
                   <button
@@ -909,10 +929,10 @@ export const TopConsensusBar: React.FC<Props> = ({
 
             <div className="rounded-md border p-2" style={{ borderColor: "var(--rule)", background: "var(--conflict-bg)" }}>
               <div className="mb-1 text-[11px] font-semibold" style={{ color: "var(--conflict)" }}>
-                ！ 衝突/無法判定（{expandedItem.uncertain_count}）
+                {bi(lang, `！ 衝突/無法判定（${expandedItem.uncertain_count}）`, `! Conflict / Uncertain (${expandedItem.uncertain_count})`)}
               </div>
               {expandedItem.uncertain_traders.length === 0 ? (
-                <div className="text-[11px]" style={{ color: "var(--muted)" }}>無</div>
+                <div className="text-[11px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
               ) : (
                 expandedItem.uncertain_traders.map((t) => (
                   <button

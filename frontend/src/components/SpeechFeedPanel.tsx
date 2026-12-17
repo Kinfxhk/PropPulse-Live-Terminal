@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Flame, Headphones, Loader2, Search, Send, Settings, Sparkles, Trash2, X } from "lucide-react";
 import { api } from "../api";
-import { bi, type UILang } from "../i18n";
+import { bi, tServerText, type UILang } from "../i18n";
 import type { AIChatMessage, AIProviderConfig, AIWarmupState, JudgmentItem, TileState, UtteranceItem } from "../types";
 
 export type DockTab = "judgments" | "speech" | "all" | "ai_chat";
@@ -189,7 +189,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
           { label: "What did host just say?", q: "Summarize what the host(s) just shared and their key levels in the last window." },
           { label: "All-desk summary", q: "Give a concise bullet summary across all active live streams: instruments, bias, entries, and disagreements." },
           { label: "Compare Entries / SL / TP", q: "List every active position's entry price, stop loss, take profit, and timeframe visible on screen." },
-          { label: "Flag ！ conflicts", q: "Highlight any ！ conflicts, speech-vs-chart contradictions, red days, or unverified 'I told you' brags." },
+          { label: "Flag ! conflicts", q: "Highlight any ! conflicts, speech-vs-chart contradictions, red days, or unverified 'I told you' brags." },
         ]
       : [
           { label: "剛才主播講咗咩？", q: "幫我快速整理剛才主播分享的重點觀點、關鍵價位同操作思路。" },
@@ -284,12 +284,17 @@ export const SpeechFeedPanel: React.FC<Props> = ({
     return judgments.filter((j) => {
       if (alertsOnly && !j.is_alert && j.congruence_level !== "！") return false;
       if (selectedTrader !== "ALL" && j.trader_name !== selectedTrader) return false;
-      if (q && !`${j.trader_name} ${j.instrument} ${j.headline} ${j.commentary}`.toLowerCase().includes(q)) {
+      if (
+        q &&
+        !`${j.trader_name} ${j.instrument} ${j.headline} ${j.commentary} ${tServerText(lang, j.headline)} ${tServerText(lang, j.commentary)}`
+          .toLowerCase()
+          .includes(q)
+      ) {
         return false;
       }
       return true;
     });
-  }, [judgments, query, alertsOnly, selectedTrader]);
+  }, [judgments, query, alertsOnly, selectedTrader, lang]);
 
   const mergedTimeline = useMemo(() => {
     const combined: (
@@ -351,10 +356,10 @@ export const SpeechFeedPanel: React.FC<Props> = ({
         </div>
 
         <div className="mb-0.5 text-[11px] font-semibold" style={{ color: accentColor }}>
-          {j.headline}
+          {tServerText(lang, j.headline)}
         </div>
         <p className="text-[11px] leading-snug" style={{ color: "var(--soft)" }}>
-          {j.commentary}
+          {tServerText(lang, j.commentary)}
         </p>
 
         {j.metrics && j.metrics.length > 0 && (
@@ -365,7 +370,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                 className="pp-mono rounded px-1 py-px text-[9.5px]"
                 style={{ background: "var(--bar)", color: "var(--muted)", border: "1px solid var(--rule)" }}
               >
-                {m}
+                {tServerText(lang, m)}
               </span>
             ))}
           </div>
@@ -414,7 +419,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
               </span>
             )}
             <span className="text-[10px] font-semibold" style={{ color: dirCol }}>
-              {it.direction}
+              {it.direction === "！" && lang === "en" ? "!" : it.direction}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1">
@@ -428,14 +433,14 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                 onSoloChannel(it.channel_id);
               }}
               className="pp-icon-btn"
-              title="獨聽這位主播（本分頁獨立控制）"
+              title={bi(lang, "獨聽這位主播（本分頁獨立控制）", "Solo this host (local tab audio)")}
             >
               <Headphones className="h-3 w-3" />
             </button>
           </div>
         </div>
         <p className="text-[11.5px] leading-snug" style={{ color: "var(--ink)" }}>
-          {it.text}
+          {lang === "en" ? it.text.replace(/^\[旁白\/來賓\]/, "[Guest/VO]") : it.text}
         </p>
         {it.conflict_reason && (
           <div
@@ -443,7 +448,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
             style={{ background: "var(--conflict-bg)", color: "var(--conflict)" }}
           >
             <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
-            <span>！ {it.conflict_reason}</span>
+            <span>{bi(lang, "！", "!")} {tServerText(lang, it.conflict_reason)}</span>
           </div>
         )}
       </div>
@@ -461,7 +466,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
       />
       {/* Starts strictly below 67px sticky header on <1024px so Close X is NEVER occluded! */}
       <aside
-        aria-label="追蹤判斷與統一發言面板"
+        aria-label={bi(lang, "追蹤判斷與統一發言面板", "Tracking signals and unified speech dock")}
         className="fixed bottom-0 right-0 top-[67px] z-40 flex w-full max-w-[360px] shrink-0 flex-col border-l lg:static lg:top-auto lg:h-full lg:w-[340px]"
         style={{ background: "var(--paper)", borderColor: "var(--line)", boxShadow: "var(--float)" }}
       >
@@ -470,7 +475,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
           className="flex h-9 items-center justify-between gap-1 border-b px-2"
           style={{ background: "var(--bar)", borderColor: "var(--rule)" }}
         >
-          <div className="segments" role="tablist" aria-label="追蹤資訊面板">
+          <div className="segments" role="tablist" aria-label={bi(lang, "追蹤資訊面板", "Tracking telemetry tabs")}>
             <button
               type="button"
               aria-pressed={activeTab === "judgments"}
@@ -500,7 +505,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
               {bi(lang, "AI 助手", "AI Chat")}
             </button>
           </div>
-          <button type="button" onClick={onClose} className="pp-icon-btn" aria-label="關閉面板">
+          <button type="button" onClick={onClose} className="pp-icon-btn" aria-label={bi(lang, "關閉面板", "Close dock")}>
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
@@ -688,7 +693,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                     {bi(
                       lang,
                       "聊天或播報太快漏聽？點上方快捷問題或直接提問，系統會將最近 5–60 分鐘的實時語音轉錄、進場/SL/TP 圖表讀數與 ！ 矛盾紀錄交給本機或雲端 AI 整理。支援 LM Studio、Ollama、llama.cpp、OpenAI、Claude、Gemini 及本機 CLI。",
-                      "Missed what a trader just shared? Ask about a single host or synthesize all live desks using timestamped transcripts, chart entry/SL/TP levels, and ！ conflict logs via LM Studio, Ollama, llama.cpp, Cloud APIs, or local CLIs."
+                      "Missed what a trader just shared? Ask about a single host or synthesize all live desks using timestamped transcripts, chart entry/SL/TP levels, and ! conflict logs via LM Studio, Ollama, llama.cpp, Cloud APIs, or local CLIs."
                     )}
                   </p>
                 </div>
@@ -800,7 +805,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                 <input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="搜尋評論、動作判定、發言..."
+                  placeholder={bi(lang, "搜尋評論、動作判定、發言...", "Search signals, actions, transcripts...")}
                   className="pp-input w-full py-1 pl-7 pr-2 text-[11.5px]"
                 />
               </div>
@@ -809,9 +814,9 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                   value={selectedTrader}
                   onChange={(e) => setSelectedTrader(e.target.value)}
                   className="pp-input max-w-[130px] px-1.5 py-0.5 text-[11px]"
-                  aria-label="主播篩選"
+                  aria-label={bi(lang, "主播篩選", "Filter by host")}
                 >
-                  <option value="ALL">全部主播</option>
+                  <option value="ALL">{bi(lang, "全部主播", "All Hosts")}</option>
                   {traders.map((t) => (
                     <option key={t} value={t}>
                       {t}
@@ -825,7 +830,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                     aria-pressed={tradeOnly}
                     className="pp-btn h-[22px] text-[11px]"
                   >
-                    只看交易
+                    {bi(lang, "只看交易", "Trades only")}
                   </button>
                 )}
                 <button
@@ -834,7 +839,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                   aria-pressed={alertsOnly}
                   className="pp-btn h-[22px] text-[11px]"
                 >
-                  只看警示/！
+                  {bi(lang, "只看警示/！", "Alerts / !")}
                 </button>
               </div>
             </div>
@@ -844,7 +849,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
               {activeTab === "judgments" ? (
                 filteredJudgments.length === 0 ? (
                   <div className="py-10 text-center text-xs" style={{ color: "var(--muted)" }}>
-                    等待即時臉部與動作追蹤評估...
+                    {bi(lang, "等待即時臉部與動作追蹤評估...", "Waiting for live facial & action tracking signals...")}
                   </div>
                 ) : (
                   filteredJudgments.map(renderJudgmentCard)
@@ -852,14 +857,14 @@ export const SpeechFeedPanel: React.FC<Props> = ({
               ) : activeTab === "speech" ? (
                 filteredSpeech.length === 0 ? (
                   <div className="py-10 text-center text-xs" style={{ color: "var(--muted)" }}>
-                    尚無符合條件的語音發言
+                    {bi(lang, "尚無符合條件的語音發言", "No matching speech transcripts yet")}
                   </div>
                 ) : (
                   filteredSpeech.map(renderSpeechCard)
                 )
               ) : mergedTimeline.length === 0 ? (
                 <div className="py-10 text-center text-xs" style={{ color: "var(--muted)" }}>
-                  等待實時追蹤與發言事件...
+                  {bi(lang, "等待實時追蹤與發言事件...", "Waiting for live tracking & speech events...")}
                 </div>
               ) : (
                 mergedTimeline.map((entry) =>

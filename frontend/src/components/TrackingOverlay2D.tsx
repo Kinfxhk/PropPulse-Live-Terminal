@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef } from "react";
+import { bi, tServerText, type UILang } from "../i18n";
 import type { OverlayTelemetry, TileState } from "../types";
 
 interface Props {
   tile: TileState;
   enabled: boolean;
+  lang?: UILang;
   videoRef?: React.RefObject<HTMLVideoElement | null>;
 }
 
@@ -51,7 +53,7 @@ function fitTextToWidth(ctx: CanvasRenderingContext2D, text: string, maxW: numbe
  *   to the displayed video frame's presentation timestamp (zero box/face drift!)
  * - Strictly clipped inside the rendered `object-contain` video rect
  */
-export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, videoRef }) => {
+export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh", videoRef }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ptsRingRef = useRef<OverlayTelemetry[]>([]);
   const tileRef = useRef<TileState>(tile);
@@ -270,7 +272,7 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, videoRef }) 
       // 6. Explicit `！` Contradiction Callout Banner
       if (curTile.conflicts && curTile.conflicts.length > 0 && w > 80) {
         ctx.save();
-        const rawMsg = `！ 衝突：${curTile.conflicts[0].reason}`;
+        const rawMsg = `${bi(lang, "！ 衝突：", "! Conflict: ")}${tServerText(lang, curTile.conflicts[0].reason)}`;
         ctx.font = "600 10.5px -apple-system, BlinkMacSystemFont, sans-serif";
         const maxBoxW = Math.max(64, w - 16);
         const fitted = fitTextToWidth(ctx, rawMsg, maxBoxW - 14);
@@ -288,7 +290,7 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, videoRef }) 
       }
       ctx.restore();
     },
-    [enabled, videoRef, pickSyncedOverlay]
+    [enabled, lang, videoRef, pickSyncedOverlay]
   );
 
   useEffect(() => {

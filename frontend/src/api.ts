@@ -256,9 +256,9 @@ export function fmtSubs(n: number): string {
   return String(n);
 }
 
-export function fmtCountdown(sec: number | null): string {
+export function fmtCountdown(sec: number | null, lang: "zh" | "en" = "zh"): string {
   if (sec === null) return "";
-  if (sec <= 0) return "待確認";
+  if (sec <= 0) return lang === "en" ? "Pending" : "待確認";
   if (sec < 60) return `${Math.max(1, Math.floor(sec))}s`;
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);

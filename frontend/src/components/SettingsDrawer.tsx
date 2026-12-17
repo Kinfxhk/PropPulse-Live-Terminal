@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, CheckCircle2, ClipboardPaste, Cpu, FileText, Flame, Loader2, Pin, Plus, RefreshCw, RotateCcw, Settings, Sparkles, Terminal, Trash2, Upload, X } from "lucide-react";
 import { api, fmtCountdown, fmtSubs } from "../api";
-import { bi, type UILang } from "../i18n";
+import { bi, tServerText, type UILang } from "../i18n";
 import type { AIDiscoveryResult, AIProviderConfig, AIProviderKind, AIWarmupState, CLIToolKind, ChannelSummary, UserSettings } from "../types";
 
 export type SettingsTab = "system" | "ai" | "filters" | "channels";
@@ -22,24 +22,24 @@ interface Props {
 const FIRMS = ["Topstep", "Apex", "Tradeify", "Lucid", "Take Profit Trader", "MyFundedFutures", "NinjaTrader", "FundedNext"];
 const PLATFORMS = ["youtube", "kick", "twitch", "custom"];
 const LANGS = [
-  { id: "en", label: "English" },
-  { id: "zh", label: "中文" },
+  { id: "en", zh: "English", en: "English" },
+  { id: "zh", zh: "中文", en: "Chinese" },
 ];
 const INSTRUMENTS = ["NQ", "ES", "GC", "CL", "YM", "RTY", "SI", "EURUSD", "USDJPY", "GBPUSD", "XAUUSD", "BTC"];
 const TIMEZONES = [
-  { id: "Asia/Hong_Kong", label: "香港 / 台北 (UTC+8)" },
-  { id: "America/New_York", label: "紐約 (ET)" },
-  { id: "America/Chicago", label: "芝加哥 (CT / CME)" },
-  { id: "Europe/London", label: "倫敦 (GMT/BST)" },
-  { id: "Asia/Tokyo", label: "東京 (JST)" },
-  { id: "Asia/Singapore", label: "新加坡 (SGT)" },
-  { id: "UTC", label: "UTC" },
+  { id: "Asia/Hong_Kong", zh: "香港 / 台北 (UTC+8)", en: "Hong Kong / Taipei (UTC+8)" },
+  { id: "America/New_York", zh: "紐約 (ET)", en: "New York (ET)" },
+  { id: "America/Chicago", zh: "芝加哥 (CT / CME)", en: "Chicago (CT / CME)" },
+  { id: "Europe/London", zh: "倫敦 (GMT/BST)", en: "London (GMT/BST)" },
+  { id: "Asia/Tokyo", zh: "東京 (JST)", en: "Tokyo (JST)" },
+  { id: "Asia/Singapore", zh: "新加坡 (SGT)", en: "Singapore (SGT)" },
+  { id: "UTC", zh: "UTC", en: "UTC" },
 ];
 const LIGHTS = [
-  { id: "green", label: "已進場 (綠)" },
-  { id: "yellow", label: "觀望 (黃)" },
-  { id: "red", label: "當日虧損 (紅)" },
-  { id: "conflict", label: "！ 衝突待核" },
+  { id: "green", zh: "已進場 (綠)", en: "In Trade (Green)" },
+  { id: "yellow", zh: "觀望 (黃)", en: "Watching (Yellow)" },
+  { id: "red", zh: "當日虧損 (紅)", en: "Red Day (Red)" },
+  { id: "conflict", zh: "！ 衝突待核", en: "! Conflict" },
 ];
 
 const DEFAULT_AI_CONFIG: AIProviderConfig = {
@@ -247,11 +247,11 @@ export const SettingsDrawer: React.FC<Props> = ({
     const name = newName.trim();
     const url = newUrl.trim();
     if (!name || !url) {
-      setAddError("請填寫交易員名稱與直播網址");
+      setAddError(bi(lang, "請填寫交易員名稱與直播網址", "Please enter trader name and stream URL"));
       return;
     }
     if (!url.startsWith("https://") && !url.startsWith("http://")) {
-      setAddError("網址必須以 https:// 或 http:// 開頭");
+      setAddError(bi(lang, "網址必須以 https:// 或 http:// 開頭", "URL must start with https:// or http://"));
       return;
     }
     const parsedSubs = newSubs.trim() === "" ? 0 : Math.max(0, Math.floor(Number(newSubs) || 0));
@@ -387,11 +387,11 @@ export const SettingsDrawer: React.FC<Props> = ({
   };
 
   const handleDeleteCustom = async (cid: string, name: string) => {
-    if (!window.confirm(`確定刪除自訂頻道「${name}」？`)) return;
+    if (!window.confirm(bi(lang, `確定刪除自訂頻道「${name}」？`, `Delete custom channel "${name}"?`))) return;
     try {
       await api.deleteCustomChannel(cid);
     } catch (err: any) {
-      onNotifyError?.(`刪除頻道失敗：${err?.message || "未知錯誤"}`);
+      onNotifyError?.(`${bi(lang, "刪除頻道失敗：", "Failed to delete channel: ")}${err?.message || bi(lang, "未知錯誤", "Unknown error")}`);
     }
   };
 
@@ -411,7 +411,7 @@ export const SettingsDrawer: React.FC<Props> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="系統設定與頻道目錄"
+      aria-label={bi(lang, "系統設定與頻道目錄", "System settings and channel catalog")}
       className="fixed inset-0 z-50 flex justify-end"
       style={{ background: "var(--shade)" }}
       onClick={onClose}
@@ -428,10 +428,10 @@ export const SettingsDrawer: React.FC<Props> = ({
           <div className="flex items-center gap-1.5">
             <Settings className="h-4 w-4" style={{ color: "var(--accent)" }} />
             <h2 className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
-              系統設定、篩選與 {allChannels.length} 頻道目錄
+              {bi(lang, `系統設定、篩選與 ${allChannels.length} 頻道目錄`, `Settings, Filters & ${allChannels.length} Channels`)}
             </h2>
           </div>
-          <button type="button" onClick={onClose} className="pp-icon-btn" aria-label="關閉設定">
+          <button type="button" onClick={onClose} className="pp-icon-btn" aria-label={bi(lang, "關閉設定", "Close settings")}>
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -466,7 +466,7 @@ export const SettingsDrawer: React.FC<Props> = ({
             <>
               <div className="space-y-1.5">
                 <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                  記憶體上限保護（跨平台 macOS / Linux / Windows）
+                  {bi(lang, "記憶體上限保護（跨平台 macOS / Linux / Windows）", "RAM Ceiling Guard (macOS / Linux / Windows)")}
                 </label>
                 <div className="grid grid-cols-3 gap-1.5">
                   {([16, 24, 32] as const).map((cap) => (
@@ -477,19 +477,23 @@ export const SettingsDrawer: React.FC<Props> = ({
                       onClick={() => onUpdateSettings({ ram_cap_gb: cap })}
                       className="pp-btn h-8"
                     >
-                      {cap} GB {cap === 16 ? "精省" : cap === 24 ? "平衡" : "高配"}
+                      {cap} GB {cap === 16 ? bi(lang, "精省", "Eco") : cap === 24 ? bi(lang, "平衡", "Balanced") : bi(lang, "高配", "Pro")}
                     </button>
                   ))}
                 </div>
                 <p className="text-[11px]" style={{ color: "var(--muted)" }}>
-                  達 80% / 90% / 95% 上限時依序降載小框 CV FPS 至純看直播，並設 15 秒回復滯後防震盪。
+                  {bi(
+                    lang,
+                    "達 80% / 90% / 95% 上限時依序降載小框 CV FPS 至純看直播，並設 15 秒回復滯後防震盪。",
+                    "Gracefully degrades compact tile CV FPS at 80% / 90% / 95% ceiling with 15s hysteresis."
+                  )}
                 </p>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="space-y-1">
                   <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                    同屏上限：{draftMaxTiles} 個（硬上限 12）
+                    {bi(lang, `同屏上限：${draftMaxTiles} 個（硬上限 12）`, `Max Tiles: ${draftMaxTiles} (Hard Cap 12)`)}
                   </label>
                   <input
                     type="range"
@@ -506,16 +510,16 @@ export const SettingsDrawer: React.FC<Props> = ({
                 </div>
                 <div className="space-y-1">
                   <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                    平鋪版面模式
+                    {bi(lang, "平鋪版面模式", "Wall Layout Mode")}
                   </label>
                   <select
                     value={settings.layout_mode}
                     onChange={(e) => onUpdateSettings({ layout_mode: e.target.value as UserSettings["layout_mode"] })}
                     className="pp-input w-full px-2 py-1"
                   >
-                    <option value="bento">訂閱數加權大小框 (Bento)</option>
-                    <option value="grid">均分網格 (Equal Grid)</option>
-                    <option value="focus">單一大焦點模式 (Focus)</option>
+                    <option value="bento">{bi(lang, "訂閱數加權大小框 (Bento)", "Subscriber-Weighted (Bento)")}</option>
+                    <option value="grid">{bi(lang, "均分網格 (Equal Grid)", "Equal Grid")}</option>
+                    <option value="focus">{bi(lang, "單一大焦點模式 (Focus)", "Single Hero (Focus)")}</option>
                   </select>
                 </div>
               </div>
@@ -523,37 +527,37 @@ export const SettingsDrawer: React.FC<Props> = ({
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="space-y-1">
                   <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                    AI 分析引擎模式
+                    {bi(lang, "AI 分析引擎模式", "AI Analysis Mode")}
                   </label>
                   <select
                     value={settings.analysis_mode}
                     onChange={(e) => onUpdateSettings({ analysis_mode: e.target.value as UserSettings["analysis_mode"] })}
                     className="pp-input w-full px-2 py-1"
                   >
-                    <option value="full">全能（表情+動作+語音+OCR）</option>
-                    <option value="audio_ocr">省資源（僅語音+OCR）</option>
-                    <option value="watch_only">純看直播（暫停 AI）</option>
+                    <option value="full">{bi(lang, "全能（表情+動作+語音+OCR）", "Full (Face+Pose+ASR+OCR)")}</option>
+                    <option value="audio_ocr">{bi(lang, "省資源（僅語音+OCR）", "Light (ASR + OCR Only)")}</option>
+                    <option value="watch_only">{bi(lang, "純看直播（暫停 AI）", "Watch Only (AI Paused)")}</option>
                   </select>
                 </div>
                 <div className="space-y-1">
                   <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                    Whisper 快速穩定模型
+                    {bi(lang, "Whisper 快速穩定模型", "Whisper ASR Model")}
                   </label>
                   <select
                     value={settings.whisper_model}
                     onChange={(e) => onUpdateSettings({ whisper_model: e.target.value })}
                     className="pp-input w-full px-2 py-1"
                   >
-                    <option value="tiny">tiny (極速 ~150MB)</option>
-                    <option value="base">base (推薦·穩定多語 ~350MB)</option>
-                    <option value="small">small (較準多語 ~650MB)</option>
+                    <option value="tiny">{bi(lang, "tiny (極速 ~150MB)", "tiny (Fastest ~150MB)")}</option>
+                    <option value="base">{bi(lang, "base (推薦·穩定多語 ~350MB)", "base (Recommended ~350MB)")}</option>
+                    <option value="small">{bi(lang, "small (較準多語 ~650MB)", "small (Higher Accuracy ~650MB)")}</option>
                   </select>
                 </div>
               </div>
 
               <div className="space-y-1">
                 <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                  顯示時區（排程與時間軸對齊）
+                  {bi(lang, "顯示時區（排程與時間軸對齊）", "Display Timezone (Schedule & Timeline Alignment)")}
                 </label>
                 <select
                   value={settings.target_timezone}
@@ -562,7 +566,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                 >
                   {TIMEZONES.map((tz) => (
                     <option key={tz.id} value={tz.id}>
-                      {tz.label}
+                      {bi(lang, tz.zh, tz.en)}
                     </option>
                   ))}
                 </select>
@@ -573,12 +577,12 @@ export const SettingsDrawer: React.FC<Props> = ({
                 style={{ background: "var(--bg)", borderColor: "var(--line)" }}
               >
                 <div className="font-semibold" style={{ color: "var(--ink)" }}>
-                  低延遲與落後修復
+                  {bi(lang, "低延遲與落後修復", "Low-Latency & Drift Recovery")}
                 </div>
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
                     <label className="pp-mono text-[11px]" style={{ color: "var(--soft)" }}>
-                      警告閾值：{draftWarnS}s
+                      {bi(lang, `警告閾值：${draftWarnS}s`, `Warn Threshold: ${draftWarnS}s`)}
                     </label>
                     <input
                       type="range"
@@ -598,7 +602,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                   </div>
                   <div>
                     <label className="pp-mono text-[11px]" style={{ color: "var(--soft)" }}>
-                      落後警示：{draftAlertS}s
+                      {bi(lang, `落後警示：${draftAlertS}s`, `Lag Alert: ${draftAlertS}s`)}
                     </label>
                     <input
                       type="range"
@@ -624,7 +628,13 @@ export const SettingsDrawer: React.FC<Props> = ({
                     onChange={(e) => onUpdateSettings({ auto_soft_catchup: e.target.checked })}
                     className="mt-0.5"
                   />
-                  <span>自動 1.25× 無痛追趕緩衝落後（超過 4.5s 自動瞬間跳到最新影格）</span>
+                  <span>
+                    {bi(
+                      lang,
+                      "自動 1.25× 無痛追趕緩衝落後（超過 4.5s 自動瞬間跳到最新影格）",
+                      "Auto 1.25× smooth buffer catch-up (snaps directly to live edge above 4.5s)"
+                    )}
+                  </span>
                 </label>
                 <label className="flex items-start gap-2" style={{ color: "var(--soft)" }}>
                   <input
@@ -633,7 +643,13 @@ export const SettingsDrawer: React.FC<Props> = ({
                     onChange={(e) => onUpdateSettings({ prefer_lowest_latency_mirror: e.target.checked })}
                     className="mt-0.5"
                   />
-                  <span>多平台偏好順序（Kick / Twitch 優先於 YouTube）</span>
+                  <span>
+                    {bi(
+                      lang,
+                      "多平台偏好順序（Kick / Twitch 優先於 YouTube）",
+                      "Multi-platform latency priority (prefer Kick / Twitch over YouTube)"
+                    )}
+                  </span>
                 </label>
               </div>
 
@@ -648,7 +664,13 @@ export const SettingsDrawer: React.FC<Props> = ({
                     onChange={(e) => onUpdateSettings({ red_overrides_green: e.target.checked })}
                     className="mt-0.5"
                   />
-                  <span>當日已虧損且仍在持倉時，主燈優先顯示紅燈（關閉則顯示綠燈＋紅邊框與日負標記）</span>
+                  <span>
+                    {bi(
+                      lang,
+                      "當日已虧損且仍在持倉時，主燈優先顯示紅燈（關閉則顯示綠燈＋紅邊框與日負標記）",
+                      "Red Day overrides Green In-Trade light (when off: green light + red border & badge)"
+                    )}
+                  </span>
                 </label>
                 <label className="flex items-start gap-2" style={{ color: "var(--soft)" }}>
                   <input
@@ -657,7 +679,13 @@ export const SettingsDrawer: React.FC<Props> = ({
                     onChange={(e) => onUpdateSettings({ show_offline_tiles: e.target.checked })}
                     className="mt-0.5"
                   />
-                  <span>平鋪區顯示未開播灰燈頻道（含下次開播時間倒數）</span>
+                  <span>
+                    {bi(
+                      lang,
+                      "平鋪區顯示未開播灰燈頻道（含下次開播時間倒數）",
+                      "Show offline grey tiles on wall (with countdown to next broadcast)"
+                    )}
+                  </span>
                 </label>
                 <label className="flex items-start gap-2" style={{ color: "var(--soft)" }}>
                   <input
@@ -666,18 +694,24 @@ export const SettingsDrawer: React.FC<Props> = ({
                     onChange={(e) => onUpdateSettings({ cam_only: e.target.checked })}
                     className="mt-0.5"
                   />
-                  <span>只看有開 Cam 直播主（離鏡 5 分鐘寬限，轉頭不閃退）</span>
+                  <span>
+                    {bi(
+                      lang,
+                      "只看有開 Cam 直播主（離鏡 5 分鐘寬限，轉頭不閃退）",
+                      "Only show webcam hosts (5-minute grace window so head turns never flicker)"
+                    )}
+                  </span>
                 </label>
                 <div className="pt-1">
                   <label className="block text-[11px]" style={{ color: "var(--muted)" }}>
-                    yt-dlp 瀏覽器 Cookie（可選，遇 YouTube 反機器人驗證時啟用）
+                    {bi(lang, "yt-dlp 瀏覽器 Cookie（可選，遇 YouTube 反機器人驗證時啟用）", "yt-dlp Browser Cookies (optional, for YouTube bot-check bypass)")}
                   </label>
                   <select
                     value={settings.cookies_from_browser || ""}
                     onChange={(e) => onUpdateSettings({ cookies_from_browser: e.target.value || null })}
                     className="pp-input mt-1 w-full px-2 py-1"
                   >
-                    <option value="">不使用 Cookie（預設）</option>
+                    <option value="">{bi(lang, "不使用 Cookie（預設）", "None (Default)")}</option>
                     <option value="chrome">Google Chrome</option>
                     <option value="firefox">Firefox / Zen</option>
                     <option value="edge">Microsoft Edge</option>
@@ -693,22 +727,26 @@ export const SettingsDrawer: React.FC<Props> = ({
               >
                 <div>
                   <div className="font-semibold" style={{ color: "var(--ink)" }}>
-                    離線模擬測試流 (Synthetic)
+                    {bi(lang, "離線模擬測試流 (Synthetic)", "Offline Synthetic Demo Streams")}
                   </div>
                   <div className="text-[11px]" style={{ color: "var(--muted)" }}>
-                    僅用於驗證 UI 與隔離管線；已與實時直播統計嚴格分流。
+                    {bi(
+                      lang,
+                      "僅用於驗證 UI 與隔離管線；已與實時直播統計嚴格分流。",
+                      "For UI & worker isolation testing only; strictly segregated from live stats."
+                    )}
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() =>
                     (demoActive ? api.stopDemo() : api.startDemo(8)).catch((e) =>
-                      onNotifyError?.(e?.message || "操作失敗")
+                      onNotifyError?.(e?.message || bi(lang, "操作失敗", "Action failed"))
                     )
                   }
                   className={demoActive ? "pp-btn" : "pp-btn pp-btn-solid"}
                 >
-                  {demoActive ? "停止測試流" : "啟動 8 路測試"}
+                  {demoActive ? bi(lang, "停止測試流", "Stop Demo") : bi(lang, "啟動 8 路測試", "Start 8-Ch Demo")}
                 </button>
               </div>
             </>
@@ -846,7 +884,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                 <div className="space-y-2 rounded-md border p-2.5" style={{ background: "var(--bg)", borderColor: "var(--line)" }}>
                   <div className="grid grid-cols-2 gap-2">
                     <div className="space-y-1">
-                      <label className="font-semibold" style={{ color: "var(--ink)" }}>CLI 工具</label>
+                      <label className="font-semibold" style={{ color: "var(--ink)" }}>{bi(lang, "CLI 工具", "CLI Tool")}</label>
                       <select
                         value={aiDraft.cli_tool}
                         onChange={(e) => {
@@ -927,7 +965,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                         type="password"
                         value={aiDraft.api_key}
                         onChange={(e) => editAiDraft((prev) => ({ ...prev, api_key: e.target.value }))}
-                        placeholder={aiDraft.has_api_key ? "sk-•••• (留空保留原本金鑰)" : "sk-... / AIza..."}
+                        placeholder={aiDraft.has_api_key ? bi(lang, "sk-•••• (留空保留原本金鑰)", "sk-•••• (leave blank to keep existing key)") : "sk-... / AIza..."}
                         className="pp-input pp-mono w-full px-2 py-1"
                       />
                     </div>
@@ -1128,17 +1166,17 @@ export const SettingsDrawer: React.FC<Props> = ({
             <>
               <div className="flex items-center justify-between">
                 <span className="text-[11px]" style={{ color: "var(--muted)" }}>
-                  以下條件即時套用於直播牆顯示（不會中止背景已開播監控）
+                  {bi(lang, "以下條件即時套用於直播牆顯示（不會中止背景已開播監控）", "Filters apply immediately to wall display without stopping background workers")}
                 </span>
                 <button type="button" onClick={handleResetFilters} className="pp-btn h-[22px] text-[10.5px]">
                   <RotateCcw className="h-3 w-3" />
-                  重設篩選
+                  {bi(lang, "重設篩選", "Reset")}
                 </button>
               </div>
 
               <div className="space-y-1">
                 <label className="pp-mono font-semibold" style={{ color: "var(--ink)" }}>
-                  最低訂閱數篩選：{fmtSubs(draftMinSubs)}
+                  {bi(lang, `最低訂閱數篩選：${fmtSubs(draftMinSubs)}`, `Min Subscribers: ${fmtSubs(draftMinSubs)}`)}
                 </label>
                 <input
                   type="range"
@@ -1157,7 +1195,7 @@ export const SettingsDrawer: React.FC<Props> = ({
 
               <div className="space-y-1.5">
                 <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                  平台篩選
+                  {bi(lang, "平台篩選", "Platforms")}
                 </label>
                 <div className="flex flex-wrap gap-1">
                   {PLATFORMS.map((p) => (
@@ -1176,7 +1214,7 @@ export const SettingsDrawer: React.FC<Props> = ({
 
               <div className="space-y-1.5">
                 <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                  語言篩選
+                  {bi(lang, "語言篩選", "Languages")}
                 </label>
                 <div className="flex flex-wrap gap-1">
                   {LANGS.map((l) => (
@@ -1187,7 +1225,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                       onClick={() => onUpdateSettings({ filter_languages: toggleArr(settings.filter_languages, l.id) })}
                       className="pp-btn"
                     >
-                      {l.label}
+                      {bi(lang, l.zh, l.en)}
                     </button>
                   ))}
                 </div>
@@ -1195,7 +1233,7 @@ export const SettingsDrawer: React.FC<Props> = ({
 
               <div className="space-y-1.5">
                 <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                  交易品種篩選（不選＝全部）
+                  {bi(lang, "交易品種篩選（不選＝全部）", "Instruments (empty = all)")}
                 </label>
                 <div className="flex flex-wrap gap-1">
                   {INSTRUMENTS.map((inst) => (
@@ -1216,7 +1254,7 @@ export const SettingsDrawer: React.FC<Props> = ({
 
               <div className="space-y-1.5">
                 <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                  Prop Firm 篩選（不選＝全部）
+                  {bi(lang, "Prop Firm 篩選（不選＝全部）", "Prop Firms (empty = all)")}
                 </label>
                 <div className="flex flex-wrap gap-1">
                   {FIRMS.map((f) => (
@@ -1235,7 +1273,7 @@ export const SettingsDrawer: React.FC<Props> = ({
 
               <div className="space-y-1.5">
                 <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                  狀態燈號篩選（不選＝全部）
+                  {bi(lang, "狀態燈號篩選（不選＝全部）", "Status Lights (empty = all)")}
                 </label>
                 <div className="flex flex-wrap gap-1">
                   {LIGHTS.map((l) => (
@@ -1246,7 +1284,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                       onClick={() => onUpdateSettings({ filter_lights: toggleArr(settings.filter_lights, l.id) })}
                       className="pp-btn"
                     >
-                      {l.label}
+                      {bi(lang, l.zh, l.en)}
                     </button>
                   ))}
                 </div>
@@ -1374,13 +1412,13 @@ export const SettingsDrawer: React.FC<Props> = ({
                     className="pp-input px-2 py-1"
                   >
                     <option value="en">English</option>
-                    <option value="zh">中文</option>
+                    <option value="zh">{bi(lang, "中文", "Chinese")}</option>
                   </select>
                 </div>
                 <input
                   value={newUrl}
                   onChange={(e) => setNewUrl(e.target.value)}
-                  placeholder="https://youtube.com/@channel/live 或 Twitch/Kick 網址"
+                  placeholder={bi(lang, "https://youtube.com/@channel/live 或 Twitch/Kick 網址", "https://youtube.com/@channel/live or Twitch/Kick URL")}
                   className="pp-input w-full px-2 py-1"
                 />
                 {addError && (
@@ -1395,10 +1433,10 @@ export const SettingsDrawer: React.FC<Props> = ({
                     value={newSubs}
                     onChange={(e) => setNewSubs(e.target.value)}
                     className="pp-input pp-mono w-28 px-2 py-1"
-                    placeholder="訂閱數 (可為 0)"
+                    placeholder={bi(lang, "訂閱數 (可為 0)", "Subs (0 ok)")}
                   />
                   <button type="submit" disabled={adding} className="pp-btn pp-btn-solid">
-                    {adding ? "加入中..." : "加入並釘選"}
+                    {adding ? bi(lang, "加入中...", "Adding...") : bi(lang, "加入並釘選", "Add & Pin")}
                   </button>
                 </div>
               </form>
@@ -1433,12 +1471,12 @@ export const SettingsDrawer: React.FC<Props> = ({
                         </div>
                         <div className="pp-mono truncate text-[10px]" style={{ color: "var(--muted)" }}>
                           {ch.is_live
-                            ? `直播中 · ${ch.live_title || ch.active_host_name}`
+                            ? `${bi(lang, "直播中", "LIVE")} · ${tServerText(lang, ch.live_title) || ch.active_host_name}`
                             : ch.is_upcoming && ch.upcoming_countdown_s !== null
-                            ? `已建房 · 倒數 ${fmtCountdown(ch.upcoming_countdown_s)}`
+                            ? bi(lang, `已建房 · 倒數 ${fmtCountdown(ch.upcoming_countdown_s, lang)}`, `Scheduled · Starts in ${fmtCountdown(ch.upcoming_countdown_s, lang)}`)
                             : ch.schedule_next_local
-                            ? `預計 ${ch.schedule_next_local} (${ch.schedule_next_et})`
-                            : "離線"}
+                            ? `${bi(lang, "預計", "Est.")} ${ch.schedule_next_local} (${ch.schedule_next_et})`
+                            : bi(lang, "離線", "Offline")}
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-0.5">
@@ -1448,8 +1486,8 @@ export const SettingsDrawer: React.FC<Props> = ({
                             onClick={() => handleDeleteCustom(ch.channel_id, ch.channel_name)}
                             className="pp-icon-btn"
                             style={{ color: "var(--down)" }}
-                            title="刪除此自訂頻道"
-                            aria-label="刪除自訂頻道"
+                            title={bi(lang, "刪除此自訂頻道", "Delete custom channel")}
+                            aria-label={bi(lang, "刪除自訂頻道", "Delete custom channel")}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -1457,11 +1495,11 @@ export const SettingsDrawer: React.FC<Props> = ({
                         <button
                           type="button"
                           onClick={() =>
-                            api.pinSlot(ch.channel_id, !ch.pinned).catch((e) => onNotifyError?.(e?.message || "操作失敗"))
+                            api.pinSlot(ch.channel_id, !ch.pinned).catch((e) => onNotifyError?.(e?.message || bi(lang, "操作失敗", "Action failed")))
                           }
                           aria-pressed={ch.pinned}
                           className="pp-icon-btn"
-                          title={ch.pinned ? "取消釘選" : "釘選置頂"}
+                          title={ch.pinned ? bi(lang, "取消釘選", "Unpin") : bi(lang, "釘選置頂", "Pin to top")}
                         >
                           <Pin className="h-3.5 w-3.5" />
                         </button>

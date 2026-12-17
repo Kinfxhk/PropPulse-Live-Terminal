@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, FlaskConical, Pin, Plus, RefreshCw, Search, Upload, WifiOff } from "lucide-react";
 import { api, fmtCountdown, fmtSubs } from "./api";
-import { bi, readStoredLang, saveStoredLang, type UILang } from "./i18n";
+import { bi, readStoredLang, saveStoredLang, tServerText, type UILang } from "./i18n";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ScorecardPanel } from "./components/ScorecardPanel";
 import { SettingsDrawer, type SettingsTab } from "./components/SettingsDrawer";
@@ -20,6 +20,7 @@ const ThreeScissorHud = lazy(() => import("./components/ThreeScissorHud"));
  */
 const ConnectedTile = memo(function ConnectedTile({
   channelId,
+  lang,
   settings,
   isFocusedHero,
   onReportClientLag,
@@ -28,6 +29,7 @@ const ConnectedTile = memo(function ConnectedTile({
   registerTileEl,
 }: {
   channelId: string;
+  lang: UILang;
   settings: UserSettings;
   isFocusedHero: boolean;
   onReportClientLag: (channelId: string, lagSec: number) => void;
@@ -52,6 +54,7 @@ const ConnectedTile = memo(function ConnectedTile({
     <ErrorBoundary compact label={tile.active_host_name}>
       <TraderTile
         tile={tile}
+        lang={lang}
         settings={settings}
         muted={muted}
         isSolo={isSolo}
@@ -90,7 +93,7 @@ function getNextCalendarDateKey(yyyyMmDd: string): string {
   return dt.toISOString().slice(0, 10);
 }
 
-function fmtLocalTimeShort(ms: number, tz: string, todayKey: string, tomorrowKey: string): string {
+function fmtLocalTimeShort(ms: number, tz: string, todayKey: string, tomorrowKey: string, lang: UILang): string {
   try {
     const dk = getTargetDateKey(ms, tz);
     const hm = new Intl.DateTimeFormat("sv-SE", {
@@ -100,7 +103,7 @@ function fmtLocalTimeShort(ms: number, tz: string, todayKey: string, tomorrowKey
       hour12: false,
     }).format(new Date(ms));
     if (dk === todayKey) return hm;
-    if (dk === tomorrowKey) return `明日 ${hm}`;
+    if (dk === tomorrowKey) return bi(lang, `明日 ${hm}`, `Tomorrow ${hm}`);
     return `${dk.slice(5)} ${hm}`;
   } catch {
     return "—";
@@ -135,6 +138,11 @@ export default function App() {
 
   const [bootError, setBootError] = useState<string | null>(null);
   const [lang, setLang] = useState<UILang>(() => readStoredLang("zh"));
+
+  useEffect(() => {
+    document.documentElement.lang = lang === "en" ? "en" : "zh-Hant-HK";
+    document.title = lang === "en" ? "PropPulse · Live Trading Terminal" : "PropPulse · 交易直播";
+  }, [lang]);
   const [speechOpen, setSpeechOpen] = useState(false);
   const [dockTab, setDockTab] = useState<DockTab>("judgments");
   const [scorecardOpen, setScorecardOpen] = useState(false);
@@ -193,7 +201,7 @@ export default function App() {
         setInitialFeed(b.speech_feed || [], b.judgments || []);
       })
       .catch((err) => {
-        setBootError(err?.message || "無法連線至本機 PropPulse 後端（請確認服務已啟動）");
+        setBootError(err?.message || bi(readStoredLang(), "無法連線至本機 PropPulse 後端（請確認服務已啟動）", "Cannot connect to local PropPulse backend (ensure the server is running)"));
       });
   }, [applySnapshot, setInitialFeed]);
 
@@ -288,7 +296,8 @@ export default function App() {
       } catch (e: any) {
         // M09: Rollback optimistic store update on failure so UI reflects real server state!
         if (prevSettings) patchSettingsOptimistic(prevSettings);
-        notifyError(`更新設定失敗：${e?.message || "未知錯誤"}`);
+        const curLang = readStoredLang();
+        notifyError(`${bi(curLang, "更新設定失敗：", "Failed to update settings: ")}${e?.message || bi(curLang, "未知錯誤", "Unknown error")}`);
         return false;
       }
     },
@@ -307,7 +316,8 @@ export default function App() {
     try {
       await api.syncAllLatency();
     } catch (e: any) {
-      notifyError(`全域追同步失敗：${e?.message || "未知錯誤"}`);
+      const curLang = readStoredLang();
+      notifyError(`${bi(curLang, "全域追同步失敗：", "Global sync failed: ")}${e?.message || bi(curLang, "未知錯誤", "Unknown error")}`);
     }
   }, [bumpSyncSignal, notifyError]);
 
@@ -459,7 +469,7 @@ export default function App() {
     try {
       await api.scanDiscovery();
     } catch (e: any) {
-      notifyError(`重新掃描失敗：${e?.message || "未知錯誤"}`);
+      notifyError(`${bi(lang, "重新掃描失敗：", "Rescan failed: ")}${e?.message || bi(lang, "未知錯誤", "Unknown error")}`);
     } finally {
       setScanning(false);
     }
@@ -477,29 +487,40 @@ export default function App() {
 
     const enriched = all.map((ch) => {
       let targetMs: number | null = null;
-      let sourceLabel = "未定時間";
+      let sourceKind: "live" | "scheduled" | "estimated" | "pending" | "tbd" = "tbd";
       let priority = 3;
 
       if (ch.is_live) {
         priority = 0;
         targetMs = ch.stream_start_utc ? Date.parse(ch.stream_start_utc) : nowMs;
-        sourceLabel = "直播中";
+        sourceKind = "live";
       } else if (ch.is_upcoming && ch.upcoming_countdown_s !== null) {
         priority = 1;
         targetMs = anchorMs + ch.upcoming_countdown_s * 1000;
-        sourceLabel = targetMs < nowMs ? "待平台確認" : "平台排程";
+        sourceKind = targetMs < nowMs ? "pending" : "scheduled";
       } else if (ch.schedule_next_utc) {
         const parsed = Date.parse(ch.schedule_next_utc);
         if (!Number.isNaN(parsed)) {
           priority = 2;
           targetMs = parsed;
-          sourceLabel = parsed < nowMs ? "待平台確認" : "例行預計";
+          sourceKind = parsed < nowMs ? "pending" : "estimated";
         }
       }
 
+      const sourceLabel =
+        sourceKind === "live"
+          ? bi(lang, "直播中", "Live")
+          : sourceKind === "scheduled"
+          ? bi(lang, "平台排程", "Scheduled")
+          : sourceKind === "estimated"
+          ? bi(lang, "例行預計", "Estimated")
+          : sourceKind === "pending"
+          ? bi(lang, "待平台確認", "Pending")
+          : bi(lang, "未定時間", "TBD");
+
       const dateKey = targetMs !== null ? getTargetDateKey(targetMs, tz) : "";
       const countdownSec = targetMs !== null && !ch.is_live ? Math.round((targetMs - nowMs) / 1000) : null;
-      return { ch, targetMs, dateKey, countdownSec, sourceLabel, priority };
+      return { ch, targetMs, dateKey, countdownSec, sourceKind, sourceLabel, priority };
     });
 
     return enriched
@@ -524,7 +545,7 @@ export default function App() {
         }
         return b.ch.subscribers - a.ch.subscribers;
       });
-  }, [snapshot?.all_channels_summary, snapshot?.server_utc, schedQuery, dayFilter, schedPlatform, schedLang, todayKey, tomorrowKey, tz, nowMs]);
+  }, [snapshot?.all_channels_summary, snapshot?.server_utc, schedQuery, dayFilter, schedPlatform, schedLang, todayKey, tomorrowKey, tz, nowMs, lang]);
 
   const orderedVisibleIds = useMemo(() => {
     if (!layoutLocked || lockedOrder.length === 0) return visibleIds;
@@ -542,14 +563,14 @@ export default function App() {
           <>
             <AlertTriangle className="h-6 w-6" style={{ color: "var(--down)" }} />
             <div className="text-xs font-semibold" style={{ color: "var(--ink)" }}>
-              無法連線至 PropPulse 後端中樞
+              {bi(lang, "無法連線至 PropPulse 後端中樞", "Cannot connect to PropPulse backend hub")}
             </div>
             <div className="max-w-md text-[11px]" style={{ color: "var(--muted)" }}>
               {bootError}
             </div>
             <button type="button" onClick={loadBootstrap} className="pp-btn pp-btn-solid">
               <RefreshCw className="h-3.5 w-3.5" />
-              重新連線
+              {bi(lang, "重新連線", "Reconnect")}
             </button>
           </>
         ) : (
@@ -558,7 +579,7 @@ export default function App() {
               className="h-5 w-5 animate-spin rounded-full border-2 border-t-transparent"
               style={{ borderColor: "var(--accent)", borderTopColor: "transparent" }}
             />
-            <div className="text-xs font-medium">正在連線 PropPulse 分析中樞...</div>
+            <div className="text-xs font-medium">{bi(lang, "正在連線 PropPulse 分析中樞...", "Connecting to PropPulse Live Terminal...")}</div>
           </>
         )}
       </div>
@@ -578,12 +599,12 @@ export default function App() {
   const totalCatalog = snapshot.all_channels_summary.length;
   const liveInCatalog = snapshot.all_channels_summary.filter((c) => c.is_live).length;
   const emptyReason = snapshot.offline
-    ? "離線預覽模式（已停用網路掃描，下列時間為目錄例行估算）"
+    ? bi(lang, "離線預覽模式（已停用網路掃描，下列時間為目錄例行估算）", "Offline preview mode (live scanning disabled; times below are catalog estimates)")
     : !snapshot.last_discovery_utc
-    ? "尚未完成首輪平台掃描（下列時間為目錄例行估算，非平台即時結果）"
+    ? bi(lang, "尚未完成首輪平台掃描（下列時間為目錄例行估算，非平台即時結果）", "Initial discovery scan pending (times below are catalog estimates)")
     : liveInCatalog > 0
-    ? `目前有 ${liveInCatalog} 台直播中，但已被目前篩選條件隱藏`
-    : "目前時段暫無平台回報開播";
+    ? bi(lang, `目前有 ${liveInCatalog} 台直播中，但已被目前篩選條件隱藏`, `${liveInCatalog} stream(s) currently live but hidden by active filters`)
+    : bi(lang, "目前時段暫無平台回報開播", "No channels currently reported live");
 
   const activeFocusId =
     s.layout_mode === "focus" && orderedVisibleIds.length > 0
@@ -631,7 +652,7 @@ export default function App() {
           style={{ background: "var(--down-bg)", borderColor: "var(--down)", color: "var(--down)" }}
         >
           <WifiOff className="h-3.5 w-3.5 shrink-0" />
-          <span>與後端即時遙測連線已中斷 — 畫面方向與倉位可能已過期，正在自動重連…</span>
+          <span>{bi(lang, "與後端即時遙測連線已中斷 — 畫面方向與倉位可能已過期，正在自動重連…", "Live telemetry WebSocket disconnected — positions and bias may be stale, reconnecting…")}</span>
         </div>
       )}
 
@@ -682,7 +703,7 @@ export default function App() {
                           className="pp-input px-2 py-1.5"
                         >
                           <option value="en">English</option>
-                          <option value="zh">中文</option>
+                          <option value="zh">{bi(lang, "中文", "Chinese")}</option>
                         </select>
                         <input
                           value={quickInst}
@@ -779,15 +800,15 @@ export default function App() {
                 style={{ background: "var(--paper)", borderColor: "var(--line)" }}
               >
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <div className="segments" role="tablist" aria-label="排程日期篩選">
+                  <div className="segments" role="tablist" aria-label={bi(lang, "排程日期篩選", "Schedule date filter")}>
                     <button type="button" aria-pressed={dayFilter === "all"} onClick={() => setDayFilter("all")}>
-                      全部 ({totalCatalog})
+                      {bi(lang, "全部", "All")} ({totalCatalog})
                     </button>
                     <button type="button" aria-pressed={dayFilter === "today"} onClick={() => setDayFilter("today")}>
-                      今日
+                      {bi(lang, "今日", "Today")}
                     </button>
                     <button type="button" aria-pressed={dayFilter === "tomorrow"} onClick={() => setDayFilter("tomorrow")}>
-                      明日
+                      {bi(lang, "明日", "Tomorrow")}
                     </button>
                   </div>
 
@@ -799,7 +820,7 @@ export default function App() {
                     <input
                       value={schedQuery}
                       onChange={(e) => setSchedQuery(e.target.value)}
-                      placeholder="搜尋頻道、主持或節目…"
+                      placeholder={bi(lang, "搜尋頻道、主持或節目…", "Search channels, hosts or shows…")}
                       className="pp-input h-[26px] w-44 pl-7 pr-2 text-[11.5px] sm:w-56"
                     />
                   </div>
@@ -808,9 +829,9 @@ export default function App() {
                     value={schedPlatform}
                     onChange={(e) => setSchedPlatform(e.target.value)}
                     className="pp-input h-[26px] px-2 text-[11.5px]"
-                    aria-label="平台篩選"
+                    aria-label={bi(lang, "平台篩選", "Filter by platform")}
                   >
-                    <option value="all">全部平台</option>
+                    <option value="all">{bi(lang, "全部平台", "All Platforms")}</option>
                     <option value="youtube">YouTube</option>
                     <option value="twitch">Twitch</option>
                     <option value="kick">Kick</option>
@@ -821,11 +842,11 @@ export default function App() {
                     value={schedLang}
                     onChange={(e) => setSchedLang(e.target.value)}
                     className="pp-input h-[26px] px-2 text-[11.5px]"
-                    aria-label="語言篩選"
+                    aria-label={bi(lang, "語言篩選", "Filter by language")}
                   >
                     <option value="all">{bi(lang, "全部語言", "All Languages")}</option>
                     <option value="en">English</option>
-                    <option value="zh">中文</option>
+                    <option value="zh">{bi(lang, "中文", "Chinese")}</option>
                   </select>
                 </div>
 
@@ -835,21 +856,21 @@ export default function App() {
                     onClick={handleScanNow}
                     disabled={scanning || snapshot.offline}
                     className="pp-btn"
-                    title={snapshot.offline ? "離線預覽已停用網路掃描" : "立即掃描各平台開播狀態"}
+                    title={snapshot.offline ? bi(lang, "離線預覽已停用網路掃描", "Network scan disabled in offline mode") : bi(lang, "立即掃描各平台開播狀態", "Scan platforms for live status now")}
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
-                    重新掃描
+                    {bi(lang, "重新掃描", "Rescan")}
                   </button>
                   <button
                     type="button"
                     onClick={() => handleUpdateSettings({ show_offline_tiles: true })}
                     className="pp-btn"
                   >
-                    灰燈預覽
+                    {bi(lang, "灰燈預覽", "Show Offline")}
                   </button>
                   <button type="button" onClick={() => setSettingsOpen(true)} className="pp-btn">
                     <Plus className="h-3.5 w-3.5" />
-                    新增頻道
+                    {bi(lang, "新增頻道", "Add Channel")}
                   </button>
                 </div>
               </div>
@@ -860,7 +881,7 @@ export default function App() {
               >
                 <span>{emptyReason}</span>
                 <span className="pp-mono text-[11px]" style={{ color: "var(--muted)" }}>
-                  目錄 {totalCatalog} · 直播中 {liveInCatalog} · 顯示 {scheduleRows.length} 列
+                  {bi(lang, `目錄 ${totalCatalog} · 直播中 ${liveInCatalog} · 顯示 ${scheduleRows.length} 列`, `Catalog ${totalCatalog} · Live ${liveInCatalog} · Showing ${scheduleRows.length}`)}
                 </span>
               </div>
 
@@ -874,37 +895,37 @@ export default function App() {
                       className="border-b text-[11px]"
                       style={{ background: "var(--bar)", borderColor: "var(--rule)", color: "var(--muted)" }}
                     >
-                      <th className="px-2.5 py-1.5 font-semibold">本地時間 ↑</th>
-                      <th className="px-2.5 py-1.5 font-semibold">距開播</th>
-                      <th className="w-full px-2.5 py-1.5 font-semibold sm:w-auto">頻道／主持</th>
-                      <th className="hidden px-2.5 py-1.5 font-semibold md:table-cell">節目</th>
-                      <th className="hidden px-2.5 py-1.5 font-semibold sm:table-cell">平台</th>
-                      <th className="hidden px-2.5 py-1.5 font-semibold sm:table-cell">時間來源</th>
-                      <th className="px-2 py-1.5 text-right font-semibold">置頂</th>
+                      <th className="px-2.5 py-1.5 font-semibold">{bi(lang, "本地時間 ↑", "Local Time ↑")}</th>
+                      <th className="px-2.5 py-1.5 font-semibold">{bi(lang, "距開播", "Starts In")}</th>
+                      <th className="w-full px-2.5 py-1.5 font-semibold sm:w-auto">{bi(lang, "頻道／主持", "Channel / Host")}</th>
+                      <th className="hidden px-2.5 py-1.5 font-semibold md:table-cell">{bi(lang, "節目", "Show")}</th>
+                      <th className="hidden px-2.5 py-1.5 font-semibold sm:table-cell">{bi(lang, "平台", "Platform")}</th>
+                      <th className="hidden px-2.5 py-1.5 font-semibold sm:table-cell">{bi(lang, "時間來源", "Source")}</th>
+                      <th className="px-2 py-1.5 text-right font-semibold">{bi(lang, "置頂", "Pin")}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {scheduleRows.length === 0 ? (
                       <tr>
                         <td colSpan={7} className="px-4 py-8 text-center text-xs" style={{ color: "var(--muted)" }}>
-                          沒有符合目前篩選條件的頻道
+                          {bi(lang, "沒有符合目前篩選條件的頻道", "No channels match current filters")}
                         </td>
                       </tr>
                     ) : (
-                      scheduleRows.map(({ ch, targetMs, countdownSec, sourceLabel }) => {
+                      scheduleRows.map(({ ch, targetMs, countdownSec, sourceKind, sourceLabel }) => {
                         const isExp = expandedRow === ch.channel_id;
                         const localTimeStr = ch.is_live
-                          ? "直播中"
+                          ? bi(lang, "直播中", "LIVE")
                           : targetMs !== null
-                          ? fmtLocalTimeShort(targetMs, tz, todayKey, tomorrowKey)
+                          ? fmtLocalTimeShort(targetMs, tz, todayKey, tomorrowKey, lang)
                           : "—";
                         const cdStr = ch.is_live
                           ? "LIVE"
                           : countdownSec === null
                           ? "—"
                           : countdownSec > 0
-                          ? fmtCountdown(countdownSec)
-                          : "已過時段";
+                          ? fmtCountdown(countdownSec, lang)
+                          : bi(lang, "已過時段", "Passed");
 
                         return (
                           <React.Fragment key={ch.channel_id}>
@@ -951,7 +972,7 @@ export default function App() {
                                 className="hidden max-w-[260px] truncate px-2.5 py-1.5 md:table-cell"
                                 style={{ color: "var(--soft)" }}
                               >
-                                {ch.live_title || ch.schedule_show || "—"}
+                                {tServerText(lang, ch.live_title) || ch.schedule_show || "—"}
                               </td>
                               <td
                                 className="hidden whitespace-nowrap px-2.5 py-1.5 text-[11px] uppercase sm:table-cell"
@@ -964,19 +985,19 @@ export default function App() {
                                   className="rounded px-1.5 py-px text-[10.5px] font-medium"
                                   style={{
                                     background:
-                                      sourceLabel === "直播中"
+                                      sourceKind === "live"
                                         ? "var(--up-bg)"
-                                        : sourceLabel === "平台排程"
+                                        : sourceKind === "scheduled"
                                         ? "var(--selected)"
-                                        : sourceLabel === "待平台確認"
+                                        : sourceKind === "pending"
                                         ? "var(--warn-bg)"
                                         : "var(--bar)",
                                     color:
-                                      sourceLabel === "直播中"
+                                      sourceKind === "live"
                                         ? "var(--up)"
-                                        : sourceLabel === "平台排程"
+                                        : sourceKind === "scheduled"
                                         ? "var(--accent)"
-                                        : sourceLabel === "待平台確認"
+                                        : sourceKind === "pending"
                                         ? "var(--warn)"
                                         : "var(--soft)",
                                   }}
@@ -993,7 +1014,7 @@ export default function App() {
                                     api.pinSlot(ch.channel_id, !ch.pinned).catch((err) => notifyError(err.message));
                                   }}
                                   className="pp-icon-btn"
-                                  title={ch.pinned ? "取消置頂" : "置頂優先平鋪"}
+                                  title={ch.pinned ? bi(lang, "取消置頂", "Unpin") : bi(lang, "置頂優先平鋪", "Pin to top")}
                                 >
                                   <Pin className="h-3.5 w-3.5" />
                                 </button>
@@ -1005,12 +1026,13 @@ export default function App() {
                                   <div className="flex flex-wrap items-center justify-between gap-2">
                                     <div className="space-y-0.5">
                                       <div>
-                                        主持／頻道：<strong style={{ color: "var(--ink)" }}>{ch.active_host_name}</strong> · 語言：
-                                        {ch.language.toUpperCase()} · Firm：{ch.prop_firms.join(", ") || "—"}
+                                        {bi(lang, "主持／頻道：", "Host / Channel: ")}
+                                        <strong style={{ color: "var(--ink)" }}>{ch.active_host_name}</strong> · {bi(lang, "語言：", "Lang: ")}
+                                        {ch.language.toUpperCase()} · Firm: {ch.prop_firms.join(", ") || "—"}
                                       </div>
                                       <div className="pp-mono text-[10.5px]" style={{ color: "var(--muted)" }}>
-                                        原始排程：{ch.schedule_next_local || "—"} ({ch.schedule_next_et || "—"}) · UTC：
-                                        {ch.schedule_next_utc || "—"}
+                                        {bi(lang, "原始排程：", "Schedule: ")}
+                                        {ch.schedule_next_local || "—"} ({ch.schedule_next_et || "—"}) · UTC: {ch.schedule_next_utc || "—"}
                                       </div>
                                     </div>
                                     <button
@@ -1018,7 +1040,7 @@ export default function App() {
                                       onClick={() => api.pinSlot(ch.channel_id, !ch.pinned).catch((err) => notifyError(err.message))}
                                       className="pp-btn"
                                     >
-                                      {ch.pinned ? "取消置頂" : "置頂此台"}
+                                      {ch.pinned ? bi(lang, "取消置頂", "Unpin") : bi(lang, "置頂此台", "Pin Channel")}
                                     </button>
                                   </div>
                                 </td>
@@ -1039,6 +1061,7 @@ export default function App() {
                 <ConnectedTile
                   key={cid}
                   channelId={cid}
+                  lang={lang}
                   settings={s}
                   isFocusedHero={activeFocusId === cid}
                   onReportClientLag={handleReportClientLag}
@@ -1060,11 +1083,11 @@ export default function App() {
                   className="inline-block h-1.5 w-1.5 rounded-full"
                   style={{ background: wsConnected ? "var(--up)" : "var(--down)" }}
                 />
-                {wsConnected ? "即時連線" : "重連中"}
+                {wsConnected ? bi(lang, "即時連線", "Live Connected") : bi(lang, "重連中", "Reconnecting")}
               </span>
               <span>·</span>
               <span className="pp-mono">
-                目錄 {totalCatalog} / 直播 {liveInCatalog}
+                {bi(lang, `目錄 ${totalCatalog} / 直播 ${liveInCatalog}`, `Catalog ${totalCatalog} / Live ${liveInCatalog}`)}
               </span>
               <span>·</span>
               <span className="pp-mono">
@@ -1074,14 +1097,23 @@ export default function App() {
                   ? ` P95 ${Math.round(snapshot.asr_stats.p95_ms)}ms`
                   : ""}
                 {typeof snapshot.asr_stats.pending_chunks === "number" && snapshot.asr_stats.pending_chunks > 0
-                  ? ` (排隊 ${snapshot.asr_stats.pending_chunks})`
+                  ? ` (${bi(lang, "排隊", "Queued")} ${snapshot.asr_stats.pending_chunks})`
                   : ""}
               </span>
               <span>·</span>
-              <span>快捷鍵：M 全靜音 · O 追蹤 · L 鎖位 · S 追最新</span>
+              <span>{bi(lang, "快捷鍵：M 全靜音 · O 追蹤 · L 鎖位 · S 追最新", "Hotkeys: M Mute · O Track · L Lock · S Live Edge")}</span>
             </span>
             <span className="pp-mono">
-              上次掃描：{snapshot.last_discovery_utc ? new Date(snapshot.last_discovery_utc).toLocaleTimeString() : "尚未掃描"}
+              {bi(lang, "上次掃描：", "Last scan: ")}
+              {snapshot.last_discovery_utc
+                ? new Intl.DateTimeFormat("sv-SE", {
+                    timeZone: s.target_timezone || "Asia/Hong_Kong",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                    hour12: false,
+                  }).format(new Date(snapshot.last_discovery_utc))
+                : bi(lang, "尚未掃描", "Not scanned")}
             </span>
           </div>
         </main>
@@ -1158,7 +1190,7 @@ export default function App() {
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
           <span>{toastMsg}</span>
           <button type="button" onClick={() => setToastMsg(null)} className="pp-btn h-[20px] px-1.5 text-[10px]">
-            關閉
+            {bi(lang, "關閉", "Close")}
           </button>
         </div>
       )}
