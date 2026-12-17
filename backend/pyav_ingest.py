@@ -120,10 +120,14 @@ def run_pyav_single_ingest(
             av_opts["headers"] = hdr_str
         if is_live:
             av_opts["rw_timeout"] = "8000000"
-            av_opts["reconnect"] = "1"
-            av_opts["reconnect_streamed"] = "1"
-            av_opts["reconnect_delay_max"] = "4"
             av_opts["fflags"] = "nobuffer+discardcorrupt"
+            v_low = v_url.lower()
+            is_hls = (".m3u8" in v_low) or ("hls_playlist" in v_low) or ("playlist.ttvnw.net" in v_low)
+            # libavformat HLS demuxer handles segment retries natively; HTTP reconnect_streamed deadlocks Twitch HLS!
+            if not is_hls:
+                av_opts["reconnect"] = "1"
+                av_opts["reconnect_streamed"] = "1"
+                av_opts["reconnect_delay_max"] = "4"
 
     try:
         in_c = av.open(v_url, mode="r", options=av_opts)
@@ -184,6 +188,21 @@ def run_pyav_single_ingest(
         )
         out_v = out_c.add_stream_from_template(in_v)
         out_a = out_c.add_stream_from_template(in_a) if in_a else None
+        # Live HLS MPEG-TS audio arrives as ADTS-wrapped AAC with empty extradata;
+        # Chrome MSE strictly requires raw AAC (aac_adtstoasc) + 2-byte AudioSpecificConfig in moov/esds!
+        aac_bsf = None
+        if in_a is not None and out_a is not None and not in_a.codec_context.extradata:
+            _SR_IDX = {
+                96000: 0, 88200: 1, 64000: 2, 48000: 3, 44100: 4, 32000: 5,
+                24000: 6, 22050: 7, 16000: 8, 12000: 9, 11025: 10, 8000: 11,
+            }
+            sr_i = _SR_IDX.get(int(in_a.codec_context.sample_rate or 48000), 3)
+            ch_cfg = min(7, max(1, int(in_a.codec_context.channels or 2)))
+            out_a.codec_context.extradata = ((2 << 11) | (sr_i << 7) | (ch_cfg << 3)).to_bytes(2, "big")
+            try:
+                aac_bsf = av.BitStreamFilterContext("aac_adtstoasc", in_a)
+            except Exception:
+                aac_bsf = None
         resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO_SR) if in_a else None
 
         on_engine_ready("pyav_copy")
@@ -304,18 +323,25 @@ def run_pyav_single_ingest(
                     new_dts = (pkt.dts - base_a_dts) + loop_a_offset
                     if new_dts <= last_a_dts_out:
                         new_dts = last_a_dts_out + 1
-                    pkt.dts = new_dts
-                    pkt.pts = new_dts
                     last_a_dts_out = new_dts
-                    pkt.stream = out_a
-                    try:
-                        was_kf = bool(pkt.is_keyframe)
-                        out_c.mux(pkt)
-                        if was_kf or frames_emitted <= 2 or (media_s - last_sink_flush_s >= 0.20):
-                            sink.flush()
-                            last_sink_flush_s = media_s
-                    except Exception:
-                        pass
+                    mux_pkts = [pkt]
+                    if aac_bsf is not None:
+                        try:
+                            mux_pkts = list(aac_bsf.filter(pkt))
+                        except Exception:
+                            mux_pkts = [pkt]
+                    for mpkt in mux_pkts:
+                        mpkt.dts = new_dts
+                        mpkt.pts = new_dts
+                        mpkt.stream = out_a
+                        try:
+                            was_kf = bool(mpkt.is_keyframe)
+                            out_c.mux(mpkt)
+                            if was_kf or frames_emitted <= 2 or (media_s - last_sink_flush_s >= 0.20):
+                                sink.flush()
+                                last_sink_flush_s = media_s
+                        except Exception:
+                            pass
 
             if is_local_file and eof_hit and not stop_event.is_set():
                 # Seamless local file loop for continuous replay demos

@@ -33,7 +33,21 @@ except Exception:
     HAS_MEDIAPIPE = False
 
 ROOT = Path(__file__).resolve().parent.parent
-FACE_TASK_PATH = ROOT / "models" / "face_landmarker.task"
+_DEFAULT_TASK_CANDIDATES = (
+    ROOT / "models" / "mediapipe" / "face_landmarker.task",
+    ROOT / "models" / "face_landmarker.task",
+)
+FACE_TASK_PATH = next((p for p in _DEFAULT_TASK_CANDIDATES if p.exists()), _DEFAULT_TASK_CANDIDATES[0])
+
+# Standard trading-stream PiP webcam zones (4 corners + bottom-center + top-center)
+_PIP_SCAN_ZONES: tuple[list[float], ...] = (
+    [0.0, 0.0, 0.30, 0.48],     # Top-left webcam
+    [0.0, 0.50, 0.30, 0.50],    # Bottom-left webcam
+    [0.70, 0.0, 0.30, 0.48],    # Top-right webcam
+    [0.70, 0.50, 0.30, 0.50],   # Bottom-right webcam
+    [0.26, 0.52, 0.48, 0.48],   # Bottom-center multi-host strip (e.g. 3-panel arena)
+    [0.30, 0.0, 0.40, 0.42],    # Top-center PiP
+)
 
 L_EYE_H = (33, 133)
 L_EYE_V = [(160, 144), (158, 153)]
@@ -503,13 +517,18 @@ class FaceLiveAdapter:
     `human_real` vs `avatar_2d_vtuber` vs `static_logo` vs `no_cam`.
     """
 
-    def __init__(self, model_path: Path = FACE_TASK_PATH):
+    def __init__(self, model_path: Path | None = None):
+        resolved_path = model_path if model_path is not None else next(
+            (p for p in _DEFAULT_TASK_CANDIDATES if p.exists()),
+            FACE_TASK_PATH,
+        )
         self.landmarker = None
+        self._pip_landmarker = None
         self._video_mode = False
-        if HAS_MEDIAPIPE and model_path.exists():
+        if HAS_MEDIAPIPE and resolved_path.exists():
             try:
                 opts = mp_vision.FaceLandmarkerOptions(
-                    base_options=BaseOptions(model_asset_path=str(model_path)),
+                    base_options=BaseOptions(model_asset_path=str(resolved_path)),
                     running_mode=mp_vision.RunningMode.VIDEO,
                     output_face_blendshapes=True,
                     output_facial_transformation_matrixes=True,
@@ -523,7 +542,7 @@ class FaceLiveAdapter:
             except Exception:
                 try:
                     opts_img = mp_vision.FaceLandmarkerOptions(
-                        base_options=BaseOptions(model_asset_path=str(model_path)),
+                        base_options=BaseOptions(model_asset_path=str(resolved_path)),
                         output_face_blendshapes=True,
                         output_facial_transformation_matrixes=True,
                         num_faces=4,
@@ -531,6 +550,19 @@ class FaceLiveAdapter:
                     self.landmarker = mp_vision.FaceLandmarker.create_from_options(opts_img)
                 except Exception:
                     self.landmarker = None
+            try:
+                opts_pip = mp_vision.FaceLandmarkerOptions(
+                    base_options=BaseOptions(model_asset_path=str(resolved_path)),
+                    running_mode=mp_vision.RunningMode.IMAGE,
+                    output_face_blendshapes=True,
+                    output_facial_transformation_matrixes=True,
+                    num_faces=2,
+                    min_face_detection_confidence=0.40,
+                    min_face_presence_confidence=0.40,
+                )
+                self._pip_landmarker = mp_vision.FaceLandmarker.create_from_options(opts_pip)
+            except Exception:
+                self._pip_landmarker = None
 
         self._last_mp_ts_ms: int = 0
         self._primary_center: tuple[float, float, float] | None = None
@@ -541,7 +573,9 @@ class FaceLiveAdapter:
         self._slots: dict[str, PersonFaceSlot] = {}
         self._next_slot_idx: int = 0
         self.auto_webcam_roi: list[float] | None = None
+        self._auto_pip_rois: list[list[float]] = []
         self._last_full_scan_s: float = -999.0
+        self._last_pip_scan_s: float = -999.0
         self._roi_prev_gray: np.ndarray | None = None
         self._roi_static_since_s: float | None = None
 
@@ -556,6 +590,12 @@ class FaceLiveAdapter:
             except Exception:
                 pass
             self.landmarker = None
+        if self._pip_landmarker is not None:
+            try:
+                self._pip_landmarker.close()
+            except Exception:
+                pass
+            self._pip_landmarker = None
 
     def _detect_on_crop(self, bgr: np.ndarray, roi_norm: list[float] | None, t_s: float) -> tuple[Any, int, int, int, int]:
         h, w = bgr.shape[:2]
@@ -605,6 +645,39 @@ class FaceLiveAdapter:
         )
         return oldest
 
+    def _detect_pip_crops(self, bgr: np.ndarray, zones: list[list[float]]) -> list[tuple[Any, int, int, int, int, int]]:
+        """Detect small PiP corner/strip webcam faces using IMAGE-mode landmarker (deduplicated across zones)."""
+        if self._pip_landmarker is None:
+            return []
+        h, w = bgr.shape[:2]
+        hits: list[tuple[Any, int, int, int, int, int]] = []
+        seen_centers: list[tuple[float, float]] = []
+        for roi_norm in zones:
+            rx, ry, rw, rh = roi_norm
+            x0 = max(0, min(w - 16, int(rx * w)))
+            y0 = max(0, min(h - 16, int(ry * h)))
+            cw = max(16, min(w - x0, int(rw * w)))
+            ch = max(16, min(h - y0, int(rh * h)))
+            crop = bgr[y0 : y0 + ch, x0 : x0 + cw]
+            rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            try:
+                res = self._pip_landmarker.detect(mp_img)
+            except Exception:
+                continue
+            if not res or not res.face_landmarks:
+                continue
+            for idx, lm in enumerate(res.face_landmarks[:2]):
+                cx = sum((x0 + p.x * cw) / w for p in lm) / max(1, len(lm))
+                cy = sum((y0 + p.y * ch) / h for p in lm) / max(1, len(lm))
+                if any(math.hypot(cx - sx, cy - sy) < 0.08 for sx, sy in seen_centers):
+                    continue
+                seen_centers.append((cx, cy))
+                hits.append((res, idx, x0, y0, cw, ch))
+                if len(hits) >= 4:
+                    return hits
+        return hits
+
     def process_frame(self, bgr: np.ndarray, t_s: float, user_webcam_roi: list[float] | None = None) -> dict[str, Any]:
         if self.landmarker is None or bgr is None or bgr.size == 0:
             return {
@@ -631,7 +704,36 @@ class FaceLiveAdapter:
             self._last_full_scan_s = t_s
             res, x0, y0, cw, ch = self._detect_on_crop(bgr, None, t_s)
 
-        if not res.face_landmarks:
+        # Build unified list of detected face tuples: (mp_res, lm_idx, x0, y0, cw, ch)
+        detections: list[tuple[Any, int, int, int, int, int]] = []
+        if res.face_landmarks:
+            for idx in range(min(4, len(res.face_landmarks))):
+                detections.append((res, idx, x0, y0, cw, ch))
+            # Full-frame lock succeeded -> clear stale PiP cache if multi-host or big cam found
+            if roi is None and len(detections) >= 1:
+                self._auto_pip_rois = []
+        elif user_webcam_roi is None and self._pip_landmarker is not None:
+            # PiP Corner Auto-Discovery: trading streams put webcams in 15%-25% corners which shrink below BlazeFace threshold in full 16:9!
+            if self._auto_pip_rois and (t_s - self._last_pip_scan_s) < 4.5:
+                detections = self._detect_pip_crops(bgr, self._auto_pip_rois)
+            if not detections and (t_s - self._last_pip_scan_s) >= 3.0:
+                self._last_pip_scan_s = t_s
+                detections = self._detect_pip_crops(bgr, list(_PIP_SCAN_ZONES))
+                new_rois: list[list[float]] = []
+                for dres, didx, dx0, dy0, dcw, dch in detections:
+                    dlm = dres.face_landmarks[didx]
+                    xs = [(dx0 + p.x * dcw) / w for p in dlm]
+                    ys = [(dy0 + p.y * dch) / h for p in dlm]
+                    bx0, bx1 = min(xs), max(xs)
+                    by0, by1 = min(ys), max(ys)
+                    bw, bh = bx1 - bx0, by1 - by0
+                    px, py = max(0.06, bw * 1.4), max(0.08, bh * 1.4)
+                    rx0, ry0 = max(0.0, bx0 - px), max(0.0, by0 - py * 0.9)
+                    rx1, ry1 = min(1.0, bx1 + px), min(1.0, by1 + py * 1.1)
+                    new_rois.append([round(rx0, 3), round(ry0, 3), round(rx1 - rx0, 3), round(ry1 - ry0, 3)])
+                self._auto_pip_rois = new_rois[:4]
+
+        if not detections:
             # Inspect manual webcam ROI (if provided) to distinguish static PNG logo vs non-human 2D avatar vs no_cam
             fallback_kind = self.cam_kind_override or "no_cam"
             if self.cam_kind_override is None and user_webcam_roi and len(user_webcam_roi) == 4:
@@ -663,24 +765,25 @@ class FaceLiveAdapter:
                 "sub_hosts": [],
             }
 
-        crop_bgr = bgr[y0 : y0 + ch, x0 : x0 + cw]
         used_ids: set[str] = set()
         slot_results: list[dict[str, Any]] = []
 
-        for idx, lm in enumerate(res.face_landmarks[:4]):
-            pts_crop = np.array([[p.x * cw, p.y * ch] for p in lm], dtype=np.float32)
-            pts_full_norm = np.array([[(x0 + p.x * cw) / w, (y0 + p.y * ch) / h] for p in lm], dtype=np.float32)
+        for dres, idx, dx0, dy0, dcw, dch in detections[:4]:
+            lm = dres.face_landmarks[idx]
+            crop_bgr = bgr[dy0 : dy0 + dch, dx0 : dx0 + dcw]
+            pts_crop = np.array([[p.x * dcw, p.y * dch] for p in lm], dtype=np.float32)
+            pts_full_norm = np.array([[(dx0 + p.x * dcw) / w, (dy0 + p.y * dch) / h] for p in lm], dtype=np.float32)
             cx = float(pts_full_norm[:, 0].mean())
             cy = float(pts_full_norm[:, 1].mean())
             slot = self._match_or_create_slot(cx, cy, used_ids)
             used_ids.add(slot.slot_id)
 
             bs = {}
-            if res.face_blendshapes and idx < len(res.face_blendshapes):
-                bs = {b.category_name: float(b.score) for b in res.face_blendshapes[idx]}
+            if dres.face_blendshapes and idx < len(dres.face_blendshapes):
+                bs = {b.category_name: float(b.score) for b in dres.face_blendshapes[idx]}
             euler = (0.0, 0.0, 0.0)
-            if res.facial_transformation_matrixes and idx < len(res.facial_transformation_matrixes):
-                euler = _euler_from_matrix(np.array(res.facial_transformation_matrixes[idx]))
+            if dres.facial_transformation_matrixes and idx < len(dres.facial_transformation_matrixes):
+                euler = _euler_from_matrix(np.array(dres.facial_transformation_matrixes[idx]))
 
             sres = slot.update(
                 crop_bgr=crop_bgr,

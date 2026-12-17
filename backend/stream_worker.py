@@ -605,9 +605,12 @@ class StreamWorker:
             elif is_live:
                 flags.extend([
                     "-rw_timeout", "8000000",
-                    "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
                     "-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
                 ])
+                t_low = target_url.lower()
+                is_hls = (".m3u8" in t_low) or ("hls_playlist" in t_low) or ("playlist.ttvnw.net" in t_low)
+                if not is_hls:
+                    flags.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
                 if ".m3u8" in urlparse(target_url).path.lower():
                     flags.extend(["-live_start_index", "-2"])
             else:
