@@ -844,7 +844,7 @@ class CrossPlatformScreenOCR:
                             break
                     elif kind == "pos_label":
                         val = pm.group(1).upper()
-                        if val == "FLAT" or val in ("0", "+0", "-0"):
+                        if val == "FLAT" or (val.lstrip("+-").isdigit() and int(val.lstrip("+-")) == 0):
                             screen_position = "FLAT"
                             screen_direction = "FLAT"
                         elif val.startswith("-"):
@@ -878,13 +878,14 @@ class CrossPlatformScreenOCR:
                 bt = str(bx.get("text", "")).strip()
                 if bg in ("red", "green") and re.fullmatch(r"[+-]?\d{1,3}", bt):
                     qty = bt.lstrip("+-")
-                    if qty != "0":
+                    if qty.isdigit() and int(qty) > 0:
+                        q_clean = str(int(qty))
                         if bg == "red" or bt.startswith("-"):
                             screen_direction = "SHORT"
-                            screen_position = f"-{qty}"
+                            screen_position = f"-{q_clean}"
                         else:
                             screen_direction = "LONG"
-                            screen_position = f"+{qty}"
+                            screen_position = f"+{q_clean}"
                         break
 
         # Extract BOTH day_realized_pnl and unrealized_pnl cleanly (never steal Balance / $50K / Threshold!)
