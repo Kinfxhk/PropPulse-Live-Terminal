@@ -292,11 +292,11 @@ class TestPropPulseCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             store = LocalStore(db_path=Path(td) / "test.db", settings_path=Path(td) / "settings.json")
             try:
-                t1 = store.open_observed_trade("ch1", "RIPS", "NQ", "LONG", "+2", source_kind="live")
-                store.close_open_trade_for_channel("ch1", "WIN", 600.0, instrument="NQ", trader_name="RIPS", pnl_scope="trade")
+                t1 = store.open_observed_trade("ch1", "TraderOne", "NQ", "LONG", "+2", source_kind="live")
+                store.close_open_trade_for_channel("ch1", "WIN", 600.0, instrument="NQ", trader_name="TraderOne", pnl_scope="trade")
                 # Day-scoped PnL MUST NOT double-add into observed_pnl_usd!
-                store.open_observed_trade("ch1", "RIPS", "NQ", "SHORT", "-1", source_kind="live")
-                store.close_open_trade_for_channel("ch1", UNCERTAIN_MARK, -1200.0, instrument="NQ", trader_name="RIPS", pnl_scope="day")
+                store.open_observed_trade("ch1", "TraderOne", "NQ", "SHORT", "-1", source_kind="live")
+                store.close_open_trade_for_channel("ch1", UNCERTAIN_MARK, -1200.0, instrument="NQ", trader_name="TraderOne", pnl_scope="day")
                 # Synthetic trade to test scoped reset
                 store.open_observed_trade("ch_syn", "SynHost", "ES", "LONG", "+1", source_kind="synthetic")
 
@@ -358,21 +358,21 @@ class TestPropPulseCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             store = LocalStore(db_path=Path(td) / "pair.db", settings_path=Path(td) / "s.json")
             try:
-                t_nq = store.open_observed_trade("ch_topstep", "Andre", "NQ", "LONG", "+2", source_kind="live")
-                store.open_observed_trade("ch_topstep", "Andre", "ES", "SHORT", "-4", source_kind="live")
-                store.open_observed_trade("ch_topstep", "Imani", "YM", "SHORT", "-4", source_kind="live")
+                t_nq = store.open_observed_trade("ch_desk", "Alice", "NQ", "LONG", "+2", source_kind="live")
+                store.open_observed_trade("ch_desk", "Alice", "ES", "SHORT", "-4", source_kind="live")
+                store.open_observed_trade("ch_desk", "Cara", "YM", "SHORT", "-4", source_kind="live")
 
-                closed = store.close_open_trade_for_channel("ch_topstep", "WIN", 420.0, instrument="NQ", trader_name="Andre")
+                closed = store.close_open_trade_for_channel("ch_desk", "WIN", 420.0, instrument="NQ", trader_name="Alice")
                 self.assertIsNotNone(closed)
                 self.assertEqual(closed["id"], t_nq["id"])
 
                 sc = store.get_scorecard("session", source_filter="live")
                 by_host = {r["trader_name"]: r for r in sc["leaderboard"]}
-                self.assertIn("Andre", by_host)
-                self.assertIn("Imani", by_host)
-                self.assertEqual(by_host["Andre"]["wins"], 1)
-                self.assertEqual(by_host["Andre"]["open_trades"], 1)
-                self.assertEqual(by_host["Imani"]["open_trades"], 1)
+                self.assertIn("Alice", by_host)
+                self.assertIn("Cara", by_host)
+                self.assertEqual(by_host["Alice"]["wins"], 1)
+                self.assertEqual(by_host["Alice"]["open_trades"], 1)
+                self.assertEqual(by_host["Cara"]["open_trades"], 1)
             finally:
                 store.close()
 
@@ -508,7 +508,7 @@ class TestPropPulseCore(unittest.TestCase):
     def test_topstepx_position_and_anti_marquee_ocr(self):
         matched = None
         for _kind, pat in POS_PATTERNS:
-            m = pat.search("Imani Short 4 /MYM 48,140 UP&L: $298.00")
+            m = pat.search("Cara Short 4 /MYM 48,140 UP&L: $298.00")
             if m and m.lastindex and m.lastindex >= 2:
                 matched = (m.group(1).upper(), m.group(2))
                 break
@@ -708,16 +708,16 @@ class TestPropPulseCore(unittest.TestCase):
         self.assertIn("VTuber", cong_vt.display_text)
 
     def test_v25_multi_host_banner_and_host_granularity_consensus(self):
-        # Parse TopstepTV-style multi-host top banner into 3 distinct individual sub-hosts
-        banner = "Opening Call | Andre Short 4 /ES 6986 | Jack No Position | Imani Short 4 /MYM 48,140"
+        # Parse multi-host desk top banner into 3 distinct individual sub-hosts
+        banner = "Opening Call | Alice Short 4 /ES 6986 | Bob No Position | Cara Short 4 /MYM 48,140"
         hosts = parse_multi_host_banner(banner)
         self.assertEqual(len(hosts), 3)
-        self.assertEqual(hosts[0]["name"], "Andre")
+        self.assertEqual(hosts[0]["name"], "Alice")
         self.assertEqual(hosts[0]["direction"], "SHORT")
         self.assertEqual(hosts[0]["ticker"], "ES")
-        self.assertEqual(hosts[1]["name"], "Jack")
+        self.assertEqual(hosts[1]["name"], "Bob")
         self.assertEqual(hosts[1]["direction"], "FLAT")
-        self.assertEqual(hosts[2]["name"], "Imani")
+        self.assertEqual(hosts[2]["name"], "Cara")
         self.assertEqual(hosts[2]["ticker"], "MYM")
 
         # Host-granularity consensus expands multi-host tile into individual votes!
@@ -731,9 +731,9 @@ class TestPropPulseCore(unittest.TestCase):
             status="WATCHING",
             instrument="NQ",
             sub_hosts=[
-                SubHostState(slot_id="s0", label="Andre", instrument="ES", direction="SHORT", position_size="-4"),
-                SubHostState(slot_id="s1", label="Jack", instrument=None, direction="FLAT", position_size="FLAT"),
-                SubHostState(slot_id="s2", label="Imani", instrument="YM", direction="SHORT", position_size="-4"),
+                SubHostState(slot_id="s0", label="Alice", instrument="ES", direction="SHORT", position_size="-4"),
+                SubHostState(slot_id="s1", label="Bob", instrument=None, direction="FLAT", position_size="FLAT"),
+                SubHostState(slot_id="s2", label="Cara", instrument="YM", direction="SHORT", position_size="-4"),
             ],
         )
         c_host = fe.compute_top_consensus([tile], UserSettings(consensus_granularity="host"))
@@ -923,14 +923,14 @@ class TestPropPulseCore(unittest.TestCase):
         from backend.models_schema import AIProviderConfig
 
         # 1. Strict API key masking (never leak raw secret!)
-        secret = "sk-proj-superSecretKey9876543210"
+        secret = "testkey-placeholder-secret9876543210"
         masked = mask_api_key(secret)
         self.assertTrue(is_masked_api_key(masked))
-        self.assertNotIn("superSecretKey", masked)
+        self.assertNotIn("placeholder-secret", masked)
         self.assertTrue(masked.endswith("3210"))
         san = sanitize_ai_config_dict(AIProviderConfig(provider="openai", api_key=secret))
         self.assertTrue(san["has_api_key"])
-        self.assertNotIn("superSecretKey", san["api_key"])
+        self.assertNotIn("placeholder-secret", san["api_key"])
 
         # 2. Strict CLI allowlist & option-injection guard
         for forbidden in ("bash", "sh", "/bin/sh", "rm", "curl", "python3"):

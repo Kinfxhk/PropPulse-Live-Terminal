@@ -172,11 +172,11 @@ def main() -> None:
         # Verify secret API key masking on PUT/GET /api/settings!
         cur_s = httpx.get(f"{base}/api/settings", timeout=5.0).json()
         cur_s["ai"]["provider"] = "openai"
-        cur_s["ai"]["api_key"] = "sk-test-secret-99998888"
+        cur_s["ai"]["api_key"] = "testkey-dummy-99998888"
         saved_s = httpx.put(f"{base}/api/settings", json=cur_s, timeout=5.0).json()
         assert saved_s["ai"]["has_api_key"] is True
-        assert "99998888" not in saved_s["ai"]["api_key"] or "••••" in saved_s["ai"]["api_key"]
-        assert "secret" not in saved_s["ai"]["api_key"]
+        assert "••••" in saved_s["ai"]["api_key"]
+        assert "dummy" not in saved_s["ai"]["api_key"]
         print("[9/9] V3 AI Discovery, Grounded Live Desk Chat & Secret API Key Masking PASSED!")
     finally:
         srv.terminate()

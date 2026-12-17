@@ -1,8 +1,11 @@
 # Runtime, User State & Private Local Data
+.env
+.env.*
 data/*.db
 data/*.db-wal
 data/*.db-shm
 data/*.bak.*
+data/*.corrupt.*
 data/user_settings.json
 data/source_*.md
 demo_output/
@@ -16,6 +19,7 @@ scripts/build_catalog.py
 
 # Python & Node Environments
 .venv/
+.ruff_cache/
 __pycache__/
 *.pyc
 frontend/node_modules/

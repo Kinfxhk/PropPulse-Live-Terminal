@@ -911,7 +911,7 @@ class AppState:
             face_eff["cam_kind"] = eff_cam_kind
             face_eff["micro_expression_applicable"] = (eff_cam_kind == "human_real")
 
-            # Merge simultaneous detected face slots with multi-host banner OCR (e.g. Andre / Jack / Imani)
+            # Merge simultaneous detected face slots with multi-host banner OCR (e.g. Alice / Bob / Cara)
             raw_subs = face.get("sub_hosts") or []
             banner_hosts = ocr_raw.get("multi_host_positions") or []
             prev_sub_quotes = {sh.slot_id: sh.last_quote for sh in tile.sub_hosts}

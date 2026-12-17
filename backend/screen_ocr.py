@@ -215,8 +215,8 @@ RE_MULTI_HOST_BANNER = re.compile(
 
 def parse_multi_host_banner(t_top: str) -> list[dict[str, Any]]:
     """
-    Parse multi-host top headers such as TopstepTV's:
-    `Andre Short 4 /ES 6986 | Jack No Position | Imani Short 4 /MYM 48,140`
+    Parse multi-host desk top headers such as:
+    `Alice Short 4 /ES 6986 | Bob No Position | Cara Short 4 /MYM 48,140`
     Returns list of per-host dicts with name, direction, position_size, and ticker.
     """
     if not t_top:
