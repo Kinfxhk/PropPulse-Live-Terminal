@@ -307,7 +307,10 @@ async def probe_youtube_live(client: httpx.AsyncClient, live_url: str) -> dict[s
 
 async def probe_kick_live(client: httpx.AsyncClient, slug: str, url: str) -> dict[str, Any]:
     t0 = time.monotonic()
-    api_url = f"https://kick.com/api/v2/channels/{slug}"
+    clean_slug = slug.strip().lstrip("@").split("/")[-1].lower()
+    if (not clean_slug or " " in clean_slug) and "kick.com/" in (url or "").lower():
+        clean_slug = url.rstrip("/").split("/")[-1].split("?")[0].lower()
+    api_url = f"https://kick.com/api/v2/channels/{clean_slug}"
     try:
         r = await client.get(api_url, headers={"User-Agent": UA, "Accept": "application/json"}, timeout=6.0)
         if r.status_code != 200:
@@ -352,6 +355,8 @@ async def probe_kick_live(client: httpx.AsyncClient, slug: str, url: str) -> dic
 async def probe_twitch_live(client: httpx.AsyncClient, login: str, url: str) -> dict[str, Any]:
     t0 = time.monotonic()
     clean_login = login.strip().lstrip("@").split("/")[-1].lower()
+    if (not clean_login or " " in clean_login) and "twitch.tv/" in (url or "").lower():
+        clean_login = url.rstrip("/").split("/")[-1].split("?")[0].lower()
     if not clean_login or " " in clean_login:
         return {"platform": "twitch", "url": url, "is_live": False, "is_upcoming": False, "error": "invalid_twitch_login"}
     gql_payload = {

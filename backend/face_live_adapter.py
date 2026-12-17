@@ -39,12 +39,14 @@ _DEFAULT_TASK_CANDIDATES = (
 )
 FACE_TASK_PATH = next((p for p in _DEFAULT_TASK_CANDIDATES if p.exists()), _DEFAULT_TASK_CANDIDATES[0])
 
-# Standard trading-stream PiP webcam zones (4 corners + bottom-center + top-center)
+# Standard trading-stream PiP webcam zones (4 corners + stacked middle left/right + center strips)
 _PIP_SCAN_ZONES: tuple[list[float], ...] = (
-    [0.0, 0.0, 0.30, 0.48],     # Top-left webcam
-    [0.0, 0.50, 0.30, 0.50],    # Bottom-left webcam
-    [0.70, 0.0, 0.30, 0.48],    # Top-right webcam
-    [0.70, 0.50, 0.30, 0.50],   # Bottom-right webcam
+    [0.0, 0.06, 0.28, 0.34],    # Top-left webcam (covers 3-host stacked column top!)
+    [0.0, 0.31, 0.28, 0.34],    # Mid-left webcam (prevents slicing middle host in 3-host studio stack!)
+    [0.0, 0.54, 0.28, 0.38],    # Bottom-left webcam
+    [0.72, 0.06, 0.28, 0.34],   # Top-right webcam
+    [0.72, 0.31, 0.28, 0.34],   # Mid-right webcam
+    [0.72, 0.54, 0.28, 0.38],   # Bottom-right webcam
     [0.26, 0.52, 0.48, 0.48],   # Bottom-center multi-host strip (e.g. 3-panel arena)
     [0.30, 0.0, 0.40, 0.42],    # Top-center PiP
 )
@@ -750,20 +752,26 @@ class FaceLiveAdapter:
             if roi is None and len(detections) >= 4:
                 self._auto_pip_rois = []
 
-        # H2 & L11: Run PiP corner discovery BOTH on 0 full-frame faces AND on partial multi-host hits (< 4)!
+        # H2 & L11: Run PiP corner/column discovery BOTH on 0 full-frame faces AND on partial multi-host hits (< 4)!
         if user_webcam_roi is None and len(detections) < 4:
             need_more = 4 - len(detections)
             pip_hits: list[tuple[Any, int, int, int, int, int]] = []
-            if self._auto_pip_rois and (t_s - self._last_pip_scan_s) < 4.5:
+            rescan_interval = 1.5 if not detections else 5.0
+            full_pip_due = (t_s - self._last_pip_scan_s) >= rescan_interval
+            if self._auto_pip_rois and not full_pip_due:
                 pip_hits = self._detect_pip_crops(bgr, self._auto_pip_rois, existing_centers=existing_centers, max_new=need_more)
                 if not pip_hits and not detections:
-                    # L11: Host moved/left cached PiP box -> allow faster full corner rescan (1.5s) instead of waiting 3s
+                    # L11: Host moved/left cached PiP box -> allow faster full corner rescan
                     self._auto_pip_rois = []
-            rescan_interval = 1.5 if not detections else 4.5
-            if not pip_hits and (t_s - self._last_pip_scan_s) >= rescan_interval:
+                    full_pip_due = True
+            if full_pip_due:
+                # Periodically scan ALL PiP zones (not just cached 1-host box!) so 2nd/3rd stacked hosts are discovered!
                 self._last_pip_scan_s = t_s
                 pip_hits = self._detect_pip_crops(bgr, list(_PIP_SCAN_ZONES), existing_centers=existing_centers, max_new=need_more)
-                self._auto_pip_rois = self._build_pip_rois_from_hits(pip_hits, w, h)
+                if pip_hits:
+                    self._auto_pip_rois = self._build_pip_rois_from_hits(pip_hits, w, h)
+                elif not detections:
+                    self._auto_pip_rois = []
             if pip_hits:
                 detections.extend(pip_hits)
 

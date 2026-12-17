@@ -81,7 +81,7 @@ class UserSettings(BaseModel):
     show_offline_tiles: bool = False
     cam_only: bool = False
     cam_filter_mode: CamFilterMode = "all"
-    consensus_granularity: ConsensusGranularity = "channel"
+    consensus_granularity: ConsensusGranularity = "host"
     ui_language: UILanguage = "zh"
     target_timezone: str = "Asia/Hong_Kong"
     whisper_model: str = "base"
@@ -172,8 +172,12 @@ class SubHostState(BaseModel):
     congruence_score: int | None = None
     congruence_level: CongruenceLevel = "！"
     instrument: str | None = None
+    raw_contract: str | None = None
     direction: DirectionValue = "FLAT"
     position_size: str = "FLAT"
+    entry_price: float | None = None
+    pnl_text: str | None = None
+    is_active_screen: bool = False
     last_quote: str | None = None
 
 

@@ -251,6 +251,8 @@ class StreamWorker:
         self._last_cv_run_t: float = -10.0
         self._last_ocr: dict[str, Any] = {}
         self._last_ocr_mono: float = 0.0
+        self._ocr_inflight: bool = False
+        self._ocr_lock = threading.Lock()
         self._status_emitted: bool = False
 
         if "base_utc=" in self.stream_url:
@@ -264,6 +266,7 @@ class StreamWorker:
                 self._replay_base_epoch = None
 
         self._http_cv = httpx.Client(timeout=8.0, headers=self._auth_hdrs)
+        self._http_ocr = httpx.Client(timeout=15.0, headers=self._auth_hdrs)
         self._http_asr = httpx.Client(timeout=12.0, headers=self._auth_hdrs)
 
     def _get_face_adapter(self) -> FaceLiveAdapter:
@@ -443,9 +446,9 @@ class StreamWorker:
         else:
             return
 
-        # Enforced 2.0s cooldown on cursor_in_dom; upload NATIVE HIGH-RES lossless PNG (<=1280px wide)!
-        ocr_due = (media_s - self._last_ocr_t >= 3.0) or (action_info.get("cursor_in_dom") and (media_s - self._last_ocr_t >= 2.0))
-        if run_ocr and ocr_due:
+        # Non-blocking OCR dispatch (never blocks CV/face loop or drops on multi-stream 3.5s lock wait!)
+        ocr_due = (media_s - self._last_ocr_t >= 3.5) or (action_info.get("cursor_in_dom") and (media_s - self._last_ocr_t >= 2.2))
+        if run_ocr and ocr_due and not self._ocr_inflight:
             self._last_ocr_t = media_s
             ocr_img = native_bgr
             if nw > OCR_MAX_WIDTH:
@@ -453,29 +456,44 @@ class StreamWorker:
                 ocr_img = cv2.resize(native_bgr, (OCR_MAX_WIDTH, max(2, int(nh * sc))), interpolation=cv2.INTER_AREA)
             ok_o, png_o = cv2.imencode(".png", ocr_img)
             if ok_o:
-                try:
-                    params: dict[str, Any] = {"channel_id": self.channel_id}
-                    if self.dom_roi:
-                        params["dom_roi_json"] = json.dumps(self.dom_roi)
-                    r_ocr = self._http_cv.post(
-                        f"{self.orchestrator_url}/internal/ocr/inspect",
-                        params=params,
-                        content=png_o.tobytes(),
-                        headers={"Content-Type": "image/png", **self._auth_hdrs},
-                        timeout=3.5,
-                    )
-                    if r_ocr.status_code == 200:
-                        self._last_ocr = r_ocr.json()
-                        self._last_ocr_mono = time.monotonic()
-                        self._last_ocr["captured_mono_s"] = self._last_ocr_mono
-                except Exception:
-                    pass
-        elif not run_ocr:
-            self._last_ocr = {}
-            self._last_ocr_mono = 0.0
+                self._ocr_inflight = True
+                png_bytes = png_o.tobytes()
+                dom_roi_snap = list(self.dom_roi) if self.dom_roi else None
 
-        ocr_payload = dict(self._last_ocr) if self._last_ocr else {}
-        if ocr_payload and self._last_ocr_mono > 0 and (time.monotonic() - self._last_ocr_mono) > 15.0:
+                def _bg_ocr(payload_bytes: bytes = png_bytes, dom_snap: list[float] | None = dom_roi_snap) -> None:
+                    try:
+                        params: dict[str, Any] = {"channel_id": self.channel_id}
+                        if dom_snap:
+                            params["dom_roi_json"] = json.dumps(dom_snap)
+                        r_ocr = self._http_ocr.post(
+                            f"{self.orchestrator_url}/internal/ocr/inspect",
+                            params=params,
+                            content=payload_bytes,
+                            headers={"Content-Type": "image/png", **self._auth_hdrs},
+                            timeout=15.0,
+                        )
+                        if r_ocr.status_code == 200:
+                            res_json = r_ocr.json()
+                            now_done = time.monotonic()
+                            res_json["captured_mono_s"] = now_done
+                            with self._ocr_lock:
+                                self._last_ocr = res_json
+                                self._last_ocr_mono = now_done
+                    except Exception:
+                        pass
+                    finally:
+                        self._ocr_inflight = False
+
+                threading.Thread(target=_bg_ocr, daemon=True).start()
+        elif not run_ocr:
+            with self._ocr_lock:
+                self._last_ocr = {}
+                self._last_ocr_mono = 0.0
+
+        with self._ocr_lock:
+            ocr_payload = dict(self._last_ocr) if self._last_ocr else {}
+            ocr_mono_snap = self._last_ocr_mono
+        if ocr_payload and ocr_mono_snap > 0 and (time.monotonic() - ocr_mono_snap) > 25.0:
             ocr_payload["is_stale"] = True
 
         emit({
@@ -490,7 +508,7 @@ class StreamWorker:
             "face": face_info,
             "action": action_info,
             "ocr": ocr_payload,
-            "ocr_captured_mono_s": self._last_ocr_mono if self._last_ocr_mono > 0 else None,
+            "ocr_captured_mono_s": ocr_mono_snap if ocr_mono_snap > 0 else None,
             "voice_f0_hz": self._audio_seg.latest_f0,
             "voice_stress_pct": self._audio_seg.latest_stress,
         })
@@ -992,6 +1010,7 @@ class StreamWorker:
             if self._action_detector:
                 self._action_detector.close()
             self._http_cv.close()
+            self._http_ocr.close()
             self._http_asr.close()
         return exit_code
 

@@ -924,7 +924,9 @@ class AppState:
             # Merge simultaneous detected face slots with multi-host banner OCR (e.g. Alice / Bob / Cara)
             raw_subs = face.get("sub_hosts") or []
             banner_hosts = ocr_raw.get("multi_host_positions") or []
-            prev_sub_quotes = {sh.slot_id: sh.last_quote for sh in tile.sub_hosts}
+            active_scr_host = str(ocr_raw.get("active_screen_host") or "").strip().lower()
+            prev_sub_quotes_by_id = {sh.slot_id: sh.last_quote for sh in tile.sub_hosts if sh.last_quote}
+            prev_sub_quotes_by_lbl = {sh.label.lower(): sh.last_quote for sh in tile.sub_hosts if sh.last_quote}
             merged_subs: list[SubHostState] = []
             max_n = max(len(raw_subs), len(banner_hosts))
             for i in range(min(4, max_n)):
@@ -933,9 +935,11 @@ class AppState:
                 sid = str(fs.get("slot_id") or f"banner_{i}")
                 lbl = str(bh.get("name") or fs.get("label") or f"Host #{i + 1}")
                 b_inst = None
+                b_raw_contract = None
                 if bh.get("ticker"):
-                    canon_b, _, _ = self.fusion.normalizer.detect_from_text(str(bh["ticker"]), is_speech=False)
+                    canon_b, raw_b, _ = self.fusion.normalizer.detect_from_text(str(bh["ticker"]), is_speech=False)
                     b_inst = canon_b or str(bh["ticker"])
+                    b_raw_contract = raw_b or str(bh["ticker"])
                 merged_subs.append(
                     SubHostState(
                         slot_id=sid,
@@ -954,9 +958,13 @@ class AppState:
                         cheek_flush_delta=fs.get("cheek_flush_delta"),
                         lip_tension=fs.get("lip_tension"),
                         instrument=b_inst,
+                        raw_contract=b_raw_contract,
                         direction=bh.get("direction", "FLAT"),
                         position_size=bh.get("position_size", "FLAT"),
-                        last_quote=prev_sub_quotes.get(sid),
+                        entry_price=bh.get("entry_price"),
+                        pnl_text=bh.get("pnl_text"),
+                        is_active_screen=bool(active_scr_host and lbl.lower() == active_scr_host),
+                        last_quote=prev_sub_quotes_by_lbl.get(lbl.lower()) or prev_sub_quotes_by_id.get(sid),
                     )
                 )
             tile.sub_hosts = merged_subs

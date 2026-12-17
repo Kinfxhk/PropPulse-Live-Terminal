@@ -743,6 +743,65 @@ class TestPropPulseCore(unittest.TestCase):
         self.assertEqual(by_inst["ES"]["bear_count"], 1)
         self.assertEqual(by_inst["YM"]["bear_count"], 1)
 
+    def test_v31_spatial_two_row_studio_banner_and_entry_promotion(self):
+        # Simulate real 2-row studio header (scrolling ticker marquee at cy=0.12 + 3 host columns below)
+        ocr = CrossPlatformScreenOCR()
+        top_boxes = [
+            {"text": ".29%Long:55.71|/MYMH7:AvgEntry:48998.69%Short:24.91%Long:75.09|/GCG7:AvgEntr", "cx": 0.50, "cy": 0.12, "conf": 0.97, "bg_color": "neutral"},
+            {"text": "Alice", "cx": 0.31, "cy": 0.42, "conf": 0.99, "bg_color": "neutral"},
+            {"text": "Bob", "cx": 0.49, "cy": 0.43, "conf": 0.99, "bg_color": "neutral"},
+            {"text": "Cara", "cx": 0.68, "cy": 0.43, "conf": 0.98, "bg_color": "neutral"},
+            {"text": "P&L:S5.456", "cx": 0.32, "cy": 0.57, "conf": 0.91, "bg_color": "neutral"},
+            {"text": "P&L:$6.000", "cx": 0.50, "cy": 0.58, "conf": 0.86, "bg_color": "neutral"},
+            {"text": "Short/MNO27,506", "cx": 0.70, "cy": 0.57, "conf": 0.92, "bg_color": "neutral"},
+        ]
+        flat_top = " ".join(b["text"] for b in top_boxes)
+        parsed = ocr.parse_text_fields(
+            t_dom="Cara's Screen Time and Sales ESH27 7233.50",
+            t_top=flat_top,
+            top_boxes=top_boxes,
+        )
+        mhp = parsed["multi_host_positions"]
+        self.assertEqual(len(mhp), 3)
+        self.assertEqual(mhp[0]["name"], "Alice")
+        self.assertEqual(mhp[0]["pnl_text"], "$5,456")
+        self.assertEqual(mhp[0]["direction"], "FLAT")
+        self.assertEqual(mhp[1]["name"], "Bob")
+        self.assertEqual(mhp[1]["pnl_text"], "$6,000")
+        self.assertEqual(mhp[2]["name"], "Cara")
+        self.assertEqual(mhp[2]["direction"], "SHORT")
+        self.assertEqual(mhp[2]["ticker"], "MNQ")
+        self.assertEqual(mhp[2]["entry_price"], 27506.0)
+        # Active featured screen host's banner position is promoted into primary OCR fields!
+        self.assertEqual(parsed["active_screen_host"], "Cara")
+        self.assertEqual(parsed["screen_direction"], "SHORT")
+        self.assertEqual(parsed["ticker"], "MNQ")
+        self.assertEqual(parsed["entry_price"], 27506.0)
+        # Co-host P&L must NOT be stolen onto Cara's active trade
+        self.assertIsNone(parsed["day_pnl_text"])
+
+        # When all hosts return to flat P&L-only banner, primary OCR cleanly reports FLAT so exit clears!
+        top_boxes_flat = [dict(b) for b in top_boxes[:-1]] + [
+            {"text": "P&L:$1,250", "cx": 0.70, "cy": 0.57, "conf": 0.95, "bg_color": "neutral"}
+        ]
+        parsed_flat = ocr.parse_text_fields(
+            t_dom="Cara's Screen Time and Sales",
+            t_top=" ".join(b["text"] for b in top_boxes_flat),
+            top_boxes=top_boxes_flat,
+        )
+        self.assertEqual(parsed_flat["screen_direction"], "FLAT")
+        self.assertEqual(parsed_flat["day_pnl_text"], "$1,250")
+
+        # Tradovate DOM `2@27569.50` with red/green pill disambiguation + entry price extraction
+        parsed_tv = ocr.parse_text_fields(
+            t_dom="OPENPIL TOTALPIL POSTION 2@27569.50 Exit at Mkt",
+            t_top="NQH27",
+            dom_boxes=[{"text": "2@27569.50", "conf": 0.95, "bg_color": "red"}],
+        )
+        self.assertEqual(parsed_tv["screen_direction"], "SHORT")
+        self.assertEqual(parsed_tv["screen_position"], "-2")
+        self.assertEqual(parsed_tv["entry_price"], 27569.5)
+
     def test_v25_i_told_you_prediction_oracle_verify_flip_and_hindsight(self):
         import asyncio
         fe = FusionEngine()

@@ -225,6 +225,44 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
         ctx.restore();
       }
 
+      // 3b. Additional Co-Host Face BBoxes + Labels on Multi-Host Studio Streams
+      if (curTile.sub_hosts && curTile.sub_hosts.length >= 2) {
+        const pBox = ov.face_bbox;
+        ctx.save();
+        ctx.font = "600 9px ui-monospace, SFMono-Regular, monospace";
+        for (const sh of curTile.sub_hosts) {
+          if (!sh.bbox || sh.bbox.length !== 4) continue;
+          const [sx, sy, sw, shh] = sh.bbox;
+          const isPrimary =
+            pBox && pBox.length === 4 && Math.hypot(sx - pBox[0], sy - pBox[1]) < 0.035;
+          const col =
+            sh.direction === "LONG"
+              ? "#56d79b"
+              : sh.direction === "SHORT"
+              ? "#ff827a"
+              : sh.speaking
+              ? "#6bb5ff"
+              : "rgba(226, 232, 240, 0.85)";
+          if (!isPrimary) {
+            ctx.strokeStyle = col;
+            ctx.lineWidth = sh.speaking || sh.direction !== "FLAT" ? 1.5 : 1.0;
+            ctx.strokeRect(sx * w, sy * h, sw * w, shh * h);
+          }
+          const tag =
+            sh.direction === "LONG" || sh.direction === "SHORT"
+              ? `${sh.label} ${sh.raw_contract || sh.instrument || ""} ${sh.direction === "LONG" ? "▲" : "▼"}`.trim()
+              : sh.label;
+          const tw = ctx.measureText(tag).width;
+          const lx = Math.min(w - tw - 6, Math.max(3, sx * w));
+          const ly = Math.min(h - 4, (sy + shh) * h + 10);
+          ctx.fillStyle = "rgba(12, 12, 14, 0.82)";
+          ctx.fillRect(lx - 2, ly - 8.5, tw + 5, 11);
+          ctx.fillStyle = col;
+          ctx.fillText(tag, lx + 0.5, ly);
+        }
+        ctx.restore();
+      }
+
       // 4. Upper-body Pose Skeleton Joints
       if (ov.pose_points_2d && ov.pose_points_2d.length >= 2) {
         ctx.save();

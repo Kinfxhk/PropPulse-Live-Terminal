@@ -1310,29 +1310,68 @@ const TraderTileInner: React.FC<Props> = ({
         {isLive && tile.sub_hosts && tile.sub_hosts.length >= 2 && (
           <div className="flex flex-wrap items-center gap-1 border-t pt-1 text-[10px]" style={{ borderColor: "var(--rule)" }}>
             <span className="font-semibold" style={{ color: "var(--muted)" }}>
-              {bi(lang, "同屏主持", "Multi-Host")} ({tile.sub_hosts.length})
+              {bi(lang, "同屏主持", "Hosts")} ({tile.sub_hosts.length})
             </span>
-            {tile.sub_hosts.map((sh) => (
-              <span
-                key={sh.slot_id}
-                className="pp-mono inline-flex items-center gap-1 rounded px-1.5 py-px"
-                style={{
-                  background: sh.speaking ? "var(--selected)" : "var(--bg)",
-                  color: sh.speaking ? "var(--accent)" : "var(--soft)",
-                  border: `1px solid ${sh.speaking ? "var(--accent)" : "var(--rule)"}`,
-                }}
-                title={`${sh.label} · ${sh.cam_kind}${sh.last_quote ? (lang === "en" ? ` · "${sh.last_quote}"` : ` · 「${sh.last_quote}」`) : ""}`}
-              >
-                {sh.speaking && <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--accent)" }} />}
-                <span className="font-semibold">{sh.label}</span>
-                {sh.cam_kind === "avatar_2d_vtuber" && <span style={{ color: "var(--warn)" }}>VT</span>}
-                {sh.instrument && sh.direction !== "FLAT" && (
-                  <span style={{ color: sh.direction === "LONG" ? "var(--up)" : "var(--down)" }}>
-                    {sh.instrument} {sh.position_size}
+            {tile.sub_hosts.map((sh) => {
+              const inPos = sh.direction === "LONG" || sh.direction === "SHORT";
+              const posSym = sh.raw_contract || sh.instrument || "";
+              const sizeShort =
+                sh.position_size && sh.position_size !== "FLAT" && sh.position_size !== "LONG" && sh.position_size !== "SHORT"
+                  ? sh.position_size
+                  : sh.direction === "LONG"
+                  ? "▲"
+                  : sh.direction === "SHORT"
+                  ? "▼"
+                  : "";
+              return (
+                <span
+                  key={sh.slot_id}
+                  className="pp-mono inline-flex items-center gap-1 rounded px-1.5 py-px"
+                  style={{
+                    background: inPos
+                      ? sh.direction === "LONG"
+                        ? "var(--up-bg)"
+                        : "var(--down-bg)"
+                      : sh.speaking
+                      ? "var(--selected)"
+                      : "var(--bg)",
+                    color: inPos
+                      ? sh.direction === "LONG"
+                        ? "var(--up)"
+                        : "var(--down)"
+                      : sh.speaking
+                      ? "var(--accent)"
+                      : "var(--soft)",
+                    border: `1px solid ${
+                      inPos
+                        ? sh.direction === "LONG"
+                          ? "var(--up)"
+                          : "var(--down)"
+                        : sh.is_active_screen || sh.speaking
+                        ? "var(--accent)"
+                        : "var(--rule)"
+                    }`,
+                  }}
+                  title={`${sh.label}${sh.is_active_screen ? bi(lang, " (主畫面)", " (Active Screen)") : ""} · ${sh.cam_kind}${
+                    inPos ? ` · ${posSym} ${sh.direction}${sh.entry_price != null ? ` @${sh.entry_price}` : ""}` : sh.pnl_text ? ` · P&L ${sh.pnl_text}` : ""
+                  }${sh.last_quote ? (lang === "en" ? ` · "${sh.last_quote}"` : ` · 「${sh.last_quote}」`) : ""}`}
+                >
+                  {sh.speaking && <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--accent)" }} />}
+                  <span className="font-semibold" style={{ color: "var(--ink)" }}>
+                    {sh.label}
                   </span>
-                )}
-              </span>
-            ))}
+                  {sh.cam_kind === "avatar_2d_vtuber" && <span style={{ color: "var(--warn)" }}>VT</span>}
+                  {inPos ? (
+                    <span className="font-semibold" style={{ color: sh.direction === "LONG" ? "var(--up)" : "var(--down)" }}>
+                      {posSym} {sizeShort}
+                      {sh.entry_price != null ? ` @${sh.entry_price}` : ""}
+                    </span>
+                  ) : sh.pnl_text ? (
+                    <span style={{ color: pnlColor(sh.pnl_text) }}>{sh.pnl_text}</span>
+                  ) : null}
+                </span>
+              );
+            })}
           </div>
         )}
 

@@ -1256,12 +1256,14 @@ class FusionEngine:
                     seen_traders.add(dkey)
                     virtual = t.model_copy(
                         update={
-                            "active_host_name": sh.label,
+                            "active_host_name": f"{sh.label} ({t.channel_name})" if sh.label != t.channel_name else sh.label,
                             "active_host_id": dkey,
                             "instrument": sh.instrument or t.instrument,
+                            "raw_contract": sh.raw_contract or sh.instrument or t.raw_contract,
                             "direction": sh.direction,
                             "direction_bias": sh.direction,
                             "position_size": sh.position_size,
+                            "entry_price": sh.entry_price,
                             "status": "IN_TRADE" if sh.direction in ("LONG", "SHORT") else "WATCHING",
                             "status_light": "green" if sh.direction in ("LONG", "SHORT") else "yellow",
                         }

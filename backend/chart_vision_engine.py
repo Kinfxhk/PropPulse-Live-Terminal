@@ -26,6 +26,7 @@ _PX = r"(?<![\d.$])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?!(?:\.\d|[\dA-Z
 RE_ENTRY_LABELED = re.compile(
     rf"(?:\b(?:AVG(?:\s+ENTRY|\s+PRICE|\s+PX)?|ENTRY(?:\s+PRICE)?|OPEN\s+PRICE|FILL(?:ED)?(?:\s+AT)?)\s*[:=@]?\s*{_PX}|"
     rf"\b(?:[LS]\s*\d{{1,4}}|\d{{1,4}}\s*[LS])\s*@\s*{_PX}|"
+    rf"(?<![A-Za-z0-9])[+-]?\d{{1,3}}\s*@\s*{_PX}|"
     rf"\b(?:BUY|SELL|LONG|SHORT)\s+\d{{1,4}}(?:\.\d{{1,2}})?\s+(?:LOTS?\s+)?/?[A-Z0-9/]{{2,10}}\s*(?:@|AT)?\s*{_PX})",
     re.IGNORECASE,
 )

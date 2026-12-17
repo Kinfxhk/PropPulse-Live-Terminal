@@ -94,6 +94,9 @@ POS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         r"\b(\d{1,4})\s*([LS])\s*@\s*\d{2,6}(?:\.\d{1,4})?\b",
         re.IGNORECASE,
     )),
+    ("tradovate_qty_at_price", re.compile(
+        r"(?<![A-Za-z0-9])([+-]?\d{1,3})\s*@\s*(\d{2,6}(?:\.\d{1,4})?)(?![\dA-Za-z])",
+    )),
     ("pos_label", re.compile(
         r"\b(?:POS(?:ITION)?|NET\s*POS(?:ITION)?|OPEN\s*POS)\s*[:=]?\s*([+-]?\d{1,4}|FLAT)\b",
         re.IGNORECASE,
@@ -136,8 +139,8 @@ _AMT = r"(?:\(\s*[€£$]?\s*\d+(?:[,\.]\d{3})*(?:[.,]\d{1,2})?\s*\)|[+-]?\s*(?:
 _BARE_NUM = r"[+-]\s*\d+(?:,\d{3})*(?:\.\d{2})?(?![0-9KkMm])"
 
 PNL_LABELED_PATTERN = re.compile(
-    r"\b(U?P[&/]?L|UPL|UNREAL(?:IZED)?(?:\s*P[&/]?L)?|OPEN\s*P[&/]?L|RP[&/]?L|RPL|REALIZED(?:\s*P[&/]?L)?|"
-    r"DAY\s*P[&/]?L|DAILY\s*P[&/]?L|NET\s*P[&/]?L|CLOSED\s*P[&/]?L|TOTAL\s*P[&/]?L|PROFIT|P[&/]L)\s*[:=]?\s*"
+    r"\b(U?P[&/I]?L|UPL|UNREAL(?:IZED)?(?:\s*P[&/I]?L)?|OPEN\s*P[&/I]?L|RP[&/I]?L|RPL|REALIZED(?:\s*P[&/I]?L)?|"
+    r"DAY\s*P[&/I]?L|DAILY\s*P[&/I]?L|NET\s*P[&/I]?L|CLOSED\s*P[&/I]?L|TOTAL\s*P[&/I]?L|PROFIT|P[&/]L)\s*[:=]?\s*"
     rf"({_AMT}|{_BARE_NUM})",
     re.IGNORECASE,
 )
@@ -177,12 +180,12 @@ def _parse_money_str(raw: str) -> float | None:
 
 
 def _preprocess_for_ocr(bgr_crop: np.ndarray) -> np.ndarray:
-    """Upscale tiny crops and boost contrast on dark trading UI themes."""
+    """Upscale tiny crops (never blow up wide 1280px strips!) and boost contrast on dark trading UI themes."""
     if bgr_crop is None or bgr_crop.size == 0:
         return bgr_crop
     h, w = bgr_crop.shape[:2]
     out = bgr_crop
-    if h < 120 or w < 240:
+    if (h < 120 and w < 640) or (w < 240):
         scale = 2.0
         out = cv2.resize(out, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
     # If very dark trading chart theme (mean luminance < 70), enhance contrast gently
@@ -207,40 +210,254 @@ PLATFORM_DETECT_RULES: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+# Known OCR confusable substitutions ONLY inside explicit `Short/Long /TOKEN` multi-host banner badges
+_BANNER_TICKER_FIXES: dict[str, str] = {
+    "MNO": "MNQ",
+    "NO": "NQ",
+    "E5": "ES",
+    "ME5": "MES",
+    "MYN": "MYM",
+    "MGG": "MGC",
+    "GG": "GC",
+    "C1": "CL",
+    "MC1": "MCL",
+}
+
+_BANNER_SKIP_WORDS = {
+    "Opening", "Fast", "Markets", "FastMarkets", "Next", "UpNext", "Live",
+    "Session", "Market", "Call", "Order", "Morning", "Highlights", "MorningHighlights",
+    "Afternoon", "Closing", "Bell", "Midday", "Topstep", "TopstepTV", "Tradeify",
+    "Short", "Long", "Buy", "Sell", "Flat", "Position", "AvgEntry", "Entry",
+}
+
 RE_MULTI_HOST_BANNER = re.compile(
-    r"\b([A-Z][a-z]{2,14})\s+(?:(Short|Long)\s+(\d{1,3})\s*/?([A-Z0-9]{2,6})|(No\s+Position|Flat))\b",
+    r"\b([A-Z][a-z]{2,14})\s+(?:"
+    r"(Short|Long)\s*(?:(\d{1,3})\s+)?/?([A-Z0-9]{2,6})(?:\s*([0-9][0-9,\.]{2,9}))?"
+    r"|(No\s+Position|Flat)"
+    r"|(?:P[&/]L\s*[:=]?\s*([+-]?\s*[S$€£]?\s*[+-]?\s*\d[\d,\.]*))"
+    r")\b",
     re.IGNORECASE,
 )
 
+# Standalone status line inside a spatially clustered host column (e.g. `Short/MNO27,506`, `P&L:S5.456`, `No Position`)
+RE_COL_POS_STATUS = re.compile(
+    r"\b(Short|Long)\s*(?:(\d{1,3})\s+)?/\s*([A-Z0-9]{2,6})\s*([0-9][0-9,\.]{1,9})?",
+    re.IGNORECASE,
+)
+RE_COL_POS_NO_SLASH = re.compile(
+    r"\b(Short|Long)\s+(\d{1,3})\s+([A-Z0-9]{2,6})(?:\s+([0-9][0-9,\.]{1,9}))?\b",
+    re.IGNORECASE,
+)
+RE_COL_PNL_STATUS = re.compile(
+    r"\bP[&/]?L\s*[:=]?\s*([+-]?\s*[S$€£]?\s*[+-]?\s*\d[\d,\.]*)",
+    re.IGNORECASE,
+)
+RE_COL_FLAT_STATUS = re.compile(r"\b(No\s+Position|Flat)\b", re.IGNORECASE)
+RE_ACTIVE_SCREEN_HOST = re.compile(r"\b([A-Z][a-z]{2,14})['’]s\s*Screen\b", re.IGNORECASE)
 
-def parse_multi_host_banner(t_top: str) -> list[dict[str, Any]]:
+
+def _normalize_banner_ticker(raw_sym: str) -> str:
+    sym = re.sub(r"[^A-Z0-9]", "", (raw_sym or "").upper())
+    # Strip trailing price digits mistakenly glued to contract (e.g. MNO27 -> MNO, MNQ27506 -> MNQ)
+    m_glued = re.match(r"^([A-Z]{2,4})(\d{3,6})$", sym)
+    if m_glued:
+        sym = m_glued.group(1)
+    # Strip 2-digit prefix of 5-digit price glued without space after 3-letter root (e.g. MNO27 from MNO27,506)
+    m_short_glued = re.match(r"^(MNO|MNQ|MES|MYM|MGC|MCL|M2K)(\d{2})$", sym)
+    if m_short_glued and m_short_glued.group(1) in ("MNO", "MNQ", "MES", "MYM", "MGC", "MCL", "M2K"):
+        sym = m_short_glued.group(1)
+    return _BANNER_TICKER_FIXES.get(sym, sym)
+
+
+def _parse_banner_price(raw_px: str | None) -> float | None:
+    if not raw_px:
+        return None
+    s = raw_px.strip()
+    # Handle OCR reading thousands comma as dot on futures index prices (e.g. `27.506` -> `27506`)
+    if re.fullmatch(r"\d{1,3}\.\d{3}", s):
+        s = s.replace(".", "")
+    else:
+        s = s.replace(",", "")
+    try:
+        v = float(s)
+        return round(v, 4) if 0.01 <= v <= 1_000_000.0 else None
+    except Exception:
+        return None
+
+
+def _clean_banner_pnl(raw_pnl: str | None) -> str | None:
+    if not raw_pnl:
+        return None
+    s = raw_pnl.strip()
+    # OCR often misreads `$` as leading `S` in `P&L:S5.456` -> `$5,456`
+    s = re.sub(r"^([+-]?)\s*S(?=\d)", r"\1$", s)
+    if re.search(r"\d+\.\d{3}$", s) and "," not in s:
+        s = re.sub(r"\.(\d{3})$", r",\1", s)
+    if not any(c in s for c in ("$", "€", "£")):
+        s = f"${s}" if not s.startswith(("-", "+")) else f"{s[0]}${s[1:]}"
+    return s
+
+
+def parse_multi_host_banner_boxes(top_boxes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Spatially cluster OCR boxes from the top studio scoreboard strip by X-column so
+    2-row host cards (`Alice` over `P&L: $5,456`, `Cara` over `Short /MNQ 27,506`)
+    stay accurately paired even when RapidOCR emits text row-by-row.
+    """
+    if not top_boxes:
+        return []
+    # Filter out scrolling market marquee boxes (top ~25% of top strip or containing AvgEntry / %Long / %Short)
+    filtered: list[dict[str, Any]] = []
+    for bx in top_boxes:
+        txt = str(bx.get("text", "")).strip()
+        if not txt:
+            continue
+        cy = float(bx.get("cy", 0.5))
+        if cy < 0.25:
+            continue
+        if re.search(r"Avg\s*Entry|%\s*Long|%\s*Short|Up\s*Next|\d{1,2}:\d{2}:\d{2}", txt, re.IGNORECASE):
+            continue
+        filtered.append(bx)
+    if not filtered:
+        return []
+
+    # Group boxes into horizontal columns by cx proximity (sorted left-to-right)
+    filtered.sort(key=lambda b: float(b.get("cx", 0.0)))
+    cols: list[list[dict[str, Any]]] = []
+    for bx in filtered:
+        cx = float(bx.get("cx", 0.0))
+        placed = False
+        for col in cols:
+            col_cx = sum(float(c.get("cx", 0.0)) for c in col) / len(col)
+            if abs(cx - col_cx) <= 0.095:
+                col.append(bx)
+                placed = True
+                break
+        if not placed:
+            cols.append([bx])
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for col in cols:
+        col.sort(key=lambda b: float(b.get("cy", 0.0)))
+        texts = [str(b.get("text", "")).strip() for b in col if str(b.get("text", "")).strip()]
+        if not texts:
+            continue
+        # First box should start with a host first name (e.g. `Alice`, `Bob`, `Cara`)
+        first = texts[0]
+        m_name = re.match(r"^([A-Z][a-z]{2,14})\b", first)
+        if not m_name:
+            continue
+        name = m_name.group(1)
+        if name in _BANNER_SKIP_WORDS or name.lower() in seen:
+            continue
+        rest = " ".join([first[m_name.end():].strip()] + texts[1:]).strip()
+        if not rest:
+            continue
+
+        # Parse position or P&L or Flat from the column's status line
+        m_pos = RE_COL_POS_STATUS.search(rest) or RE_COL_POS_NO_SLASH.search(rest)
+        if m_pos:
+            side = (m_pos.group(1) or "").upper()
+            qty = m_pos.group(2)
+            raw_sym = m_pos.group(3) or ""
+            raw_px = m_pos.group(4)
+            # If digits were glued to ticker before comma/dot (e.g. `MNO27` + `,506` in `Short/MNO27,506`)
+            m_tail_px = re.search(r"/\s*[A-Z]{2,4}(\d{1,3}[,\.]\d{3}(?:\.\d{1,2})?)", rest, re.IGNORECASE)
+            if m_tail_px:
+                raw_px = m_tail_px.group(1)
+            sym = _normalize_banner_ticker(raw_sym)
+            entry_px = _parse_banner_price(raw_px)
+            is_long = side == "LONG"
+            seen.add(name.lower())
+            out.append({
+                "name": name,
+                "direction": "LONG" if is_long else "SHORT",
+                "position_size": (f"+{qty}" if is_long else f"-{qty}") if qty else ("LONG" if is_long else "SHORT"),
+                "ticker": sym or None,
+                "entry_price": entry_px,
+                "pnl_text": None,
+            })
+            continue
+
+        m_pnl = RE_COL_PNL_STATUS.search(rest)
+        if m_pnl:
+            seen.add(name.lower())
+            out.append({
+                "name": name,
+                "direction": "FLAT",
+                "position_size": "FLAT",
+                "ticker": None,
+                "entry_price": None,
+                "pnl_text": _clean_banner_pnl(m_pnl.group(1)),
+            })
+            continue
+
+        if RE_COL_FLAT_STATUS.search(rest):
+            seen.add(name.lower())
+            out.append({
+                "name": name,
+                "direction": "FLAT",
+                "position_size": "FLAT",
+                "ticker": None,
+                "entry_price": None,
+                "pnl_text": None,
+            })
+
+    return out
+
+
+def parse_multi_host_banner(t_top: str, top_boxes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """
     Parse multi-host desk top headers such as:
-    `Alice Short 4 /ES 6986 | Bob No Position | Cara Short 4 /MYM 48,140`
-    Returns list of per-host dicts with name, direction, position_size, and ticker.
+    - Single-row: `Alice Short 4 /ES 6986 | Bob No Position | Cara Short 4 /MYM 48,140`
+    - 2-row studio cards (spatial columns): `Alice (P&L: $5,456) | Bob (P&L: $6,000) | Cara (Short /MNQ 27,506)`
+    Returns list of per-host dicts with name, direction, position_size, ticker, entry_price, pnl_text.
     """
+    if top_boxes:
+        box_hosts = parse_multi_host_banner_boxes(top_boxes)
+        if box_hosts:
+            return box_hosts
     if not t_top:
         return []
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
-    skip_words = {"Opening", "Fast", "Markets", "Next", "Live", "Session", "Market", "Call", "Order"}
     for m in RE_MULTI_HOST_BANNER.finditer(t_top):
         name = m.group(1).strip()
-        if name in skip_words or name.lower() in seen:
+        if name in _BANNER_SKIP_WORDS or name.lower() in seen:
             continue
         seen.add(name.lower())
-        if m.group(5):
-            out.append({"name": name, "direction": "FLAT", "position_size": "FLAT", "ticker": None})
+        if m.group(6):
+            out.append({
+                "name": name,
+                "direction": "FLAT",
+                "position_size": "FLAT",
+                "ticker": None,
+                "entry_price": None,
+                "pnl_text": None,
+            })
+        elif m.group(7):
+            out.append({
+                "name": name,
+                "direction": "FLAT",
+                "position_size": "FLAT",
+                "ticker": None,
+                "entry_price": None,
+                "pnl_text": _clean_banner_pnl(m.group(7)),
+            })
         else:
             side = (m.group(2) or "").upper()
-            qty = m.group(3) or "1"
-            sym = (m.group(4) or "").upper()
+            qty = m.group(3)
+            sym = _normalize_banner_ticker(m.group(4) or "")
+            entry_px = _parse_banner_price(m.group(5))
             is_long = side == "LONG"
             out.append({
                 "name": name,
                 "direction": "LONG" if is_long else "SHORT",
-                "position_size": f"+{qty}" if is_long else f"-{qty}",
+                "position_size": (f"+{qty}" if is_long else f"-{qty}") if qty else ("LONG" if is_long else "SHORT"),
                 "ticker": sym or None,
+                "entry_price": entry_px,
+                "pnl_text": None,
             })
     return out
 
@@ -363,7 +580,15 @@ class CrossPlatformScreenOCR:
 
         try:
             from rapidocr_onnxruntime import RapidOCR
-            self._rapid = RapidOCR()
+            try:
+                self._rapid = RapidOCR(
+                    intra_op_num_threads=4,
+                    inter_op_num_threads=1,
+                    use_angle_cls=False,
+                    det_limit_side_len=640,
+                )
+            except TypeError:
+                self._rapid = RapidOCR()
             self.backend = "rapidocr_onnx"
         except Exception:
             if self._tesseract:
@@ -384,24 +609,37 @@ class CrossPlatformScreenOCR:
         with self._ocr_lock:
             if self.backend == "rapidocr_onnx" and self._rapid is not None:
                 try:
-                    res, _ = self._rapid(prep)
+                    try:
+                        res, _ = self._rapid(prep, use_cls=False)
+                    except TypeError:
+                        res, _ = self._rapid(prep)
                     if res:
                         texts = []
                         confs = []
                         boxes: list[dict[str, Any]] = []
+                        ph, pw = prep.shape[:2]
                         for item in res:
+                            pts = item[0] if len(item) >= 1 else None
+                            cx = cy = 0.5
+                            if pts is not None:
+                                try:
+                                    arr_p = np.array(pts, dtype=np.float32)
+                                    cx = round(float((arr_p[:, 0].min() + arr_p[:, 0].max()) * 0.5 / max(1, pw)), 4)
+                                    cy = round(float((arr_p[:, 1].min() + arr_p[:, 1].max()) * 0.5 / max(1, ph)), 4)
+                                except Exception:
+                                    pass
                             if len(item) >= 3:
                                 conf = float(item[2])
                                 if conf >= 0.45:
                                     t = str(item[1])
                                     texts.append(t)
                                     confs.append(conf)
-                                    boxes.append({"text": t, "conf": round(conf, 2), "bg_color": _classify_box_bg(prep, item[0])})
+                                    boxes.append({"text": t, "conf": round(conf, 2), "bg_color": _classify_box_bg(prep, item[0]), "cx": cx, "cy": cy})
                             elif len(item) >= 2:
                                 t = str(item[1])
                                 texts.append(t)
                                 confs.append(0.7)
-                                boxes.append({"text": t, "conf": 0.7, "bg_color": _classify_box_bg(prep, item[0])})
+                                boxes.append({"text": t, "conf": 0.7, "bg_color": _classify_box_bg(prep, item[0]), "cx": cx, "cy": cy})
                         avg_c = float(np.mean(confs)) if confs else 0.0
                         return (" ".join(texts), round(avg_c, 2), boxes)
                 except Exception:
@@ -416,7 +654,10 @@ class CrossPlatformScreenOCR:
         with self._ocr_lock:
             if self.backend == "rapidocr_onnx" and self._rapid is not None:
                 try:
-                    res, _ = self._rapid(prep)
+                    try:
+                        res, _ = self._rapid(prep, use_cls=False)
+                    except TypeError:
+                        res, _ = self._rapid(prep)
                     if res:
                         texts = []
                         confs = []
@@ -484,11 +725,22 @@ class CrossPlatformScreenOCR:
         dom_green_ratio: float = 0.0,
         dom_red_ratio: float = 0.0,
         dom_boxes: list[dict[str, Any]] | None = None,
+        top_boxes: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Pure text-to-trading-fields parser with 6-platform detection & box-color pill disambiguation."""
+        """Pure text-to-trading-fields parser with 6-platform detection, multi-host banner columns & pill disambiguation."""
         text_parts = [p for p in (t_dom, t_bottom, t_top) if p]
         raw_text = " | ".join(text_parts)[:480]
         platform_detected = detect_platform_layout(raw_text)
+
+        multi_host_positions = parse_multi_host_banner(t_top, top_boxes=top_boxes)
+        active_screen_host: str | None = None
+        for chunk in (t_dom, t_top, t_bottom):
+            if not chunk:
+                continue
+            m_scr = RE_ACTIVE_SCREEN_HOST.search(chunk)
+            if m_scr:
+                active_screen_host = m_scr.group(1).strip()
+                break
 
         # Account type & replay/sim watermark detection across all strips
         account_type = "unknown"
@@ -563,6 +815,33 @@ class CrossPlatformScreenOCR:
                         screen_position = f"+{qty}" if side == "L" else f"-{qty}"
                         found_in_chunk = True
                         break
+                    elif kind == "tradovate_qty_at_price":
+                        # Tradovate / NinjaTrader DOM position box: `2@27569.50` or `-3@6012.25`
+                        raw_q = pm.group(1)
+                        q_num = int(raw_q.lstrip("+-"))
+                        if q_num > 0:
+                            # Disambiguate unsigned qty using matching OCR box bg_color (red=SHORT, green=LONG)
+                            box_bg = "neutral"
+                            if dom_boxes:
+                                tok = pm.group(0).replace(" ", "")
+                                for bx in dom_boxes:
+                                    if tok in str(bx.get("text", "")).replace(" ", ""):
+                                        box_bg = bx.get("bg_color", "neutral")
+                                        break
+                            if raw_q.startswith("-") or box_bg == "red":
+                                screen_direction = "SHORT"
+                                screen_position = f"-{q_num}"
+                            elif raw_q.startswith("+") or box_bg == "green":
+                                screen_direction = "LONG"
+                                screen_position = f"+{q_num}"
+                            elif dom_red_ratio > max(0.015, dom_green_ratio * 1.8):
+                                screen_direction = "SHORT"
+                                screen_position = f"-{q_num}"
+                            else:
+                                screen_direction = "LONG"
+                                screen_position = f"+{q_num}"
+                            found_in_chunk = True
+                            break
                     elif kind == "pos_label":
                         val = pm.group(1).upper()
                         if val == "FLAT" or val in ("0", "+0", "-0"):
@@ -663,6 +942,54 @@ class CrossPlatformScreenOCR:
         else:
             pnl_usd, pnl_text, pnl_scope = None, None, "unknown"
 
+        # Multi-host studio banner promotion (e.g. `Cara Short /MNQ 27,506`):
+        # If the DOM ROI didn't already capture an open position, promote the featured/active banner host's live position!
+        # Conversely, when >=2 studio banner hosts are clearly read and ALL are flat, emit clean FLAT so exits clear promptly!
+        promoted_entry_price: float | None = None
+        if not is_non_trading_page and multi_host_positions and screen_direction is None:
+            active_mh = [h for h in multi_host_positions if h.get("direction") in ("LONG", "SHORT")]
+            chosen_mh: dict[str, Any] | None = None
+            if active_screen_host:
+                chosen_mh = next(
+                    (h for h in active_mh if str(h.get("name", "")).lower() == active_screen_host.lower()),
+                    None,
+                )
+            if chosen_mh is None and active_mh:
+                chosen_mh = active_mh[0]
+            if chosen_mh is not None:
+                screen_direction = chosen_mh["direction"]
+                screen_position = chosen_mh["position_size"]
+                if chosen_mh.get("ticker"):
+                    ticker = chosen_mh["ticker"]
+                if chosen_mh.get("entry_price") is not None:
+                    promoted_entry_price = float(chosen_mh["entry_price"])
+            elif len(multi_host_positions) >= 2:
+                screen_direction = "FLAT"
+                screen_position = "FLAT"
+
+        # Avoid attributing another co-host's top-banner P&L to the whole tile when a different host's screen is active
+        if active_screen_host and multi_host_positions:
+            scr_mh = next(
+                (h for h in multi_host_positions if str(h.get("name", "")).lower() == active_screen_host.lower()),
+                None,
+            )
+            if scr_mh and scr_mh.get("pnl_text"):
+                v_mh = _parse_money_str(scr_mh["pnl_text"])
+                if v_mh is not None:
+                    day_pnl_usd = v_mh
+                    day_pnl_text = scr_mh["pnl_text"]
+                    pnl_usd, pnl_text, pnl_scope = day_pnl_usd, day_pnl_text, "day"
+            elif scr_mh and scr_mh.get("direction") in ("LONG", "SHORT") and day_pnl_text:
+                # Active screen host is in a trade (banner shows position, not P&L); don't steal co-host's top-banner P&L!
+                cohost_pnls = {h.get("pnl_text") for h in multi_host_positions if h is not scr_mh and h.get("pnl_text")}
+                if any(_parse_money_str(cp) == day_pnl_usd for cp in cohost_pnls if cp):
+                    day_pnl_usd = None
+                    day_pnl_text = None
+                    if unreal_pnl_usd is not None:
+                        pnl_usd, pnl_text, pnl_scope = unreal_pnl_usd, unreal_pnl_text, "unrealized"
+                    else:
+                        pnl_usd, pnl_text, pnl_scope = None, None, "unknown"
+
         # B01 guard: never treat non-trading pages or unexecuted trade plans (no explicit position size)
         # as active `screen_direction` positions! Price geometry belongs strictly to `chart_visual_bias`,
         # and only disambiguates an already-parsed unsigned non-zero position badge.
@@ -677,6 +1004,8 @@ class CrossPlatformScreenOCR:
             }
         else:
             chart_fields = parse_chart_trade_fields(t_dom=t_dom, t_top=t_top, t_bottom=t_bottom)
+            if chart_fields["entry_price"] is None and promoted_entry_price is not None:
+                chart_fields["entry_price"] = promoted_entry_price
             has_explicit_open_qty = bool(
                 screen_position and str(screen_position).strip().upper() not in ("FLAT", "0", "+0", "-0", "—")
             )
@@ -698,7 +1027,8 @@ class CrossPlatformScreenOCR:
             "unrealized_pnl_text": unreal_pnl_text,
             "account_type": account_type,
             "is_sim_or_replay": is_sim_or_replay,
-            "multi_host_positions": parse_multi_host_banner(t_top),
+            "multi_host_positions": multi_host_positions,
+            "active_screen_host": active_screen_host,
             "entry_price": chart_fields["entry_price"],
             "stop_loss": chart_fields["stop_loss"],
             "take_profit": chart_fields["take_profit"],
@@ -718,7 +1048,7 @@ class CrossPlatformScreenOCR:
         top_strip = bgr[0 : max(28, int(h * 0.14)), :]
         bottom_strip = bgr[max(0, int(h * 0.76)) : h, :]
 
-        eff_dom = dom_roi or [0.72, 0.10, 0.27, 0.78]
+        eff_dom = dom_roi or [0.72, 0.10, 0.27, 0.52]
         dx0 = max(0, min(w - 1, int(eff_dom[0] * w)))
         dy0 = max(0, min(h - 1, int(eff_dom[1] * h)))
         dx1 = max(dx0 + 1, min(w, int((eff_dom[0] + eff_dom[2]) * w)))
@@ -732,13 +1062,15 @@ class CrossPlatformScreenOCR:
         green_ratio = round(float(np.mean(green_mask)), 4)
         red_ratio = round(float(np.mean(red_mask)), 4)
 
-        t_top, c_top = ("", 0.0)
+        t_top, c_top, top_boxes = ("", 0.0, [])
         t_dom, c_dom, dom_boxes = ("", 0.0, [])
         t_bot, c_bot = ("", 0.0)
         if self.backend != "opencv_heuristic":
+            t_top, c_top, top_boxes = self._run_ocr_structured(top_strip)
             t_dom, c_dom, dom_boxes = self._run_ocr_structured(dom_crop)
-            t_top, c_top = self._run_ocr(top_strip)
-            t_bot, c_bot = self._run_ocr(bottom_strip)
+            # Skip redundant bottom-strip OCR when top multi-host scoreboard already yielded active hosts
+            if not parse_multi_host_banner(t_top, top_boxes=top_boxes):
+                t_bot, c_bot = self._run_ocr(bottom_strip)
 
         parsed = self.parse_text_fields(
             t_dom=t_dom,
@@ -747,6 +1079,7 @@ class CrossPlatformScreenOCR:
             dom_green_ratio=green_ratio,
             dom_red_ratio=red_ratio,
             dom_boxes=dom_boxes,
+            top_boxes=top_boxes,
         )
         geom = analyze_chart_geometry(bgr)
         visual_bias = geom["rr_box_direction"] or parsed.get("price_geometry_direction")

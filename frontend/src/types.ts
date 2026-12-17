@@ -151,8 +151,12 @@ export interface SubHostState {
   congruence_score: number | null;
   congruence_level: CongruenceLevel;
   instrument: string | null;
+  raw_contract?: string | null;
   direction: DirectionValue;
   position_size: string;
+  entry_price?: number | null;
+  pnl_text?: string | null;
+  is_active_screen?: boolean;
   last_quote: string | null;
 }
 
