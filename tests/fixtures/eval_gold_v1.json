@@ -1,0 +1,157 @@
+{
+  "dataset_id": "eval_gold_v1_fixture",
+  "scope_note": "Deterministic multilingual regression & EVAL-01 baseline fixture (EN/ES/PT/ZH, 6 platforms, conflict & non-conflict edge cases). Separate from real human-annotated live broadcast clips.",
+  "nlp_cases": [
+    {"id": "nlp_01", "lang": "en", "text": "Boom! I'm in long 2 NQ contracts right off VWAP.", "expect_entry": "LONG", "expect_inst": "NQ", "expect_sim": false},
+    {"id": "nlp_02", "lang": "en", "text": "Entered short 5 MNQ right here, stop above high.", "expect_entry": "SHORT", "expect_inst": "NQ", "expect_sim": false},
+    {"id": "nlp_03", "lang": "en", "text": "Going long 1 CL contract on breakout.", "expect_entry": "LONG", "expect_inst": "CL", "expect_sim": false},
+    {"id": "nlp_04", "lang": "en", "text": "I would never short NQ at this level.", "expect_entry": "NONE", "expect_inst": "NQ", "expect_sim": false},
+    {"id": "nlp_05", "lang": "en", "text": "Don't buy ES into resistance right now.", "expect_entry": "NONE", "expect_inst": "ES", "expect_sim": false},
+    {"id": "nlp_06", "lang": "en", "text": "If NQ breaks 21500 I'll go long.", "expect_entry": "NONE", "expect_inst": "NQ", "expect_sim": false},
+    {"id": "nlp_07", "lang": "en", "text": "Yesterday I went long 4 NQ and made $1,200.", "expect_entry": "NONE", "expect_inst": "NQ", "expect_sim": false},
+    {"id": "nlp_08", "lang": "en", "text": "My buddy went short 3 ES at the open.", "expect_entry": "NONE", "expect_inst": "ES", "expect_sim": false},
+    {"id": "nlp_09", "lang": "en", "text": "Use code KINFX for 80% off your $50K eval account!", "expect_entry": "NONE", "expect_inst": null, "expect_sim": false},
+    {"id": "nlp_10", "lang": "en", "text": "I'm long 2 NQ on my sim account just testing.", "expect_entry": "LONG", "expect_inst": "NQ", "expect_sim": true},
+    {"id": "nlp_11", "lang": "en", "text": "Going long USDJPY at 155.20.", "expect_entry": "LONG", "expect_inst": "USDJPY", "expect_sim": false},
+    {"id": "nlp_12", "lang": "en", "text": "Entered short 2 6J yen futures.", "expect_entry": "SHORT", "expect_inst": "6J", "expect_sim": false},
+    {"id": "nlp_13", "lang": "en", "text": "Profit target met for the week, smash the like button!", "expect_entry": "NONE", "expect_inst": null, "expect_sim": false},
+    {"id": "nlp_14", "lang": "es", "text": "Si el precio es muy bueno, esperamos confirmación.", "expect_entry": "NONE", "expect_inst": null, "expect_sim": false},
+    {"id": "nlp_15", "lang": "es", "text": "Estoy largo 2 MNQ ahora mismo.", "expect_entry": "LONG", "expect_inst": "NQ", "expect_sim": false},
+    {"id": "nlp_16", "lang": "es", "text": "No estoy largo todavía, esperando en /ES.", "expect_entry": "NONE", "expect_inst": "ES", "expect_sim": false},
+    {"id": "nlp_17", "lang": "pt", "text": "Estou comprado no MNQ com 3 contratos.", "expect_entry": "LONG", "expect_inst": "NQ", "expect_sim": false},
+    {"id": "nlp_18", "lang": "pt", "text": "Não estou comprado, estou zerado aguardando.", "expect_entry": "NONE", "expect_inst": null, "expect_sim": false},
+    {"id": "nlp_19", "lang": "zh", "text": "我進場做多 2 口那指，止損放前低。", "expect_entry": "LONG", "expect_inst": "NQ", "expect_sim": false},
+    {"id": "nlp_20", "lang": "zh", "text": "仲未入，唔做多住，先觀望標普。", "expect_entry": "NONE", "expect_inst": "ES", "expect_sim": false},
+    {"id": "nlp_21", "lang": "zh", "text": "已做空 3 口黃金 GC，睇跌。", "expect_entry": "SHORT", "expect_inst": "GC", "expect_sim": false},
+    {"id": "nlp_22", "lang": "en", "text": "Stopped out on long, flipping short 2 NQ now.", "expect_entry": "SHORT", "expect_inst": "NQ", "expect_sim": false}
+  ],
+  "ocr_cases": [
+    {
+      "id": "ocr_topstepx",
+      "t_top": "TopstepX 50KTC MNQH26 1m",
+      "t_dom": "Short 4 /MYM 48,140 UP&L: +$298.00 RP&L: -$450.00",
+      "t_bottom": "",
+      "expect_platform": "TopstepX",
+      "expect_dir": "SHORT",
+      "expect_pos": "-4",
+      "expect_day_pnl": -450.0,
+      "expect_sim": false
+    },
+    {
+      "id": "ocr_ninjatrader_sim",
+      "t_top": "NinjaTrader 8 NQH26 SIM101 Balance: $50,000.00",
+      "t_dom": "Buy Mkt Sell Mkt QTY: 5 2 L @ 21480.25 Realized: $-1,250.00 Unrealized: +$320.00",
+      "t_bottom": "",
+      "expect_platform": "NinjaTrader",
+      "expect_dir": "LONG",
+      "expect_pos": "+2",
+      "expect_day_pnl": -1250.0,
+      "expect_sim": true
+    },
+    {
+      "id": "ocr_tradovate",
+      "t_top": "Tradovate APEX_123456 ESH26",
+      "t_dom": "Position: -3 Open P/L: -$180.00 Total P/L: +$640.00",
+      "t_bottom": "",
+      "expect_platform": "Tradovate",
+      "expect_dir": "SHORT",
+      "expect_pos": "-3",
+      "expect_day_pnl": 640.0,
+      "expect_sim": false
+    },
+    {
+      "id": "ocr_quantower",
+      "t_top": "Quantower DOM Surface GCH26",
+      "t_dom": "POS: +1 Net P&L: +$420.00 Open P&L: +$95.00",
+      "t_bottom": "",
+      "expect_platform": "Quantower",
+      "expect_dir": "LONG",
+      "expect_pos": "+1",
+      "expect_day_pnl": 420.0,
+      "expect_sim": false
+    },
+    {
+      "id": "ocr_tradingview_replay",
+      "t_top": "TradingView Bar Replay MNQ1!",
+      "t_dom": "Order Panel QTY: 2 POS: 0",
+      "t_bottom": "Paper Trading",
+      "expect_platform": "TradingView",
+      "expect_dir": "FLAT",
+      "expect_pos": "FLAT",
+      "expect_day_pnl": null,
+      "expect_sim": true
+    },
+    {
+      "id": "ocr_mt5",
+      "t_top": "MetaTrader 5 XAUUSD M5",
+      "t_dom": "Balance: $100,200 Equity: $100,550 Free Margin: $98,000",
+      "t_bottom": "buy 1.50 XAUUSD 2642.50",
+      "expect_platform": "MetaTrader",
+      "expect_dir": "LONG",
+      "expect_pos": "+1.50",
+      "expect_day_pnl": null,
+      "expect_sim": false
+    },
+    {
+      "id": "ocr_red_pill_box",
+      "t_top": "NinjaTrader NQH26",
+      "t_dom": "Buy Mkt Sell Mkt",
+      "t_bottom": "",
+      "dom_boxes": [{"text": "3", "conf": 0.95, "bg_color": "red"}],
+      "expect_platform": "NinjaTrader",
+      "expect_dir": "SHORT",
+      "expect_pos": "-3",
+      "expect_day_pnl": null,
+      "expect_sim": false
+    },
+    {
+      "id": "ocr_marquee_guard",
+      "t_top": "| /GCG7: 3668 | /MCLF7: 77.75 | /NQH7: 26279 | /ESH7: 6989 |",
+      "t_dom": "",
+      "t_bottom": "",
+      "expect_platform": "unknown",
+      "expect_dir": null,
+      "expect_pos": null,
+      "expect_day_pnl": null,
+      "expect_sim": false
+    }
+  ],
+  "conflict_cases": [
+    {
+      "id": "conf_flat_vs_long",
+      "speech": "I am totally flat, not in yet on ES.",
+      "ocr": {"ticker": "ESH26", "screen_position": "+3", "screen_direction": "LONG", "pnl_usd": -400.0, "pnl_text": "-$400", "pnl_scope": "day"},
+      "expect_conflict": true
+    },
+    {
+      "id": "conf_long_vs_short",
+      "speech": "I'm in long 2 NQ right now!",
+      "ocr": {"ticker": "NQH26", "screen_position": "-2", "screen_direction": "SHORT"},
+      "expect_conflict": true
+    },
+    {
+      "id": "conf_green_day_vs_red_day",
+      "speech": "I'm green on the day right now!",
+      "ocr": {"ticker": "NQH26", "day_pnl_usd": -950.0, "day_pnl_text": "-$950", "pnl_scope": "day"},
+      "expect_conflict": true
+    },
+    {
+      "id": "conf_inst_mismatch",
+      "speech": "I'm in long 2 NQ contracts.",
+      "ocr": {"ticker": "GCH26", "screen_position": "+2", "screen_direction": "LONG"},
+      "expect_conflict": true
+    },
+    {
+      "id": "nonconf_single_win_on_red_day",
+      "speech": "Took profit +$250 on that scalp!",
+      "ocr": {"ticker": "NQH26", "day_pnl_usd": -750.0, "day_pnl_text": "-$750", "pnl_scope": "day"},
+      "expect_conflict": false
+    },
+    {
+      "id": "nonconf_matched_long",
+      "speech": "I'm in long 2 NQ contracts.",
+      "ocr": {"ticker": "NQH26", "screen_position": "+2", "screen_direction": "LONG", "pnl_usd": 300.0, "pnl_text": "+$300", "pnl_scope": "day"},
+      "expect_conflict": false
+    }
+  ]
+}

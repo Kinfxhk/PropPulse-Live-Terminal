@@ -1,0 +1,2341 @@
+#!/usr/bin/env python3
+"""
+PropPulse Live Terminal — Cross-Platform FastAPI + WebSocket Orchestrator (Phase-1 Hardened).
+Coordinates:
+- Lightweight 33-channel live discovery & DST/CME-holiday aware schedule alignment
+- 2-consecutive-clean-offline hysteresis (ignores transient HTTP glitches)
+- Hard-capped (<=12) process-isolated stream workers with RSS watchdogs, stall watchdogs & circuit breakers
+- Ultra-low-latency 64-bit-safe fMP4 Init+Fragment Relay (atomic init-version sync, bounded queue)
+- Single-instance Shared fast Whisper ASR Hub + Cross-platform OCR
+- Multimodal Fusion Engine with strict `！` No-Guessing Conflict Protocol & atomic FLIP tracking
+- Strict localhost CORS/WS origin checks, internal worker token auth, bounded bodies & SPA path-traversal guard
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import secrets
+import struct
+import tempfile
+import time
+import uuid
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from backend.asr_hub import SharedASRHub
+from backend.discovery import (
+    close_discovery_client,
+    compute_schedule_alignment,
+    load_catalog,
+    scan_all_channels,
+)
+from backend.fusion_engine import FusionEngine
+from backend.models_schema import (
+    ActionInfo,
+    CongruenceInfo,
+    CustomChannelCreate,
+    LatencyInfo,
+    ManualLiveOverride,
+    ManualTradeResolution,
+    OverlayTelemetry,
+    ROIConfig,
+    SubHostState,
+    TileState,
+    UserSettings,
+    WorkerHealth,
+)
+from backend.platform_hw import hardware_profile
+from backend.prediction_oracle import PredictionOracle
+from backend.screen_ocr import CrossPlatformScreenOCR
+from backend.storage import LocalStore, utc_now_iso
+from backend.supervisor import MAX_HARD_SLOTS, StreamSupervisor
+
+ROOT = Path(__file__).resolve().parent.parent
+FRONTEND_DIST = ROOT / "frontend" / "dist"
+PORT = int(os.environ.get("PROPPULSE_PORT", "8765"))
+INTERNAL_SECRET = os.environ.get("PROPPULSE_INTERNAL_SECRET") or secrets.token_hex(16)
+
+MAX_FMP4_BOX_BYTES = 16 * 1024 * 1024
+MAX_FMP4_BUF_BYTES = 20 * 1024 * 1024
+MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
+MAX_OCR_BYTES = 4 * 1024 * 1024
+MAX_ASR_BYTES = 2 * 1024 * 1024
+
+
+def _allowed_cors_origins() -> list[str]:
+    origins = [
+        f"http://127.0.0.1:{PORT}",
+        f"http://localhost:{PORT}",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    ]
+    extra = os.environ.get("PROPPULSE_CORS_ORIGINS", "")
+    for item in extra.split(","):
+        s = item.strip()
+        if s and s not in origins:
+            origins.append(s)
+    return origins
+
+
+def _is_allowed_ws_origin(ws: WebSocket) -> bool:
+    origin = ws.headers.get("origin")
+    if not origin:
+        return True
+    try:
+        parsed = urlparse(origin)
+        if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+            return True
+    except Exception:
+        return False
+    return origin in _allowed_cors_origins()
+
+
+def _require_internal(request: Request) -> None:
+    token = request.headers.get("x-proppulse-internal", "")
+    if not token or not secrets.compare_digest(token, INTERNAL_SECRET):
+        raise HTTPException(status_code=403, detail="Forbidden: internal worker authentication failed")
+
+
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    cl = request.headers.get("content-length")
+    if cl:
+        try:
+            if int(cl) > max_bytes:
+                raise HTTPException(status_code=413, detail=f"Payload exceeds {max_bytes} bytes")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail=f"Payload exceeds {max_bytes} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _validate_media_source_path(url_or_path: str) -> str:
+    """
+    Allow http://, https://, demo://, OR local files strictly inside allowed replay directories
+    (repo demo_output/, repo data/, OS temp dir, or PROPPULSE_REPLAY_DIR).
+    Prevents arbitrary local filesystem exfiltration via replay APIs!
+    """
+    s = (url_or_path or "").strip()
+    if not s:
+        raise HTTPException(status_code=400, detail="Empty media source URL/path")
+    if s.startswith(("https://", "http://", "demo://")):
+        return s
+
+    base_path = s.split("?", 1)[0]
+    try:
+        resolved = Path(base_path).expanduser().resolve()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid media file path")
+
+    allowed_roots = [
+        (ROOT / "demo_output").resolve(),
+        (ROOT / "data").resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    ]
+    env_dir = os.environ.get("PROPPULSE_REPLAY_DIR")
+    if env_dir:
+        try:
+            allowed_roots.append(Path(env_dir).expanduser().resolve())
+        except Exception:
+            pass
+
+    if not any(resolved.is_relative_to(r) for r in allowed_roots):
+        raise HTTPException(
+            status_code=400,
+            detail="Local replay file must reside in demo_output/, temp dir, or PROPPULSE_REPLAY_DIR",
+        )
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail=f"Replay file not found: {resolved.name}")
+    return s
+
+
+def _moof_has_video_keyframe(moof: bytes) -> bool:
+    """ISO 14496-12 check: does this moof's track 1 (video) start with an IDR sync sample?"""
+    pos = 8
+    n = len(moof)
+    while pos + 8 <= n:
+        sz = struct.unpack(">I", moof[pos : pos + 4])[0]
+        bt = moof[pos + 4 : pos + 8]
+        if sz < 8 or pos + sz > n:
+            break
+        if bt == b"traf":
+            tpos = pos + 8
+            tend = pos + sz
+            track_id: int | None = None
+            def_flags = 0
+            first_flags: int | None = None
+            while tpos + 8 <= tend:
+                tsz = struct.unpack(">I", moof[tpos : tpos + 4])[0]
+                tbt = moof[tpos + 4 : tpos + 8]
+                if tsz < 8 or tpos + tsz > tend:
+                    break
+                body = moof[tpos + 8 : tpos + tsz]
+                if tbt == b"tfhd" and len(body) >= 8:
+                    tf_flags = int.from_bytes(body[1:4], "big")
+                    track_id = struct.unpack(">I", body[4:8])[0]
+                    off = 8
+                    if tf_flags & 0x01:
+                        off += 8
+                    if tf_flags & 0x02:
+                        off += 4
+                    if tf_flags & 0x08:
+                        off += 4
+                    if tf_flags & 0x10:
+                        off += 4
+                    if (tf_flags & 0x20) and off + 4 <= len(body):
+                        def_flags = struct.unpack(">I", body[off : off + 4])[0]
+                elif tbt == b"trun" and len(body) >= 8:
+                    tr_flags = int.from_bytes(body[1:4], "big")
+                    off = 8
+                    if tr_flags & 0x001:
+                        off += 4
+                    if (tr_flags & 0x004) and off + 4 <= len(body):
+                        first_flags = struct.unpack(">I", body[off : off + 4])[0]
+                    elif tr_flags & 0x400:
+                        if tr_flags & 0x100:
+                            off += 4
+                        if tr_flags & 0x200:
+                            off += 4
+                        if off + 4 <= len(body):
+                            first_flags = struct.unpack(">I", body[off : off + 4])[0]
+                tpos += tsz
+            if track_id == 1:
+                eff = first_flags if first_flags is not None else def_flags
+                return (eff & 0x00010000) == 0
+        pos += sz
+    return False
+
+
+class ChannelFMP4Buffer:
+    """
+    Parses incoming fragmented MP4 stream into:
+    - `init_segment` (ftyp + moov) cached with monotonic `init_version` for instant mid-stream browser join
+    - Current IDR-aligned GOP micro-fragment cache (`_gop_cache`, capped at 48 frags / 10 MB) so any tab
+      joining mid-GOP on 4-8s Twitch/YouTube streams decodes frame 1 in <150ms!
+    - Live `moof + mdat` fragments dispatched as `(init_version, bytes)` to bounded subscriber queues
+    """
+
+    def __init__(self) -> None:
+        self.init_segment: bytes = b""
+        self.init_version: int = 0
+        self.latest_snapshot_jpg: bytes = b""
+        self._buf = bytearray()
+        self._pending_moof: bytes = b""
+        self._subscribers: set[asyncio.Queue[tuple[int, bytes]]] = set()
+        self._init_boxes: list[bytes] = []
+        self._gop_cache: list[bytes] = []
+        self._gop_cache_bytes: int = 0
+        self._init_event = asyncio.Event()
+        self.last_chunk_ts: float = 0.0
+
+    def reset(self) -> None:
+        self.init_segment = b""
+        self._buf.clear()
+        self._pending_moof = b""
+        self._init_boxes.clear()
+        self._gop_cache.clear()
+        self._gop_cache_bytes = 0
+        self._init_event.clear()
+
+    def feed(self, data: bytes) -> None:
+        self.last_chunk_ts = time.monotonic()
+        self._buf.extend(data)
+        if len(self._buf) > MAX_FMP4_BUF_BYTES:
+            self._buf.clear()
+            self._pending_moof = b""
+            return
+
+        while len(self._buf) >= 8:
+            box_size = struct.unpack(">I", self._buf[0:4])[0]
+            box_type = bytes(self._buf[4:8])
+            if box_size == 1:
+                if len(self._buf) < 16:
+                    break
+                box_size = struct.unpack(">Q", self._buf[8:16])[0]
+                if box_size < 16 or box_size > MAX_FMP4_BOX_BYTES:
+                    self._buf.clear()
+                    self._pending_moof = b""
+                    return
+            elif box_size < 8 or box_size > MAX_FMP4_BOX_BYTES:
+                self._buf.clear()
+                self._pending_moof = b""
+                return
+
+            if len(self._buf) < box_size:
+                break
+            box = bytes(self._buf[:box_size])
+            del self._buf[:box_size]
+
+            if box_type == b"ftyp":
+                self._init_boxes = [box]
+                self._pending_moof = b""
+            elif box_type == b"moov":
+                if self._init_boxes:
+                    self._init_boxes.append(box)
+                    self.init_segment = b"".join(self._init_boxes)
+                else:
+                    self.init_segment = box
+                self.init_version += 1
+                self._gop_cache.clear()
+                self._gop_cache_bytes = 0
+                self._init_event.set()
+            elif box_type == b"moof":
+                self._pending_moof = box
+            elif box_type == b"mdat":
+                if not self._pending_moof or not self.init_segment:
+                    # Never broadcast orphan mdat without moof + init_segment (causes MSE decode error!)
+                    self._pending_moof = b""
+                    continue
+                is_kf = _moof_has_video_keyframe(self._pending_moof)
+                frag = self._pending_moof + box
+                self._pending_moof = b""
+                if is_kf:
+                    self._gop_cache = [frag]
+                    self._gop_cache_bytes = len(frag)
+                elif self._gop_cache and len(self._gop_cache) < 48 and (self._gop_cache_bytes + len(frag)) <= 10 * 1024 * 1024:
+                    self._gop_cache.append(frag)
+                    self._gop_cache_bytes += len(frag)
+                self._broadcast_fragment(self.init_version, frag)
+
+    def _broadcast_fragment(self, init_ver: int, frag: bytes) -> None:
+        item = (init_ver, frag)
+        for q in list(self._subscribers):
+            if q.full():
+                try:
+                    q.get_nowait()  # Drop oldest fragment to guarantee ZERO buffer buildup
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
+    def subscribe(self) -> asyncio.Queue[tuple[int, bytes]]:
+        q: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=24)
+        self._subscribers.add(q)
+        return q
+
+    def get_gop_snapshot(self) -> list[bytes]:
+        return list(self._gop_cache)
+
+    def unsubscribe(self, q: asyncio.Queue[tuple[int, bytes]]) -> None:
+        self._subscribers.discard(q)
+
+
+class AppState:
+    def __init__(self) -> None:
+        self.store = LocalStore()
+        self.settings: UserSettings = self.store.load_settings()
+        self.catalog = load_catalog()
+        self.fusion = FusionEngine()
+        self.asr = SharedASRHub(model_name=self.settings.whisper_model)
+        self.ocr = CrossPlatformScreenOCR()
+        self.streams: dict[str, ChannelFMP4Buffer] = {}
+        self.tiles: dict[str, TileState] = {}
+        self.ws_clients: set[WebSocket] = set()
+        self.demo_active: bool = False
+        self.last_discovery_utc: str | None = None
+
+        self._sync_lock = asyncio.Lock()
+        self._overrides_cache: dict[str, dict[str, Any]] = self.store.get_channel_overrides()
+        self._offline_strikes: dict[str, int] = {}
+        self._last_tick_ts: dict[str, float] = {}
+        self._last_judgment_ts: dict[str, float] = {}
+        self._last_face_seen_ts: dict[str, float] = {}
+        self._worker_started_ts: dict[str, float] = {}
+        self._latest_ocr: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._last_worker_ocr_ts: dict[str, float] = {}
+        self._latest_face: dict[str, dict[str, Any]] = {}
+        self._latest_action: dict[str, dict[str, Any]] = {}
+        self._pts_ring: dict[str, deque[tuple[int, dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
+        self._recent_asr_dedup: dict[str, tuple[float, str]] = {}
+        self._active_screen_conflict: dict[str, bool] = {}
+        self._bg_tasks: list[asyncio.Task] = []
+
+        self.supervisor = StreamSupervisor(
+            orchestrator_port=PORT,
+            on_worker_event=self.handle_worker_event,
+            get_ram_cap_gb=lambda: self.settings.ram_cap_gb,
+            get_analysis_mode=lambda: self.settings.analysis_mode,
+            internal_secret=INTERNAL_SECRET,
+        )
+        self.offline = os.getenv("PROPPULSE_OFFLINE") == "1"
+        self.oracle = PredictionOracle(self.store, offline=self.offline)
+        self._init_tiles_from_catalog()
+        self._refresh_schedule()
+
+    def _upsert_override(self, channel_id: str, **kwargs: Any) -> dict[str, Any]:
+        ov = self.store.upsert_channel_override(channel_id, **kwargs)
+        self._overrides_cache[channel_id] = ov
+        return ov
+
+    @staticmethod
+    def _set_schedule(tile: TileState, slot: dict[str, Any] | None) -> None:
+        slot = slot or {}
+        tile.schedule_next_utc = slot.get("start_utc")
+        tile.schedule_next_local = slot.get("start_local")
+        tile.schedule_next_et = slot.get("start_et")
+        tile.schedule_show = slot.get("show")
+
+    def _refresh_schedule(self) -> None:
+        hosts = {t["id"]: t for t in self.catalog["traders"]}
+        now = datetime.now(timezone.utc)
+        for channel in self.catalog["channels"]:
+            tile = self.tiles.get(channel["id"])
+            if tile and not (tile.is_replay_test or tile.is_live):
+                info = compute_schedule_alignment(channel, hosts, now, self.settings.target_timezone)
+                self._set_schedule(tile, info.get("next_scheduled"))
+
+    def _reset_daily_red_states(self) -> None:
+        """Reset daily RED_DAY & day_realized_pnl fields cleanly at CME 18:00 ET trading-day rollover."""
+        for t in self.tiles.values():
+            t.in_trade_while_red = False
+            t.day_realized_pnl_text = None
+            t.daily_pnl_text = None
+            if t.status == "RED_DAY":
+                t.status = "WATCHING" if (t.is_live or t.is_replay_test) else "OFFLINE"
+                t.status_light = "yellow" if (t.is_live or t.is_replay_test) else "grey"
+
+    def _all_catalog_channels(self) -> list[dict[str, Any]]:
+        overrides = self._overrides_cache
+        customs = self.store.list_custom_channels()
+        merged = []
+        for ch in list(self.catalog["channels"]) + customs:
+            c = dict(ch)
+            ov = overrides.get(c["id"])
+            if ov:
+                c["pinned"] = ov["pinned"]
+                c["enabled"] = ov["enabled"]
+                if ov["subscribers_override"] is not None:
+                    c["subscribers"] = ov["subscribers_override"]
+                c["custom_roi"] = {"webcam_roi": ov["webcam_roi"], "dom_roi": ov["dom_roi"]}
+            merged.append(c)
+        return merged
+
+    def _init_tiles_from_catalog(self) -> None:
+        traders_by_id = {t["id"]: t for t in self.catalog["traders"]}
+        for ch in self._all_catalog_channels():
+            cid = ch["id"]
+            mirrors = ch.get("mirrors") or []
+            platforms = list(dict.fromkeys(m.get("platform") for m in mirrors if m.get("platform")))
+            if cid in self.tiles:
+                self.tiles[cid].pinned = bool(ch.get("pinned", False))
+                self.tiles[cid].subscribers = int(ch.get("subscribers", 0))
+                self.tiles[cid].platforms = platforms
+                continue
+            host_ids = ch.get("host_trader_ids") or []
+            host_name = (
+                traders_by_id[host_ids[0]]["name"]
+                if len(host_ids) == 1 and host_ids[0] in traders_by_id
+                else ch["display_name"]
+            )
+            self.tiles[cid] = TileState(
+                channel_id=cid,
+                channel_name=ch["display_name"],
+                active_host_name=host_name,
+                active_host_id=host_ids[0] if len(host_ids) == 1 else None,
+                subscribers=int(ch.get("subscribers", 0)),
+                size_tier=ch.get("size_tier", "compact"),
+                pinned=bool(ch.get("pinned", False)),
+                language=ch.get("language", "en"),
+                prop_firms=list(ch.get("prop_firms") or []),
+                active_platform=mirrors[0].get("platform") if mirrors else None,
+                platforms=platforms,
+                active_stream_url=mirrors[0].get("url") if mirrors else None,
+                instrument=(ch.get("default_instruments") or ["—"])[0],
+            )
+            self.streams.setdefault(cid, ChannelFMP4Buffer())
+
+    def _passes_channel_filters(self, t: TileState, *, include_transient: bool) -> bool:
+        s = self.settings
+        ov = self._overrides_cache.get(t.channel_id)
+        if ov and not ov.get("enabled", True):
+            return False
+        if not s.show_offline_tiles and not (t.is_live or t.is_replay_test):
+            return False
+        if t.subscribers < s.min_subscribers and not t.pinned:
+            return False
+        if s.filter_platforms and not t.is_replay_test:
+            tile_plats = set(t.platforms)
+            if t.active_platform:
+                tile_plats.add(t.active_platform)
+            if tile_plats and not (tile_plats & set(s.filter_platforms)):
+                return False
+        if s.filter_languages and t.language not in s.filter_languages:
+            return False
+        if s.filter_firms and not any(f in t.prop_firms for f in s.filter_firms):
+            return False
+        if include_transient:
+            if s.filter_instruments and t.instrument not in s.filter_instruments:
+                return False
+            if s.filter_lights and t.status_light not in s.filter_lights:
+                return False
+            eff_cam_mode = s.cam_filter_mode if s.cam_filter_mode != "all" else ("cam_or_vtuber" if s.cam_only else "all")
+            if eff_cam_mode != "all" and (t.is_live or t.is_replay_test) and t.worker.running:
+                now_m = time.monotonic()
+                last_seen = self._last_face_seen_ts.get(t.channel_id, 0.0)
+                started = self._worker_started_ts.get(t.channel_id, 0.0)
+                if eff_cam_mode == "human_only":
+                    if t.cam_kind != "human_real" and (now_m - last_seen) > 300.0 and (now_m - started) > 20.0:
+                        return False
+                elif eff_cam_mode == "cam_or_vtuber":
+                    ok_kind = t.overlay.face_detected or t.cam_kind in ("human_real", "avatar_2d_vtuber")
+                    if not ok_kind and (now_m - last_seen) > 300.0 and (now_m - started) > 20.0:
+                        return False
+        return True
+
+    @staticmethod
+    def _sort_tiles(tiles: list[TileState]) -> None:
+        tiles.sort(
+            key=lambda x: (
+                0 if x.pinned else 1,
+                0 if (x.is_live or x.is_replay_test) else (1 if x.is_upcoming else 2),
+                -x.subscribers,
+                x.channel_name.lower(),
+            )
+        )
+
+    def get_visible_tiles(self) -> list[TileState]:
+        """Apply user filters, sort Pinned -> Live -> Subscribers DESC, enforce HARD <= 12 cap, assign Bento tiers."""
+        cands = [t for t in self.tiles.values() if self._passes_channel_filters(t, include_transient=True)]
+        self._sort_tiles(cands)
+        cap = min(MAX_HARD_SLOTS, self.settings.max_tiles)
+        selected = cands[:cap]
+
+        for idx, tile in enumerate(selected):
+            if idx < 2 and len(selected) >= 4:
+                tile.size_tier = "hero"
+            elif idx < 6 and len(selected) >= 7:
+                tile.size_tier = "medium"
+            elif len(selected) <= 3:
+                tile.size_tier = "hero"
+            else:
+                tile.size_tier = "compact"
+        return selected
+
+    def _get_worker_target_tiles(self) -> list[TileState]:
+        """
+        Decouple active worker lifecycle from transient UI filters (filter_lights, filter_instruments, brief cam_only dip)
+        so filtering to 'Green only' NEVER kills watching yellow tiles' workers!
+        Still strictly enforces MAX_HARD_SLOTS (<=12) & respects channel/platform/language/firm filters.
+        """
+        visible = self.get_visible_tiles()
+        base_live = [
+            t for t in self.tiles.values()
+            if (t.is_live or t.is_replay_test) and t.active_stream_url and self._passes_channel_filters(t, include_transient=False)
+        ]
+        self._sort_tiles(base_live)
+        cap = min(MAX_HARD_SLOTS, self.settings.max_tiles)
+
+        # Prioritize currently visible live tiles, then fill remaining slots up to cap with base live channels
+        seen: set[str] = set()
+        ordered: list[TileState] = []
+        for t in visible:
+            if (t.is_live or t.is_replay_test) and t.active_stream_url and t.channel_id not in seen:
+                seen.add(t.channel_id)
+                ordered.append(t)
+        for t in base_live:
+            if len(ordered) >= cap:
+                break
+            if t.channel_id not in seen:
+                seen.add(t.channel_id)
+                ordered.append(t)
+        return ordered[:cap]
+
+    async def _handle_host_handoff(self, tile: TileState, prev_host: str) -> None:
+        cid = tile.channel_id
+        self.store.close_all_open_for_host_handoff(cid, prev_host)
+        self.fusion.clear_channel_context(cid)
+        self._latest_ocr.pop(cid, None)
+        self._last_worker_ocr_ts.pop(cid, None)
+        self._latest_face.pop(cid, None)
+        self._latest_action.pop(cid, None)
+        self._pts_ring.pop(cid, None)
+        self.ocr.debouncer.clear(cid)
+        self._last_tick_ts.pop(cid, None)
+        self._active_screen_conflict.pop(cid, None)
+        tile.direction = "FLAT"
+        tile.direction_bias = "FLAT"
+        tile.position_size = "FLAT"
+        tile.positions.clear()
+        tile.raw_contract = None
+        tile.evidence_source = "none"
+        tile.in_trade_while_red = False
+        tile.daily_pnl_text = None
+        tile.trade_realized_pnl_text = None
+        tile.day_realized_pnl_text = None
+        tile.unrealized_pnl_text = None
+        tile.conflicts = []
+        tile.congruence = CongruenceInfo()
+        if tile.is_live or tile.is_replay_test:
+            tile.status = "WATCHING"
+            tile.status_light = "yellow"
+        await self.supervisor.reset_baselines(cid)
+
+    async def run_discovery_cycle(self) -> dict[str, Any]:
+        async with self._sync_lock:
+            if self.store.check_trading_day_rollover():
+                self._reset_daily_red_states()
+
+            if self.offline:
+                self._refresh_schedule()
+                return {"scanned": 0, "live": 0, "upcoming": 0, "skipped": "offline", "utc": utc_now_iso()}
+            if self.demo_active:
+                return {"scanned": 0, "live": 0, "upcoming": 0, "skipped": "demo_active", "utc": utc_now_iso()}
+
+            channels = self._all_catalog_channels()
+            results = await scan_all_channels(
+                channels,
+                self.catalog["traders"],
+                concurrency=8,
+                prefer_lowest_latency=self.settings.prefer_lowest_latency_mirror,
+                target_tz=self.settings.target_timezone,
+            )
+            self.last_discovery_utc = utc_now_iso()
+            live_count = 0
+            upcoming_count = 0
+
+            for r in results:
+                cid = r["channel_id"]
+                tile = self.tiles.get(cid)
+                if not tile or tile.is_replay_test:
+                    continue
+
+                probe_live = bool(r["is_live"])
+                probe_errored = bool(r.get("probe_errored", False))
+
+                # 2-consecutive-clean-offline hysteresis prevents transient HTTP glitches from tearing down live tiles!
+                if probe_live:
+                    self._offline_strikes[cid] = 0
+                elif tile.is_live:
+                    if probe_errored:
+                        # Transient network/429 failure -> keep current live state untouched!
+                        live_count += 1
+                        continue
+                    strikes = self._offline_strikes.get(cid, 0) + 1
+                    self._offline_strikes[cid] = strikes
+                    if strikes < 2:
+                        live_count += 1
+                        continue
+
+                prev_host = tile.active_host_name
+                was_live = tile.is_live
+                tile.is_live = probe_live
+                tile.source_kind = "live" if tile.is_live else "unknown"
+                tile.is_upcoming = bool(r["is_upcoming"])
+                tile.active_platform = r["active_platform"]
+                tile.active_stream_url = r["direct_playback_url"] or r["active_stream_url"]
+                tile.live_title = r["live_title"]
+                tile.viewer_count = r["viewer_count"]
+                tile.stream_start_utc = r["stream_start_utc"]
+                tile.uptime_s = r["uptime_s"]
+                tile.upcoming_countdown_s = r["upcoming_countdown_s"]
+                tile.active_host_name = r["active_host"]["trader_name"]
+                tile.active_host_id = r["active_host"]["trader_id"]
+                self._set_schedule(tile, (r.get("schedule") or {}).get("next_scheduled"))
+
+                if prev_host != tile.active_host_name:
+                    await self._handle_host_handoff(tile, prev_host)
+
+                if tile.is_live:
+                    live_count += 1
+                    if tile.status == "OFFLINE":
+                        tile.status = "WATCHING"
+                        tile.status_light = "yellow"
+                else:
+                    if was_live:
+                        self.fusion.clear_channel_context(cid)
+                        self._latest_ocr.pop(cid, None)
+                        self._last_worker_ocr_ts.pop(cid, None)
+                        self._last_tick_ts.pop(cid, None)
+                        self._active_screen_conflict.pop(cid, None)
+                    if tile.is_upcoming:
+                        upcoming_count += 1
+                    tile.status = "OFFLINE"
+                    tile.status_light = "grey"
+                    tile.direction = "FLAT"
+                    tile.direction_bias = "FLAT"
+                    tile.position_size = "FLAT"
+                    tile.in_trade_while_red = False
+                    tile.conflicts = []
+
+            await self._sync_workers_locked()
+            await self.broadcast_state()
+            return {"scanned": len(results), "live": live_count, "upcoming": upcoming_count, "utc": self.last_discovery_utc}
+
+    async def sync_workers_to_visible(self) -> None:
+        async with self._sync_lock:
+            await self._sync_workers_locked()
+
+    async def _sync_workers_locked(self) -> None:
+        """Start isolated workers ONLY for target live/replay tiles (<=12); stop all others."""
+        targets = self._get_worker_target_tiles()
+        desired_ids = {t.channel_id for t in targets}
+        overrides = self._overrides_cache
+
+        for active_cid in list(self.supervisor.slots.keys()):
+            if active_cid not in desired_ids:
+                await self.supervisor.stop_slot(active_cid)
+                self._worker_started_ts.pop(active_cid, None)
+                if active_cid in self.tiles:
+                    self.tiles[active_cid].worker = WorkerHealth()
+
+        for t in targets:
+            cid = t.channel_id
+            slot = self.supervisor.slots.get(cid)
+            url = t.active_stream_url or ""
+            if slot and slot.proc and slot.proc.returncode is None:
+                if slot.stream_url == url:
+                    # Dynamically update Bento size tier CV FPS without restarting worker!
+                    if slot.size_tier != t.size_tier:
+                        await self.supervisor.start_slot(
+                            channel_id=cid,
+                            stream_url=url,
+                            platform=t.active_platform or "youtube",
+                            size_tier=t.size_tier,
+                            language=t.language,
+                            is_replay_test=t.is_replay_test,
+                            cookies_from_browser=self.settings.cookies_from_browser,
+                        )
+                    continue
+                # Stream URL changed (e.g. mirror failover) -> cleanly reset buffer and restart!
+            if slot and slot.circuit_open and slot.stream_url == url:
+                continue
+
+            ov = overrides.get(cid) or {}
+            self.streams.setdefault(cid, ChannelFMP4Buffer()).reset()
+            self._worker_started_ts[cid] = time.monotonic()
+            await self.supervisor.start_slot(
+                channel_id=cid,
+                stream_url=url,
+                platform=t.active_platform or "youtube",
+                size_tier=t.size_tier,
+                language=t.language,
+                is_replay_test=t.is_replay_test,
+                cookies_from_browser=self.settings.cookies_from_browser,
+                webcam_roi=ov.get("webcam_roi"),
+                dom_roi=ov.get("dom_roi"),
+                force_restart=bool(slot and slot.stream_url != url),
+            )
+            await asyncio.sleep(0.35)
+
+    async def handle_worker_event(self, channel_id: str, ev: dict[str, Any]) -> None:
+        tile = self.tiles.get(channel_id)
+        if not tile:
+            return
+        etype = ev.get("type")
+        slot = self.supervisor.slots.get(channel_id)
+
+        if etype == "worker_status":
+            tile.worker.running = bool(ev.get("running", False))
+            tile.worker.pid = ev.get("pid") or (slot.proc.pid if slot and slot.proc else None)
+            tile.worker.restarts = int(ev.get("restarts", slot.restarts if slot else 0))
+            tile.worker.circuit_open = bool(ev.get("circuit_open", False))
+            tile.worker.error = ev.get("error")
+            return
+
+        if etype == "demo_speech":
+            await self.process_transcript(
+                channel_id=channel_id,
+                text=ev.get("text", ""),
+                language=ev.get("language", tile.language),
+                pts_ms=int(ev.get("pts_ms", 0)),
+                voice_stress_pct=ev.get("voice_stress_pct"),
+            )
+            return
+
+        if etype == "cv_telemetry":
+            face = ev.get("face") or {}
+            act = ev.get("action") or {}
+            ocr_raw = ev.get("ocr") or {}
+            up_lag = ev.get("upstream_lag_s")
+            now_m = time.monotonic()
+            now_iso = utc_now_iso()
+
+            tile.worker.running = True
+            tile.worker.pid = slot.proc.pid if slot and slot.proc else tile.worker.pid
+            tile.worker.rss_mb = slot.rss_mb if slot else tile.worker.rss_mb
+            tile.worker.restarts = slot.restarts if slot else 0
+            tile.worker.degraded_level = slot.degraded_level if slot else 0
+            tile.worker.cv_fps = float(ev.get("cv_fps", 0.0))
+            tile.last_updated_utc = now_iso
+            if ev.get("ingest_engine"):
+                tile.ingest_engine = str(ev["ingest_engine"])
+            tile.ad_break = bool(ev.get("ad_break", False))
+
+            if face.get("face_detected"):
+                self._last_face_seen_ts[channel_id] = now_m
+            self._latest_face[channel_id] = face
+            self._latest_action[channel_id] = act
+
+            # Preserve REAL OCR freshness! Only bump orchestrator capture timestamp when worker reports a new OCR capture.
+            worker_ocr_ts = ev.get("ocr_captured_mono_s")
+            ocr_for_fusion: dict[str, Any] = {}
+            if ocr_raw:
+                prev_w_ts = self._last_worker_ocr_ts.get(channel_id)
+                if worker_ocr_ts is not None and worker_ocr_ts != prev_w_ts:
+                    self._last_worker_ocr_ts[channel_id] = float(worker_ocr_ts)
+                    orch_ocr_ts = now_m
+                    tile.ocr_updated_utc = now_iso
+                elif channel_id in self._latest_ocr:
+                    orch_ocr_ts = self._latest_ocr[channel_id][0]
+                else:
+                    orch_ocr_ts = now_m
+                    tile.ocr_updated_utc = now_iso
+                ocr_for_fusion = dict(ocr_raw)
+                ocr_for_fusion["captured_mono_s"] = orch_ocr_ts
+                if (now_m - orch_ocr_ts) > 15.0:
+                    ocr_for_fusion["is_stale"] = True
+                self._latest_ocr[channel_id] = (orch_ocr_ts, ocr_for_fusion)
+
+            # Store frame snapshot in 5-second PTS-aligned multimodal ring buffer (Phase 2)
+            ev_pts = int(ev.get("pts_ms", 0))
+            ring = self._pts_ring.setdefault(channel_id, deque(maxlen=60))
+            ring.append((ev_pts, face, act, ocr_for_fusion))
+
+            # Update latency telemetry (strictly keep total_lag_s=None whenever upstream_lag_s is unknown!)
+            if ev.get("stream_wall_utc"):
+                tile.latency.stream_wall_utc = ev["stream_wall_utc"]
+            elif up_lag is None:
+                tile.latency.stream_wall_utc = None
+            tile.latency.is_simulated_drift = bool(ev.get("is_simulated_drift", False))
+            if up_lag is not None:
+                tile.latency.upstream_lag_s = round(float(up_lag), 2)
+                tot = round(float(up_lag) + tile.latency.client_buffer_lag_s, 2)
+                tile.latency.total_lag_s = tot
+                tile.latency.state = (
+                    "lagging" if tot >= self.settings.latency_alert_s else ("warn" if tot >= self.settings.latency_warn_s else "live")
+                )
+            else:
+                tile.latency.upstream_lag_s = None
+                tile.latency.total_lag_s = None
+                tile.latency.state = "unknown"
+
+            # Update overlay payload, cam_kind (human / VTuber / static_logo / no_cam), and multi-host sub_hosts[]
+            eff_cam_kind = tile.cam_kind_override or face.get("cam_kind") or (
+                "human_real" if face.get("face_detected") else "no_cam"
+            )
+            if eff_cam_kind not in ("human_real", "avatar_2d_vtuber", "static_logo", "no_cam", "unknown"):
+                eff_cam_kind = "unknown"
+            tile.cam_kind = eff_cam_kind  # type: ignore[assignment]
+            face_eff = dict(face)
+            face_eff["cam_kind"] = eff_cam_kind
+            face_eff["micro_expression_applicable"] = (eff_cam_kind == "human_real")
+
+            # Merge simultaneous detected face slots with multi-host banner OCR (e.g. Andre / Jack / Imani)
+            raw_subs = face.get("sub_hosts") or []
+            banner_hosts = ocr_raw.get("multi_host_positions") or []
+            prev_sub_quotes = {sh.slot_id: sh.last_quote for sh in tile.sub_hosts}
+            merged_subs: list[SubHostState] = []
+            max_n = max(len(raw_subs), len(banner_hosts))
+            for i in range(min(4, max_n)):
+                fs = raw_subs[i] if i < len(raw_subs) else {}
+                bh = banner_hosts[i] if i < len(banner_hosts) else {}
+                sid = str(fs.get("slot_id") or f"banner_{i}")
+                lbl = str(bh.get("name") or fs.get("label") or f"Host #{i + 1}")
+                b_inst = None
+                if bh.get("ticker"):
+                    canon_b, _, _ = self.fusion.normalizer.detect_from_text(str(bh["ticker"]), is_speech=False)
+                    b_inst = canon_b or str(bh["ticker"])
+                merged_subs.append(
+                    SubHostState(
+                        slot_id=sid,
+                        label=lbl,
+                        cam_kind=fs.get("cam_kind", "unknown"),
+                        bbox=fs.get("bbox"),
+                        speaking=bool(fs.get("speaking", False)),
+                        mouth_activity=float(fs.get("mouth_activity", 0.0)),
+                        face_detected=bool(fs.get("face_detected", False)),
+                        calibrated=bool(fs.get("calibrated", False)),
+                        head_euler_deg=fs.get("head_euler_deg"),
+                        gaze_vec=fs.get("gaze_vec"),
+                        ear=fs.get("ear"),
+                        mar=fs.get("mar"),
+                        blink_rate_pm=fs.get("blink_rate_pm"),
+                        cheek_flush_delta=fs.get("cheek_flush_delta"),
+                        lip_tension=fs.get("lip_tension"),
+                        instrument=b_inst,
+                        direction=bh.get("direction", "FLAT"),
+                        position_size=bh.get("position_size", "FLAT"),
+                        last_quote=prev_sub_quotes.get(sid),
+                    )
+                )
+            tile.sub_hosts = merged_subs
+
+            ocr_snip = ocr_raw.get("raw_text") or (
+                f"{ocr_raw.get('ticker') or ''} {ocr_raw.get('screen_position') or ''} {ocr_raw.get('pnl_text') or ''}".strip() or None
+            )
+            tile.overlay = OverlayTelemetry(
+                pts_ms=int(ev.get("pts_ms", 0)),
+                webcam_roi=face.get("webcam_roi"),
+                dom_roi=act.get("dom_roi"),
+                cam_kind=eff_cam_kind,  # type: ignore[arg-type]
+                micro_expression_applicable=(eff_cam_kind == "human_real"),
+                face_detected=bool(face.get("face_detected", False)),
+                face_bbox=face.get("face_bbox"),
+                face_points_2d=face.get("face_points_2d") or [],
+                head_euler_deg=face.get("head_euler_deg"),
+                gaze_vec=face.get("gaze_vec"),
+                ear=face.get("ear"),
+                mar=face.get("mar"),
+                blink_rate_pm=face.get("blink_rate_pm"),
+                cheek_flush_delta=face.get("cheek_flush_delta"),
+                lip_tension=face.get("lip_tension"),
+                brow_tension=face.get("brow_tension"),
+                pose_points_2d=act.get("pose_points_2d") or [],
+                hand_bboxes=act.get("hand_bboxes") or [],
+                voice_f0_hz=ev.get("voice_f0_hz"),
+                voice_stress_pct=ev.get("voice_stress_pct"),
+                ocr_snippet=ocr_snip,
+            )
+
+            prev_action_state = tile.action.state
+            prev_cong_level = tile.congruence.level
+            tile.action = ActionInfo(
+                state=act.get("state", "！"),
+                confidence=float(act.get("confidence", 0.0)),
+                display_text=act.get("display_text", "！ 待偵測"),
+                signals=act.get("signals") or [],
+                click_events_10s=int(act.get("click_events_10s", 0)),
+                cursor_in_dom=bool(act.get("cursor_in_dom", False)),
+            )
+
+            tr = self.fusion.apply_multimodal_update(
+                tile,
+                self.settings,
+                speech_text=None,
+                ocr_info=ocr_for_fusion,
+                face_info=face_eff,
+                action_info=act,
+                voice_stress_pct=ev.get("voice_stress_pct"),
+            )
+            self._record_transition(tile, tr)
+
+            # Count screen-contradiction episodes ONCE when entering conflict state (avoids 0 count OR 8/s spam!)
+            has_screen_conflict = any("screen_ocr" in c.sources for c in tile.conflicts)
+            prev_screen_conflict = self._active_screen_conflict.get(channel_id, False)
+            self._active_screen_conflict[channel_id] = has_screen_conflict
+            contradiction_inc = 1 if (has_screen_conflict and not prev_screen_conflict) else 0
+
+            await self._maybe_emit_judgment(tile, face, act, ocr_for_fusion, prev_action_state, prev_cong_level)
+
+            click_inc = 1 if (tile.action.state == "ORDER_CLICK" and prev_action_state != "ORDER_CLICK") else 0
+            if channel_id not in self._last_tick_ts:
+                self._last_tick_ts[channel_id] = now_m
+                if click_inc > 0 or contradiction_inc > 0:
+                    self.store.record_observed_tick(
+                        channel_id=channel_id,
+                        trader_name=tile.active_host_name,
+                        delta_s=0.0,
+                        order_click_inc=click_inc,
+                        contradiction_inc=contradiction_inc,
+                        red_day=(tile.status == "RED_DAY"),
+                        source_kind=tile.source_kind,
+                    )
+            else:
+                delta_s = now_m - self._last_tick_ts[channel_id]
+                if delta_s > 15.0:
+                    self._last_tick_ts[channel_id] = now_m
+                    if click_inc > 0 or contradiction_inc > 0:
+                        self.store.record_observed_tick(
+                            channel_id=channel_id,
+                            trader_name=tile.active_host_name,
+                            delta_s=0.0,
+                            order_click_inc=click_inc,
+                            contradiction_inc=contradiction_inc,
+                            red_day=(tile.status == "RED_DAY"),
+                            source_kind=tile.source_kind,
+                        )
+                elif delta_s >= 2.0 or click_inc > 0 or contradiction_inc > 0:
+                    self._last_tick_ts[channel_id] = now_m
+                    self.store.record_observed_tick(
+                        channel_id=channel_id,
+                        trader_name=tile.active_host_name,
+                        delta_s=delta_s,
+                        congruence_score=tile.congruence.score,
+                        order_click_inc=click_inc,
+                        contradiction_inc=contradiction_inc,
+                        red_day=(tile.status == "RED_DAY"),
+                        source_kind=tile.source_kind,
+                    )
+
+    async def _maybe_emit_judgment(
+        self,
+        tile: TileState,
+        face: dict[str, Any],
+        act: dict[str, Any],
+        ocr: dict[str, Any],
+        prev_action: str,
+        prev_cong: str,
+    ) -> None:
+        now_m = time.monotonic()
+        last_j = self._last_judgment_ts.get(tile.channel_id, 0.0)
+        state_changed = (
+            (tile.action.state != prev_action and tile.action.state in ("ORDER_CLICK", "STALKING_ENTRY", "PLAYING_MOUSE"))
+            or (tile.congruence.level != prev_cong and tile.congruence.level in ("LOW", "MEDIUM", "HIGH"))
+            or bool(tile.conflicts)
+        )
+        min_gap = 3.0 if state_changed else 7.5
+        if now_m - last_j < min_gap:
+            return
+        self._last_judgment_ts[tile.channel_id] = now_m
+
+        face_ok = bool(face.get("face_detected"))
+        metrics: list[str] = []
+        parts: list[str] = []
+
+        if face_ok:
+            blk = face.get("blink_rate_pm")
+            lip = face.get("lip_tension")
+            euler = face.get("head_euler_deg")
+            flush = face.get("cheek_flush_delta")
+            if blk is not None:
+                metrics.append(f"眨眼 {float(blk):.0f}/m")
+            if lip is not None:
+                metrics.append(f"唇張力 {int(float(lip) * 100)}%")
+            if flush is not None and abs(float(flush)) >= 0.8:
+                metrics.append(f"潮紅 {float(flush):+.1f}a*")
+            if isinstance(euler, (list, tuple)) and len(euler) >= 2:
+                metrics.append(f"頭姿 Y:{float(euler[1]):+.0f}° P:{float(euler[0]):+.0f}°")
+
+            if tile.congruence.level == "！":
+                if face.get("side_profile"):
+                    parts.append("頭部角度過大（側臉/低頭），暫停臉部偏移評估（標「！」不猜測）。")
+                else:
+                    parts.append("已鎖定人臉，正累積個人基準線（暫標「！」不猜測）。")
+            elif tile.congruence.level == "HIGH":
+                parts.append(f"臉部與聲線穩定、符合個人基準，判定「{tile.congruence.display_text}」（{'、'.join(tile.congruence.evidence_chips[:2])}）。")
+            elif tile.congruence.level == "MEDIUM":
+                parts.append(f"偵測臉部/聲學緊繃偏移，判定「{tile.congruence.display_text}」（{'、'.join(tile.congruence.evidence_chips[:3])}）。")
+            else:
+                parts.append(f"多通道訊號顯著偏移，判定「{tile.congruence.display_text}」（{'、'.join(tile.congruence.evidence_chips[:3])}）。")
+        else:
+            metrics.append("無開Cam/遮擋")
+            parts.append("畫面未偵測有效人臉（標記「！」不猜測臉部），持續依語音與圖表監察。")
+
+        if tile.action.state == "ORDER_CLICK":
+            parts.append(f"動作觀察：疑似正在操作下單/平倉區（{'、'.join(tile.action.signals[:3])}）。")
+        elif tile.action.state == "STALKING_ENTRY":
+            parts.append(f"動作觀察：身體前傾/視線鎖定盯盤準備操作（{'、'.join(tile.action.signals[:3])}）。")
+        elif tile.action.state == "PLAYING_MOUSE":
+            parts.append(f"動作觀察：一般滑鼠操作/瀏覽圖表（{'、'.join(tile.action.signals[:2])}）。")
+        elif tile.action.state == "IDLE_CHAT":
+            parts.append("動作觀察：正常講解/看圖互動中。")
+        else:
+            parts.append("動作觀察：！ 訊號不足，暫不猜測。")
+
+        if act.get("hand_near_face"):
+            metrics.append("手部觸臉")
+            parts.append("手部追蹤偵測觸臉姿態。")
+        if tile.overlay.voice_stress_pct and tile.overlay.voice_stress_pct >= 18:
+            metrics.append(f"聲調+{int(tile.overlay.voice_stress_pct)}%")
+        if tile.is_sim_or_replay:
+            metrics.append("SIM/回放帳戶")
+        if tile.conflicts:
+            parts.append(f"！ 衝突警示：{tile.conflicts[0].reason}。")
+
+        is_alert = bool(
+            tile.conflicts
+            or tile.action.state in ("ORDER_CLICK", "STALKING_ENTRY")
+            or tile.congruence.level in ("LOW", "MEDIUM")
+            or act.get("hand_near_face")
+        )
+        headline = f"{tile.congruence.display_text} · {tile.action.display_text}"
+        rec = self.store.add_judgment({
+            "channel_id": tile.channel_id,
+            "trader_name": tile.active_host_name,
+            "stream_wall_utc": tile.latency.stream_wall_utc or utc_now_iso(),
+            "instrument": tile.instrument,
+            "status_light": tile.status_light,
+            "face_detected": face_ok,
+            "action_state": tile.action.state,
+            "congruence_score": tile.congruence.score,
+            "congruence_level": tile.congruence.level,
+            "headline": headline,
+            "commentary": "".join(parts),
+            "metrics": metrics[:5],
+            "is_alert": is_alert,
+            "source_kind": tile.source_kind,
+        })
+        await self.broadcast_payload({"type": "judgment", "data": rec})
+
+    def _lookup_pts_aligned_frame(
+        self,
+        channel_id: str,
+        target_pts_ms: int,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Retrieve video/face/action/OCR snapshot closest to speech `target_pts_ms` (within ±1500ms)."""
+        ring = self._pts_ring.get(channel_id)
+        if ring and target_pts_ms > 0:
+            best = min(ring, key=lambda item: abs(item[0] - target_pts_ms))
+            if abs(best[0] - target_pts_ms) <= 1500:
+                return (dict(best[1]), dict(best[2]), dict(best[3]))
+        tile = self.tiles.get(channel_id)
+        face_snap = dict(self._latest_face.get(channel_id) or {
+            "face_detected": bool(tile.overlay.face_detected) if tile else False,
+            "calibrated": (tile.congruence.score is not None) if tile else False,
+        })
+        act_snap = dict(self._latest_action.get(channel_id) or {"hand_near_face": False})
+        ocr_entry = self._latest_ocr.get(channel_id)
+        if ocr_entry:
+            ocr_ts_m, raw_ocr = ocr_entry
+            ocr_snap = dict(raw_ocr)
+            ocr_snap["captured_mono_s"] = ocr_ts_m
+            if (time.monotonic() - ocr_ts_m) > 15.0:
+                ocr_snap["is_stale"] = True
+        else:
+            ocr_snap = {}
+        return (face_snap, act_snap, ocr_snap)
+
+    async def process_transcript(
+        self,
+        channel_id: str,
+        text: str,
+        language: str,
+        pts_ms: int,
+        voice_stress_pct: float | None = None,
+        asr_confidence: float | None = None,
+        speaker_match: str = "uncalibrated",
+        speaker_cluster_id: int = 0,
+    ) -> dict[str, Any] | None:
+        tile = self.tiles.get(channel_id)
+        cleaned = (text or "").strip()
+        if not tile or not cleaned:
+            return None
+
+        # Deduplicate overlap chunks with identical text within 6 seconds
+        now_m = time.monotonic()
+        norm_txt = " ".join(cleaned.lower().split())
+        prev_dedup = self._recent_asr_dedup.get(channel_id)
+        if prev_dedup and (now_m - prev_dedup[0] <= 6.0) and prev_dedup[1] == norm_txt:
+            return None
+        self._recent_asr_dedup[channel_id] = (now_m, norm_txt)
+
+        # PTS-aligned frame lookup (matches exact moment trader spoke, fixing 2-4s ASR delay!)
+        face_snap, act_snap, ocr_snap = self._lookup_pts_aligned_frame(channel_id, pts_ms)
+
+        # Active Speaker Attribution: fuse mouth motion at `pts_ms` with multi-host sub_hosts[]
+        attributed_host = tile.active_host_name
+        active_sub_label: str | None = None
+        snap_subs = face_snap.get("sub_hosts") or []
+        if len(tile.sub_hosts) >= 2:
+            speaking_slot = next((s for s in snap_subs if s.get("speaking")), None)
+            if speaking_slot:
+                match_sub = next((sh for sh in tile.sub_hosts if sh.slot_id == speaking_slot.get("slot_id")), None)
+                if match_sub:
+                    match_sub.last_quote = cleaned[:140]
+                    active_sub_label = match_sub.label
+                    if not match_sub.label.startswith("Host #"):
+                        attributed_host = match_sub.label
+            elif speaker_cluster_id > 0 and speaker_cluster_id < len(tile.sub_hosts):
+                sub_by_cluster = tile.sub_hosts[speaker_cluster_id]
+                sub_by_cluster.last_quote = cleaned[:140]
+                active_sub_label = sub_by_cluster.label
+                if not sub_by_cluster.label.startswith("Host #"):
+                    attributed_host = sub_by_cluster.label
+
+        low_conf = asr_confidence is not None and asr_confidence < 0.25
+        is_other_speaker = (speaker_match == "other") and (active_sub_label is None)
+        parsed = self.fusion.parse_utterance(cleaned, language=language or tile.language)
+        prev_screen_conflict = self._active_screen_conflict.get(channel_id, False)
+
+        if not low_conf and not is_other_speaker:
+            tr = self.fusion.apply_multimodal_update(
+                tile,
+                self.settings,
+                speech_text=cleaned,
+                ocr_info=ocr_snap,
+                face_info=face_snap,
+                action_info=act_snap,
+                voice_stress_pct=voice_stress_pct,
+            )
+            self._record_transition(tile, tr)
+
+            # Prediction & "I Told You" Oracle hook
+            oracle_sig = self.fusion.extract_prediction_and_brag(
+                cleaned,
+                language=language or tile.language,
+                default_instrument=tile.instrument,
+            )
+            if oracle_sig.get("prediction"):
+                pinfo = oracle_sig["prediction"]
+                await self.oracle.record_pre_move_call(
+                    channel_id=channel_id,
+                    trader_name=attributed_host,
+                    instrument=pinfo["instrument"],
+                    direction=pinfo["direction"],
+                    quote_text=pinfo["quote"],
+                    source_kind=tile.source_kind,
+                    target_price=pinfo.get("target_price"),
+                )
+            elif oracle_sig.get("i_told_you"):
+                iinfo = oracle_sig["i_told_you"]
+                ity_ev = await self.oracle.evaluate_i_told_you_claim(
+                    channel_id=channel_id,
+                    trader_name=attributed_host,
+                    instrument=iinfo.get("instrument"),
+                    claimed_direction=iinfo.get("claimed_direction"),
+                    quote_text=iinfo["quote"],
+                    source_kind=tile.source_kind,
+                )
+                if ity_ev["verdict"] == "VERIFIED_ORACLE":
+                    tile.i_told_you_verified += 1
+                elif ity_ev["verdict"] in ("UNVERIFIED_BRAG", "FLIP_CAUGHT", "WRONG_CALL_BRAG"):
+                    tile.i_told_you_unverified += 1
+                is_alert_ity = ity_ev["verdict"] in ("FLIP_CAUGHT", "WRONG_CALL_BRAG", "UNVERIFIED_BRAG")
+                j_rec = self.store.add_judgment({
+                    "channel_id": channel_id,
+                    "trader_name": attributed_host,
+                    "stream_wall_utc": tile.latency.stream_wall_utc,
+                    "instrument": ity_ev["instrument"],
+                    "status_light": "conflict" if is_alert_ity else "green",
+                    "action_state": tile.action.state,
+                    "congruence_score": tile.congruence.score,
+                    "congruence_level": "！" if is_alert_ity else "HIGH",
+                    "headline": f'"I Told You" 核實 · {ity_ev["verdict"]}',
+                    "commentary": f'{ity_ev["verdict_detail"]}（原句：「{cleaned[:90]}」）',
+                    "metrics": [ity_ev["instrument"], ity_ev["verdict"]],
+                    "is_alert": is_alert_ity,
+                    "source_kind": tile.source_kind,
+                })
+                await self.broadcast_payload({"type": "judgment", "data": j_rec})
+
+        if is_other_speaker:
+            display_text = f"[旁白/來賓] {cleaned}"
+        elif active_sub_label and len(tile.sub_hosts) >= 2:
+            display_text = f"[{active_sub_label}] {cleaned}"
+        else:
+            display_text = cleaned
+        conflict_reason = tile.conflicts[0].reason if tile.conflicts else tile.congruence.conflict_reason
+        has_conflict = bool(tile.conflicts)
+        self._active_screen_conflict[channel_id] = any("screen_ocr" in c.sources for c in tile.conflicts)
+        if has_conflict and not prev_screen_conflict:
+            self.store.record_observed_tick(
+                channel_id, attributed_host, 0.0, contradiction_inc=1, source_kind=tile.source_kind
+            )
+
+        rec = self.store.add_utterance({
+            "channel_id": channel_id,
+            "trader_name": attributed_host,
+            "language": language,
+            "stream_pts_ms": pts_ms,
+            "text": display_text,
+            "instrument": tile.instrument,
+            "direction": tile.direction if tile.status in ("IN_TRADE", "UNCERTAIN") else tile.direction_bias,
+            "status_light": tile.status_light,
+            "congruence_score": tile.congruence.score,
+            "congruence_level": tile.congruence.level,
+            "is_trade_related": False if (low_conf or is_other_speaker) else parsed["is_trade_related"],
+            "conflict_reason": conflict_reason,
+            "source_kind": tile.source_kind,
+        })
+        tile.last_utterance = display_text
+        tile.last_utterance_utc = rec["timestamp_utc"]
+        tile.last_updated_utc = rec["timestamp_utc"]
+        await self.broadcast_payload({"type": "utterance", "data": rec})
+        return rec
+
+    def _record_transition(self, tile: TileState, tr: dict[str, Any]) -> None:
+        ev = tr.get("event")
+        if ev == "OPEN":
+            self.store.open_observed_trade(
+                channel_id=tile.channel_id,
+                trader_name=tile.active_host_name,
+                instrument=tr.get("instrument") or tile.instrument,
+                direction=tr.get("direction") or tile.direction,
+                position_size=tr.get("position_size"),
+                congruence_at_entry=tile.congruence.score,
+                evidence=tr.get("evidence", ""),
+                source_kind=tile.source_kind,
+            )
+        elif ev == "CLOSE":
+            self.store.close_open_trade_for_channel(
+                channel_id=tile.channel_id,
+                outcome=tr.get("outcome", "！"),
+                pnl_usd=tr.get("pnl_usd"),
+                evidence_append=tr.get("evidence", ""),
+                instrument=tr.get("instrument") or tile.instrument,
+                trader_name=tile.active_host_name,
+                pnl_scope=tr.get("pnl_scope", "trade"),
+            )
+        elif ev == "FLIP":
+            # Atomic position reversal: close prior open trade first, then open reversed direction!
+            self.store.close_open_trade_for_channel(
+                channel_id=tile.channel_id,
+                outcome=tr.get("close_outcome", "！"),
+                pnl_usd=tr.get("close_pnl_usd"),
+                evidence_append=f"反手平倉: {tr.get('evidence', '')}",
+                instrument=tr.get("instrument") or tile.instrument,
+                trader_name=tile.active_host_name,
+                pnl_scope="trade",
+            )
+            self.store.open_observed_trade(
+                channel_id=tile.channel_id,
+                trader_name=tile.active_host_name,
+                instrument=tr.get("instrument") or tile.instrument,
+                direction=tr.get("direction") or tile.direction,
+                position_size=tr.get("position_size"),
+                congruence_at_entry=tile.congruence.score,
+                evidence=f"反手開倉: {tr.get('evidence', '')}",
+                source_kind=tile.source_kind,
+            )
+
+    def build_state_payload(self) -> dict[str, Any]:
+        visible = self.get_visible_tiles()
+        consensus = self.fusion.compute_top_consensus(visible, self.settings, include_non_live=self.demo_active)
+        return {
+            "type": "state_snapshot",
+            "server_utc": utc_now_iso(),
+            "demo_active": self.demo_active,
+            "offline": self.offline,
+            "last_discovery_utc": self.last_discovery_utc,
+            "memory": self.supervisor.last_memory_snapshot,
+            "asr_stats": self.asr.stats,
+            "settings": self.settings.model_dump(),
+            "consensus": consensus,
+            "visible_tiles": [t.model_dump() for t in visible],
+            "all_channels_summary": [
+                {
+                    "channel_id": t.channel_id,
+                    "channel_name": t.channel_name,
+                    "active_host_name": t.active_host_name,
+                    "subscribers": t.subscribers,
+                    "is_live": t.is_live or t.is_replay_test,
+                    "is_upcoming": t.is_upcoming,
+                    "upcoming_countdown_s": t.upcoming_countdown_s,
+                    "schedule_next_utc": t.schedule_next_utc,
+                    "schedule_show": t.schedule_show,
+                    "stream_start_utc": t.stream_start_utc,
+                    "is_replay_test": t.is_replay_test,
+                    "source_kind": t.source_kind,
+                    "schedule_next_local": t.schedule_next_local,
+                    "schedule_next_et": t.schedule_next_et,
+                    "pinned": t.pinned,
+                    "status_light": t.status_light,
+                    "active_platform": t.active_platform,
+                    "platforms": t.platforms,
+                    "language": t.language,
+                    "prop_firms": t.prop_firms,
+                    "live_title": t.live_title,
+                }
+                for t in sorted(self.tiles.values(), key=lambda x: (-int(x.is_live or x.is_replay_test), -x.subscribers))
+            ],
+        }
+
+    async def broadcast_payload(self, payload: dict[str, Any]) -> None:
+        if not self.ws_clients:
+            return
+        msg = json.dumps(payload, ensure_ascii=False)
+        clients = list(self.ws_clients)
+
+        async def _send_one(ws: WebSocket) -> WebSocket | None:
+            try:
+                await asyncio.wait_for(ws.send_text(msg), timeout=1.5)
+                return None
+            except Exception:
+                return ws
+
+        results = await asyncio.gather(*(_send_one(ws) for ws in clients), return_exceptions=True)
+        for res in results:
+            if isinstance(res, WebSocket):
+                self.ws_clients.discard(res)
+
+    async def broadcast_state(self) -> None:
+        if self.ws_clients:
+            await self.broadcast_payload(self.build_state_payload())
+
+    async def start_demo_mode(self, count: int = 8) -> dict[str, Any]:
+        async with self._sync_lock:
+            count = max(1, min(MAX_HARD_SLOTS, count))
+            scenarios = [
+                "nq_bull", "nq_bull", "nq_bear", "es_contradiction",
+                "gc_red_day", "es_wait", "cl_long", "nq_bull",
+                "nq_bear", "es_wait", "nq_bull", "gc_red_day",
+            ]
+            top_tiles = sorted(self.tiles.values(), key=lambda x: -x.subscribers)[:count]
+            # Support empty default GitHub catalog seamlessly by creating clean generic synthetic slots!
+            if len(top_tiles) < count:
+                demo_insts = ["NQ", "NQ", "NQ", "ES", "GC", "ES", "CL", "NQ", "NQ", "ES", "NQ", "GC"]
+                existing_ids = {t.channel_id for t in top_tiles}
+                for idx in range(count):
+                    if len(top_tiles) >= count:
+                        break
+                    cid = f"demo_slot_{idx + 1:02d}"
+                    if cid in existing_ids:
+                        continue
+                    t = self.tiles.get(cid)
+                    if t is None:
+                        t = TileState(
+                            channel_id=cid,
+                            channel_name=f"Demo Desk #{idx + 1}",
+                            active_host_name=f"Demo Trader #{idx + 1}",
+                            subscribers=max(1000, 180_000 - idx * 14_000),
+                            active_platform="custom",
+                            platforms=["custom"],
+                            language="en",
+                            prop_firms=["Demo"],
+                            instrument=demo_insts[idx % len(demo_insts)],
+                        )
+                        self.tiles[cid] = t
+                        self.streams.setdefault(cid, ChannelFMP4Buffer())
+                    top_tiles.append(t)
+                    existing_ids.add(cid)
+            self.demo_active = True
+            for idx, t in enumerate(top_tiles):
+                sc = scenarios[idx % len(scenarios)]
+                t.is_replay_test = True
+                t.is_live = True
+                t.source_kind = "synthetic"
+                t.active_stream_url = f"demo://{sc}"
+                t.status = "WATCHING"
+                t.status_light = "yellow"
+                t.direction = "FLAT"
+                t.direction_bias = "FLAT"
+                t.position_size = "FLAT"
+                t.conflicts = []
+                t.live_title = f"[模擬測試 · {sc}] {t.active_host_name}"
+                t.stream_start_utc = utc_now_iso()
+                self.fusion.clear_channel_context(t.channel_id)
+                self._latest_ocr.pop(t.channel_id, None)
+                self._last_worker_ocr_ts.pop(t.channel_id, None)
+                self._last_tick_ts.pop(t.channel_id, None)
+            await self._sync_workers_locked()
+            await self.broadcast_state()
+            return {"demo_active": True, "slots_started": len(top_tiles)}
+
+    async def start_real_replay_showcase(self, mappings: list[dict[str, Any]]) -> dict[str, Any]:
+        async with self._sync_lock:
+            self.demo_active = True
+            started = 0
+            for item in mappings[:MAX_HARD_SLOTS]:
+                cid = item["channel_id"]
+                t = self.tiles.get(cid)
+                if not t:
+                    continue
+                validated_path = _validate_media_source_path(item["file_path"])
+                t.is_replay_test = True
+                t.is_live = True
+                t.source_kind = "replay"
+                t.active_host_name = item.get("host_name") or t.active_host_name
+                t.active_platform = item.get("platform") or "twitch"
+                t.active_stream_url = validated_path
+                t.live_title = item.get("title") or t.live_title
+                t.status = "WATCHING"
+                t.status_light = "yellow"
+                t.stream_start_utc = utc_now_iso()
+                if item.get("instrument"):
+                    t.instrument = item["instrument"]
+                if item.get("webcam_roi") or item.get("dom_roi"):
+                    self._upsert_override(
+                        cid,
+                        webcam_roi=item.get("webcam_roi"),
+                        dom_roi=item.get("dom_roi"),
+                    )
+                started += 1
+            await self._sync_workers_locked()
+            await self.broadcast_state()
+            return {"demo_active": True, "real_replay_slots": started}
+
+    async def load_live_channels(self, channels: list[dict[str, Any]]) -> dict[str, Any]:
+        async with self._sync_lock:
+            self.demo_active = True
+            for cid in list(self.supervisor.slots.keys()):
+                await self.supervisor.stop_slot(cid)
+            for t in self.tiles.values():
+                t.is_replay_test = False
+                t.is_live = False
+                t.pinned = False
+                t.status = "OFFLINE"
+                t.status_light = "grey"
+
+            added = []
+            for item in channels[:MAX_HARD_SLOTS]:
+                cid = item.get("channel_id") or f"ch_live_{item['login']}"
+                name = item.get("name") or item["login"]
+                subs = int(item.get("subscribers") or 5000)
+                plat = item.get("platform") or "twitch"
+                url = _validate_media_source_path(item["url"])
+                inst = item.get("instrument") or "NQ"
+                lang = item.get("language") or "en"
+                title = item.get("title") or f"{name} LIVE"
+
+                is_rep = bool(item.get("is_replay_test", False)) or not url.startswith(("http://", "https://"))
+                self.tiles[cid] = TileState(
+                    channel_id=cid,
+                    channel_name=name,
+                    active_host_name=item.get("host_name") or name,
+                    subscribers=subs,
+                    pinned=True,
+                    is_live=True,
+                    is_replay_test=is_rep,
+                    source_kind="replay" if is_rep else "live",
+                    active_platform=plat,
+                    platforms=[plat],
+                    active_stream_url=url,
+                    live_title=title,
+                    viewer_count=item.get("viewers"),
+                    stream_start_utc=item.get("created_at") or utc_now_iso(),
+                    language=lang,
+                    prop_firms=item.get("prop_firms") or ["Prop Firm / Live"],
+                    instrument=inst,
+                    status="WATCHING",
+                    status_light="yellow",
+                )
+                self._upsert_override(
+                    cid,
+                    pinned=True,
+                    enabled=True,
+                    webcam_roi=item.get("webcam_roi"),
+                    dom_roi=item.get("dom_roi"),
+                )
+                self.streams.setdefault(cid, ChannelFMP4Buffer())
+                added.append(cid)
+
+            await self._sync_workers_locked()
+            await self.broadcast_state()
+            return {"ok": True, "live_channels_loaded": added}
+
+    async def stop_demo_mode(self) -> dict[str, Any]:
+        async with self._sync_lock:
+            self.demo_active = False
+            for t in self.tiles.values():
+                # Only stop synthetic/replay tiles — NEVER kill user's real custom live streams!
+                if t.source_kind in ("synthetic", "replay") or t.is_replay_test:
+                    t.is_replay_test = False
+                    t.is_live = False
+                    t.source_kind = "unknown"
+                    t.status = "OFFLINE"
+                    t.status_light = "grey"
+                    t.direction = "FLAT"
+                    t.direction_bias = "FLAT"
+                    t.position_size = "FLAT"
+                    t.in_trade_while_red = False
+                    t.conflicts = []
+                    self.fusion.clear_channel_context(t.channel_id)
+                    self._latest_ocr.pop(t.channel_id, None)
+                    self._last_worker_ocr_ts.pop(t.channel_id, None)
+                    self._last_tick_ts.pop(t.channel_id, None)
+                    await self.supervisor.stop_slot(t.channel_id)
+                    t.worker = WorkerHealth()
+            for cid in [k for k in list(self.tiles.keys()) if k.startswith("demo_slot_")]:
+                self.tiles.pop(cid, None)
+                self.streams.pop(cid, None)
+            await self._sync_workers_locked()
+            await self.broadcast_state()
+        await self.run_discovery_cycle()
+        return {"demo_active": False}
+
+
+state = AppState()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    state.supervisor.start_watchdog()
+
+    async def _periodic_discovery():
+        await asyncio.sleep(0.5)
+        try:
+            await state.run_discovery_cycle()
+        except Exception:
+            pass
+        while True:
+            await asyncio.sleep(55.0)
+            try:
+                await state.run_discovery_cycle()
+            except Exception:
+                pass
+
+    async def _periodic_ws_push():
+        while True:
+            try:
+                await asyncio.sleep(0.25)  # 4 Hz smooth HUD & consensus stream
+                if state.ws_clients:
+                    await state.broadcast_state()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                await asyncio.sleep(0.5)
+
+    async def _periodic_oracle_verify():
+        while True:
+            try:
+                await asyncio.sleep(45.0)
+                await state.oracle.verify_due_predictions()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                await asyncio.sleep(30.0)
+
+    t1 = asyncio.create_task(_periodic_discovery())
+    t2 = asyncio.create_task(_periodic_ws_push())
+    t3 = asyncio.create_task(_periodic_oracle_verify())
+    state._bg_tasks.extend([t1, t2, t3])
+    yield
+    for t in state._bg_tasks:
+        t.cancel()
+    await asyncio.gather(*state._bg_tasks, return_exceptions=True)
+    await state.supervisor.stop_all()
+    await close_discovery_client()
+    state.fusion.slm.close()
+    state.store.close()
+
+
+app = FastAPI(title="PropPulse Live Terminal", version="1.1.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_cors_origins(),
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
+)
+
+
+# ---- Core API ----
+@app.get("/api/health")
+async def api_health():
+    return {
+        "ok": True,
+        "hardware": hardware_profile(),
+        "memory": state.supervisor.last_memory_snapshot,
+        "session_id": state.store.session_id,
+        "trading_day_et": state.store.trading_day_et,
+    }
+
+
+@app.get("/api/bootstrap")
+async def api_bootstrap():
+    return {
+        "hardware": hardware_profile(),
+        "instruments": state.fusion.normalizer.instruments,
+        "state": state.build_state_payload(),
+        "speech_feed": state.store.get_utterances(limit=100),
+        "judgments": state.store.get_judgments(limit=100),
+        "scorecard": state.store.get_scorecard("session"),
+    }
+
+
+@app.get("/api/judgments")
+async def api_judgments(
+    limit: int = Query(120, ge=1, le=500),
+    channel_id: str | None = None,
+    alerts_only: bool = False,
+):
+    return {"items": state.store.get_judgments(limit=limit, channel_id=channel_id, alerts_only=alerts_only)}
+
+
+@app.post("/api/live/load_channels")
+async def api_load_live_channels(request: Request):
+    body = await request.json()
+    return await state.load_live_channels(body.get("channels") or [])
+
+
+@app.post("/api/discovery/scan")
+async def api_discovery_scan():
+    return await state.run_discovery_cycle()
+
+
+@app.get("/api/settings")
+async def api_get_settings():
+    return state.settings.model_dump()
+
+
+@app.put("/api/settings")
+async def api_update_settings(new_settings: UserSettings):
+    old_model = state.settings.whisper_model
+    old_mode = state.settings.analysis_mode
+    old_tz = state.settings.target_timezone
+    state.settings = state.store.save_settings(new_settings)
+    if new_settings.whisper_model != old_model:
+        state.asr.set_model(new_settings.whisper_model)
+    if new_settings.analysis_mode != old_mode:
+        await state.supervisor.broadcast_analysis_mode(new_settings.analysis_mode)
+    if new_settings.target_timezone != old_tz:
+        state._refresh_schedule()
+    await state.sync_workers_to_visible()
+    await state.broadcast_state()
+    return state.settings.model_dump()
+
+
+# ---- Per-Tile Controls (Pin, Mute, Overlay, Resync, Restart, ROI, Manual Override, Custom Channels) ----
+@app.post("/api/slots/{channel_id}/pin")
+async def api_pin_slot(channel_id: str, pinned: bool = Query(...)):
+    if channel_id not in state.tiles:
+        raise HTTPException(404, "Channel not found")
+    state._upsert_override(channel_id, pinned=pinned)
+    state.tiles[channel_id].pinned = pinned
+    await state.sync_workers_to_visible()
+    await state.broadcast_state()
+    return {"channel_id": channel_id, "pinned": pinned}
+
+
+@app.post("/api/slots/{channel_id}/mute")
+async def api_mute_slot(channel_id: str, muted: bool = Query(...), solo: bool = Query(False)):
+    if channel_id not in state.tiles:
+        raise HTTPException(404, "Channel not found")
+    if solo:
+        for cid, t in state.tiles.items():
+            t.muted_ui = (cid != channel_id)
+    else:
+        state.tiles[channel_id].muted_ui = muted
+    await state.broadcast_state()
+    return {"channel_id": channel_id, "muted_ui": state.tiles[channel_id].muted_ui}
+
+
+@app.post("/api/slots/mute_all")
+async def api_mute_all():
+    for t in state.tiles.values():
+        t.muted_ui = True
+    await state.broadcast_state()
+    return {"ok": True}
+
+
+@app.post("/api/slots/{channel_id}/overlay")
+async def api_toggle_tile_overlay(channel_id: str, enabled: bool = Query(...)):
+    if channel_id not in state.tiles:
+        raise HTTPException(404, "Channel not found")
+    state.tiles[channel_id].overlay_enabled = enabled
+    await state.broadcast_state()
+    return {"channel_id": channel_id, "overlay_enabled": enabled}
+
+
+@app.post("/api/slots/{channel_id}/resync")
+async def api_resync_slot(channel_id: str):
+    ok = await state.supervisor.resync_live_edge(channel_id)
+    if channel_id in state.tiles:
+        state.tiles[channel_id].latency.last_sync_utc = utc_now_iso()
+        # Note: Do NOT fabricate client_buffer_lag_s = 0.0; wait for real browser playback report!
+    await state.broadcast_state()
+    return {"channel_id": channel_id, "resync_sent": ok}
+
+
+@app.post("/api/latency/sync_all")
+async def api_sync_all_latency():
+    synced = []
+    for cid in list(state.supervisor.slots.keys()):
+        if await state.supervisor.resync_live_edge(cid):
+            synced.append(cid)
+            if cid in state.tiles:
+                state.tiles[cid].latency.last_sync_utc = utc_now_iso()
+    await state.broadcast_payload({"type": "sync_all_client_video"})
+    await state.broadcast_state()
+    return {"synced_channels": synced}
+
+
+@app.post("/api/slots/{channel_id}/client_lag")
+async def api_report_client_lag(channel_id: str, buffer_lag_s: float = Query(..., ge=0.0, le=300.0)):
+    tile = state.tiles.get(channel_id)
+    if not tile:
+        raise HTTPException(404, "Channel not found")
+    tile.latency.client_buffer_lag_s = round(max(0.0, buffer_lag_s), 2)
+    if tile.latency.upstream_lag_s is not None:
+        tot = round(tile.latency.upstream_lag_s + tile.latency.client_buffer_lag_s, 2)
+        tile.latency.total_lag_s = tot
+        tile.latency.state = (
+            "lagging" if tot >= state.settings.latency_alert_s else ("warn" if tot >= state.settings.latency_warn_s else "live")
+        )
+    else:
+        tile.latency.total_lag_s = None
+        tile.latency.state = "unknown"
+    return tile.latency.model_dump()
+
+
+@app.post("/api/slots/{channel_id}/restart")
+async def api_restart_slot(channel_id: str):
+    if channel_id not in state.tiles:
+        raise HTTPException(404, "Channel not found")
+    state.fusion.clear_channel_context(channel_id)
+    state._latest_ocr.pop(channel_id, None)
+    state._last_worker_ocr_ts.pop(channel_id, None)
+    state._pts_ring.pop(channel_id, None)
+    state.ocr.debouncer.clear(channel_id)
+    state._last_tick_ts.pop(channel_id, None)
+    state._active_screen_conflict.pop(channel_id, None)
+    ok = await state.supervisor.reset_circuit_and_restart(channel_id)
+    await state.broadcast_state()
+    return {"channel_id": channel_id, "restarted": ok}
+
+
+@app.put("/api/slots/{channel_id}/roi")
+async def api_update_roi(channel_id: str, roi: ROIConfig):
+    if channel_id not in state.tiles:
+        raise HTTPException(404, "Channel not found")
+    ov = state._upsert_override(
+        channel_id,
+        webcam_roi=roi.webcam_roi,
+        dom_roi=roi.dom_roi,
+        clear_webcam_roi=roi.clear_webcam_roi,
+        clear_dom_roi=roi.clear_dom_roi,
+    )
+    await state.supervisor.update_roi(channel_id, ov["webcam_roi"], ov["dom_roi"])
+    await state.broadcast_state()
+    return {"ok": True, "webcam_roi": ov["webcam_roi"], "dom_roi": ov["dom_roi"]}
+
+
+@app.post("/api/slots/{channel_id}/manual_override")
+async def api_manual_override_slot(channel_id: str, req: ManualLiveOverride):
+    """Operator 1-click live manual override for misread direction, instrument, or conflict resolution."""
+    tile = state.tiles.get(channel_id)
+    if not tile:
+        raise HTTPException(404, "Channel not found")
+
+    prev_status = tile.status
+    prev_dir = tile.direction
+    if req.instrument:
+        canon, raw, _ = state.fusion.normalizer.detect_from_text(req.instrument)
+        tile.instrument = canon or req.instrument.strip().upper()
+        tile.raw_contract = raw or req.instrument.strip().upper()
+
+    if req.clear_conflicts:
+        tile.conflicts = []
+        state._active_screen_conflict[channel_id] = False
+        state.fusion.clear_channel_context(channel_id)
+
+    note = f"[手動覆核] {req.note}" if req.note else "[手動覆核]"
+    if req.direction == "FLAT":
+        if prev_status == "IN_TRADE":
+            state.store.close_open_trade_for_channel(
+                channel_id=channel_id,
+                outcome="！",
+                pnl_usd=None,
+                evidence_append=note,
+                instrument=tile.instrument,
+                trader_name=tile.active_host_name,
+            )
+        tile.status = "WATCHING" if (tile.is_live or tile.is_replay_test) else "OFFLINE"
+        tile.status_light = "yellow" if (tile.is_live or tile.is_replay_test) else "grey"
+        tile.direction = "FLAT"
+        tile.direction_bias = "FLAT"
+        tile.position_size = "FLAT"
+        tile.in_trade_while_red = False
+        tile.evidence_source = "manual"
+    else:
+        if prev_status == "IN_TRADE" and prev_dir in ("LONG", "SHORT") and prev_dir != req.direction:
+            state.store.close_open_trade_for_channel(
+                channel_id=channel_id,
+                outcome="！",
+                pnl_usd=None,
+                evidence_append=f"{note} 反手",
+                instrument=tile.instrument,
+                trader_name=tile.active_host_name,
+            )
+        tile.status = "IN_TRADE"
+        tile.status_light = "green"
+        tile.direction = req.direction
+        tile.direction_bias = req.direction
+        tile.position_size = req.position_size or (tile.position_size if tile.position_size != "FLAT" else "—")
+        tile.evidence_source = "manual"
+        if prev_status != "IN_TRADE" or prev_dir != req.direction:
+            state.store.open_observed_trade(
+                channel_id=channel_id,
+                trader_name=tile.active_host_name,
+                instrument=tile.instrument,
+                direction=req.direction,
+                position_size=tile.position_size,
+                congruence_at_entry=tile.congruence.score,
+                evidence=note,
+                source_kind=tile.source_kind,
+            )
+
+    tile.last_updated_utc = utc_now_iso()
+    await state.broadcast_state()
+    return {"ok": True, "tile": tile.model_dump()}
+
+
+@app.post("/api/slots/{channel_id}/cam_kind")
+async def api_set_slot_cam_kind(channel_id: str, request: Request):
+    tile = state.tiles.get(channel_id)
+    if not tile:
+        raise HTTPException(404, "Channel not found")
+    body = await request.json()
+    raw = str(body.get("cam_kind") or "auto")
+    if raw == "auto":
+        tile.cam_kind_override = None
+    elif raw in ("human_real", "avatar_2d_vtuber", "static_logo", "no_cam"):
+        tile.cam_kind_override = raw  # type: ignore[assignment]
+        tile.cam_kind = raw  # type: ignore[assignment]
+    else:
+        raise HTTPException(400, "Invalid cam_kind")
+    await state.supervisor.set_cam_kind(channel_id, tile.cam_kind_override)
+    await state.broadcast_state()
+    return {"ok": True, "cam_kind": tile.cam_kind, "cam_kind_override": tile.cam_kind_override}
+
+
+@app.get("/api/channels/export")
+async def api_export_channels():
+    """Export user's custom channels as clean portable JSON for sharing/backup."""
+    items = []
+    for ch in state.store.list_custom_channels():
+        mirrors = ch.get("mirrors") or []
+        m0 = mirrors[0] if mirrors else {}
+        items.append({
+            "name": ch.get("name", ""),
+            "url": m0.get("url") or m0.get("channel_url") or "",
+            "platform": m0.get("platform") or "youtube",
+            "subscribers": int(ch.get("subscribers") or 0),
+            "language": ch.get("language") or "en",
+            "prop_firms": ch.get("prop_firms") or [],
+            "default_instruments": ch.get("default_instruments") or ["NQ"],
+        })
+    return {"version": "2.5", "channels": items}
+
+
+@app.post("/api/channels/import")
+async def api_import_channels(request: Request):
+    """Bulk-import user-provided channel list JSON cleanly (strict http/https URL validation)."""
+    body = await request.json()
+    raw_list = body.get("channels") if isinstance(body, dict) else body
+    if not isinstance(raw_list, list):
+        raise HTTPException(400, "Expected {'channels': [...]}")
+    added = []
+    skipped = 0
+    existing_urls = {
+        (m.get("url") or m.get("channel_url") or "").strip().lower()
+        for ch in state.store.list_custom_channels()
+        for m in (ch.get("mirrors") or [])
+    }
+    for item in raw_list[:60]:
+        try:
+            req = CustomChannelCreate(**item)
+        except Exception:
+            skipped += 1
+            continue
+        if req.url.strip().lower() in existing_urls:
+            skipped += 1
+            continue
+        existing_urls.add(req.url.strip().lower())
+        ch = await api_add_custom_channel(req)
+        added.append(ch["id"])
+    return {"ok": True, "imported": len(added), "skipped": skipped, "channel_ids": added}
+
+
+@app.get("/api/oracle")
+async def api_oracle_leaderboard(
+    scope: str = Query("session"),
+    source: str = Query("live"),
+    limit: int = Query(80, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    return state.store.get_oracle_leaderboard(scope=scope, source_filter=source, limit=limit, offset=offset)
+
+
+@app.post("/api/oracle/predictions/{pred_id}/resolve")
+async def api_resolve_prediction(pred_id: str, request: Request):
+    body = await request.json()
+    outcome = str(body.get("outcome") or "").upper()
+    if outcome not in ("HIT", "MISS", "FLAT", "！"):
+        raise HTTPException(400, "outcome must be HIT, MISS, FLAT, or ！")
+    state.store.update_prediction_grade(pred_id, outcome, None, None, None, horizon_label="manual", manual_override=True)
+    scope = str(body.get("scope") or "session")
+    source = str(body.get("source") or "live")
+    return {"ok": True, "oracle": state.store.get_oracle_leaderboard(scope=scope, source_filter=source)}
+
+
+@app.post("/api/channels/custom")
+async def api_add_custom_channel(req: CustomChannelCreate):
+    cid = f"ch_custom_{uuid.uuid4().hex[:8]}"
+    ch = {
+        "id": cid,
+        "name": req.name,
+        "display_name": req.name,
+        "is_shared_network": False,
+        "is_official": False,
+        "subscribers": req.subscribers,
+        "size_tier": "medium" if req.subscribers >= 30_000 else "compact",
+        "language": req.language,
+        "prop_firms": req.prop_firms,
+        "mirrors": [{"platform": req.platform, "url": req.url, "channel_url": req.url, "handle": req.name, "latency_rank": 1}],
+        "host_trader_ids": [],
+        "default_instruments": req.default_instruments,
+        "enabled": True,
+        "pinned": True,
+    }
+    state.store.add_custom_channel(ch)
+    state._upsert_override(cid, pinned=True, enabled=True)
+    # Custom live URLs are real `live` channels — NEVER mislabeled as `is_replay_test=True`!
+    state.tiles[cid] = TileState(
+        channel_id=cid,
+        channel_name=req.name,
+        active_host_name=req.name,
+        subscribers=req.subscribers,
+        pinned=True,
+        is_live=True,
+        is_replay_test=False,
+        source_kind="live",
+        active_platform=req.platform,
+        platforms=[req.platform],
+        active_stream_url=req.url,
+        language=req.language,
+        prop_firms=req.prop_firms,
+        instrument=(req.default_instruments or ["NQ"])[0],
+        status="WATCHING",
+        status_light="yellow",
+    )
+    state.streams.setdefault(cid, ChannelFMP4Buffer())
+    await state.sync_workers_to_visible()
+    await state.broadcast_state()
+    return ch
+
+
+@app.delete("/api/channels/custom/{channel_id}")
+async def api_delete_custom_channel(channel_id: str):
+    if not channel_id.startswith("ch_custom_"):
+        raise HTTPException(400, "Only custom channels can be deleted")
+    deleted = state.store.delete_custom_channel(channel_id)
+    if not deleted and channel_id not in state.tiles:
+        raise HTTPException(404, "Custom channel not found")
+    await state.supervisor.stop_slot(channel_id)
+    state.tiles.pop(channel_id, None)
+    state.streams.pop(channel_id, None)
+    state._overrides_cache.pop(channel_id, None)
+    state.fusion.clear_channel_context(channel_id)
+    await state.broadcast_state()
+    return {"ok": True, "deleted": channel_id}
+
+
+# ---- Unified Speech Feed & Session Scorecard ----
+@app.get("/api/speech_feed")
+async def api_speech_feed(
+    limit: int = Query(150, ge=1, le=500),
+    channel_id: str | None = None,
+    instrument: str | None = None,
+    trade_only: bool = False,
+    conflicts_only: bool = False,
+):
+    return {
+        "items": state.store.get_utterances(
+            limit=limit,
+            channel_id=channel_id,
+            instrument=instrument,
+            trade_only=trade_only,
+            conflicts_only=conflicts_only,
+        )
+    }
+
+
+@app.get("/api/scorecard")
+async def api_scorecard(
+    scope: str = Query("session", pattern="^(session|all)$"),
+    source_filter: str = Query("live", pattern="^(live|replay|synthetic|unknown|all)$"),
+    trades_limit: int = Query(100, ge=10, le=200),
+    trades_offset: int = Query(0, ge=0),
+):
+    return state.store.get_scorecard(
+        scope=scope,
+        source_filter=source_filter,
+        trades_limit=trades_limit,
+        trades_offset=trades_offset,
+    )
+
+
+@app.post("/api/scorecard/trade/{trade_id}/resolve")
+async def api_resolve_trade(
+    trade_id: str,
+    body: ManualTradeResolution,
+    scope: str | None = Query(None, pattern="^(session|all)$"),
+    source_filter: str | None = Query(None, pattern="^(live|replay|synthetic|unknown|all)$"),
+):
+    ok = state.store.resolve_trade_manually(
+        trade_id,
+        body.outcome,
+        body.pnl_usd,
+        body.note,
+        clear_pnl=body.clear_pnl,
+    )
+    if not ok:
+        raise HTTPException(404, "Trade not found")
+    eff_scope = scope or body.scope or "session"
+    eff_source = source_filter or body.source_filter or "live"
+    await state.broadcast_state()
+    return {"ok": True, "scorecard": state.store.get_scorecard(eff_scope, source_filter=eff_source)}
+
+
+@app.post("/api/scorecard/reset")
+async def api_reset_scorecard(
+    source_filter: str = Query("live", pattern="^(live|replay|synthetic|unknown|all)$"),
+):
+    state.store.reset_current_session_stats(source_filter=source_filter)
+    for t in state.tiles.values():
+        if source_filter == "all" or t.source_kind == source_filter:
+            t.conflicts = []
+            t.in_trade_while_red = False
+            if t.status == "RED_DAY":
+                t.status = "WATCHING" if (t.is_live or t.is_replay_test) else "OFFLINE"
+                t.status_light = "yellow" if (t.is_live or t.is_replay_test) else "grey"
+    await state.broadcast_state()
+    return {"ok": True, "scorecard": state.store.get_scorecard("session", source_filter=source_filter)}
+
+
+# ---- Off-Hours Live Demo / Test Harness ----
+@app.post("/api/demo/start")
+async def api_demo_start(count: int = Query(8, ge=1, le=12)):
+    return await state.start_demo_mode(count=count)
+
+
+@app.post("/api/demo/start_real_replays")
+async def api_demo_start_real_replays(request: Request):
+    body = await request.json()
+    return await state.start_real_replay_showcase(body.get("mappings") or [])
+
+
+@app.post("/api/demo/stop")
+async def api_demo_stop():
+    return await state.stop_demo_mode()
+
+
+# ---- Internal Worker Ingest Endpoints (Localhost + per-launch secret token required) ----
+@app.post("/internal/stream/{channel_id}/fmp4")
+async def internal_push_fmp4(channel_id: str, request: Request):
+    _require_internal(request)
+    if channel_id not in state.tiles:
+        raise HTTPException(404, "Unknown channel")
+    buf = state.streams.setdefault(channel_id, ChannelFMP4Buffer())
+    buf.reset()
+    async for chunk in request.stream():
+        if chunk:
+            buf.feed(chunk)
+    return {"ok": True}
+
+
+@app.post("/internal/stream/{channel_id}/snapshot")
+async def internal_push_snapshot(channel_id: str, request: Request):
+    _require_internal(request)
+    if channel_id not in state.tiles:
+        raise HTTPException(404, "Unknown channel")
+    raw = await _read_bounded_body(request, MAX_SNAPSHOT_BYTES)
+    buf = state.streams.setdefault(channel_id, ChannelFMP4Buffer())
+    buf.latest_snapshot_jpg = raw
+    return {"ok": True}
+
+
+@app.post("/internal/ocr/inspect")
+async def internal_ocr_inspect(
+    request: Request,
+    dom_roi_json: str | None = Query(None),
+    channel_id: str | None = Query(None),
+):
+    """Shared single-instance cross-platform Screen OCR with 6-platform parsers & 2-of-3 debounce."""
+    _require_internal(request)
+    import cv2
+    import numpy as np
+
+    raw = await _read_bounded_body(request, MAX_OCR_BYTES)
+    if not raw:
+        return {}
+    arr = np.frombuffer(raw, dtype=np.uint8)
+    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if bgr is None:
+        return {}
+    try:
+        dom_roi = json.loads(dom_roi_json) if dom_roi_json else None
+    except Exception:
+        dom_roi = None
+    return await asyncio.to_thread(state.ocr.inspect_screen, bgr, dom_roi, channel_id)
+
+
+@app.post("/internal/asr/chunk")
+async def internal_asr_chunk(
+    request: Request,
+    channel_id: str = Query(...),
+    language: str = Query("en"),
+    pts_ms: int = Query(0),
+    voice_stress_pct: float = Query(0.0),
+    speaker_match: str = Query("uncalibrated"),
+    speaker_cluster_id: int = Query(0),
+):
+    _require_internal(request)
+    if channel_id not in state.tiles:
+        raise HTTPException(404, "Unknown channel")
+    pcm = await _read_bounded_body(request, MAX_ASR_BYTES)
+    res = await state.asr.transcribe_pcm16(pcm, language_hint=language)
+    text = (res.get("text") or "").strip()
+    if text:
+        await state.process_transcript(
+            channel_id=channel_id,
+            text=text,
+            language=res.get("language", language),
+            pts_ms=pts_ms,
+            voice_stress_pct=voice_stress_pct,
+            asr_confidence=res.get("confidence"),
+            speaker_match=speaker_match,
+            speaker_cluster_id=speaker_cluster_id,
+        )
+    return res
+
+
+# ---- Public Low-Latency Video Relay for Browser MSE `<video>` ----
+@app.get("/api/stream/{channel_id}/fmp4")
+async def api_stream_fmp4(channel_id: str):
+    buf = state.streams.get(channel_id)
+    if not buf:
+        raise HTTPException(404, "Stream buffer not found")
+
+    async def gen():
+        try:
+            await asyncio.wait_for(buf._init_event.wait(), timeout=8.0)
+        except asyncio.TimeoutError:
+            return
+        if not buf.init_segment:
+            return
+        sent_ver = buf.init_version
+        init_seg = buf.init_segment
+        gop_snap = buf.get_gop_snapshot()
+        q = buf.subscribe()
+        try:
+            yield init_seg
+            for gf in gop_snap:
+                yield gf
+            while True:
+                try:
+                    frag_ver, frag = await asyncio.wait_for(q.get(), timeout=15.0)
+                    if frag_ver != sent_ver and buf.init_segment:
+                        yield buf.init_segment
+                        sent_ver = buf.init_version
+                    yield frag
+                except asyncio.TimeoutError:
+                    break
+        finally:
+            buf.unsubscribe(q)
+
+    return StreamingResponse(
+        gen(),
+        media_type="video/mp4",
+        headers={"Cache-Control": "no-store, no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/stream/{channel_id}/snapshot.jpg")
+async def api_stream_snapshot(channel_id: str):
+    buf = state.streams.get(channel_id)
+    if not buf or not buf.latest_snapshot_jpg:
+        return Response(status_code=204)
+    return Response(content=buf.latest_snapshot_jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+# ---- Binary WebSocket fMP4 Video Relay (Bypasses browser 6-socket HTTP/1.1 limit for all 12 tiles!) ----
+@app.websocket("/ws/stream/{channel_id}/fmp4")
+async def ws_stream_fmp4(ws: WebSocket, channel_id: str):
+    if not _is_allowed_ws_origin(ws):
+        await ws.close(code=4403)
+        return
+    if channel_id not in state.tiles and channel_id not in state.streams:
+        await ws.close(code=4404)
+        return
+    await ws.accept()
+    buf = state.streams.setdefault(channel_id, ChannelFMP4Buffer())
+    q: asyncio.Queue[tuple[int, bytes]] | None = None
+    try:
+        # Wait cleanly for valid ftyp+moov init segment before sending ANY moof+mdat fragments!
+        while not buf.init_segment:
+            try:
+                await asyncio.wait_for(buf._init_event.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                await ws.close(code=4408)
+                return
+
+        sent_ver = buf.init_version
+        init_seg = buf.init_segment
+        gop_snap = buf.get_gop_snapshot()
+        q = buf.subscribe()
+        await ws.send_bytes(init_seg)
+        for gf in gop_snap:
+            await ws.send_bytes(gf)
+        while True:
+            try:
+                frag_ver, frag = await asyncio.wait_for(q.get(), timeout=20.0)
+                if frag_ver != sent_ver and buf.init_segment:
+                    # Worker restarted and produced a new init segment — resend cleanly before fragments!
+                    await ws.send_bytes(buf.init_segment)
+                    sent_ver = buf.init_version
+                await ws.send_bytes(frag)
+            except asyncio.TimeoutError:
+                continue
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        if q is not None:
+            buf.unsubscribe(q)
+
+
+# ---- Real-time Telemetry WebSocket ----
+@app.websocket("/ws/telemetry")
+async def ws_telemetry(ws: WebSocket):
+    if not _is_allowed_ws_origin(ws):
+        await ws.close(code=4403)
+        return
+    await ws.accept()
+    state.ws_clients.add(ws)
+    try:
+        await ws.send_text(json.dumps(state.build_state_payload(), ensure_ascii=False))
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+                mtype = msg.get("type")
+                if mtype == "ping":
+                    await ws.send_text(json.dumps({"type": "pong", "server_utc": utc_now_iso()}))
+                elif mtype == "client_lag":
+                    cid = msg.get("channel_id")
+                    lag = min(300.0, max(0.0, float(msg.get("buffer_lag_s", 0.0))))
+                    if cid in state.tiles:
+                        t = state.tiles[cid]
+                        t.latency.client_buffer_lag_s = round(lag, 2)
+                        if t.latency.upstream_lag_s is not None:
+                            tot = round(t.latency.upstream_lag_s + t.latency.client_buffer_lag_s, 2)
+                            t.latency.total_lag_s = tot
+                            t.latency.state = (
+                                "lagging" if tot >= state.settings.latency_alert_s else ("warn" if tot >= state.settings.latency_warn_s else "live")
+                            )
+                        else:
+                            t.latency.total_lag_s = None
+                            t.latency.state = "unknown"
+            except Exception:
+                pass
+    except WebSocketDisconnect:
+        pass
+    finally:
+        state.ws_clients.discard(ws)
+
+
+# ---- Serve Built Frontend SPA (with strict path-traversal containment) ----
+if FRONTEND_DIST.exists():
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    _DIST_ROOT = FRONTEND_DIST.resolve()
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        if full_path.startswith(("api/", "internal/", "ws/")):
+            raise HTTPException(404)
+        try:
+            candidate = (FRONTEND_DIST / full_path).resolve()
+            if candidate.is_relative_to(_DIST_ROOT) and candidate.is_file():
+                return FileResponse(str(candidate))
+        except Exception:
+            pass
+        return FileResponse(str(FRONTEND_DIST / "index.html"))
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("backend.orchestrator:app", host="127.0.0.1", port=PORT, log_level="info")

@@ -1,0 +1,6 @@
+# Optional macOS Apple Silicon accelerators (auto-detected if present)
+mlx>=0.20.0
+mlx-whisper>=0.4.0
+mlx-lm>=0.20.0
+pyobjc-framework-Vision>=10.3; sys_platform == "darwin"
+pyobjc-framework-Quartz>=10.3; sys_platform == "darwin"

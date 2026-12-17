@@ -1,0 +1,167 @@
+import { create } from "zustand";
+import type { JudgmentItem, StateSnapshot, TileState, UserSettings, UtteranceItem } from "../types";
+
+interface TerminalStore {
+  snapshot: StateSnapshot | null;
+  tilesById: Record<string, TileState>;
+  visibleIds: string[];
+  speechItems: UtteranceItem[];
+  judgments: JudgmentItem[];
+  wsConnected: boolean;
+  wsHasConnectedOnce: boolean;
+  syncSignal: number;
+  highlightedId: string | null;
+  focusedId: string | null;
+  layoutLocked: boolean;
+  lockedOrder: string[];
+  unmutedIds: string[];
+  toastMsg: string | null;
+
+  applySnapshot: (snap: StateSnapshot) => void;
+  patchSettingsOptimistic: (patch: Partial<UserSettings>) => UserSettings | null;
+  setInitialFeed: (speech: UtteranceItem[], judgments: JudgmentItem[]) => void;
+  pushUtterance: (u: UtteranceItem) => void;
+  pushJudgment: (j: JudgmentItem) => void;
+  setWsConnected: (connected: boolean) => void;
+  bumpSyncSignal: () => void;
+  setHighlightedId: (cid: string | null) => void;
+  setFocusedId: (cid: string | null) => void;
+  toggleLayoutLock: () => void;
+  toggleMute: (cid: string) => void;
+  soloChannel: (cid: string) => void;
+  muteAll: () => void;
+  setToastMsg: (msg: string | null) => void;
+}
+
+function tileChanged(prev: TileState | undefined, next: TileState): boolean {
+  if (!prev) return true;
+  if (
+    prev.status !== next.status ||
+    prev.status_light !== next.status_light ||
+    prev.direction !== next.direction ||
+    prev.direction_bias !== next.direction_bias ||
+    prev.instrument !== next.instrument ||
+    prev.raw_contract !== next.raw_contract ||
+    prev.position_size !== next.position_size ||
+    prev.pinned !== next.pinned ||
+    prev.overlay_enabled !== next.overlay_enabled ||
+    prev.size_tier !== next.size_tier ||
+    prev.daily_pnl_text !== next.daily_pnl_text ||
+    prev.unrealized_pnl_text !== next.unrealized_pnl_text ||
+    prev.in_trade_while_red !== next.in_trade_while_red ||
+    prev.last_utterance !== next.last_utterance ||
+    prev.last_updated_utc !== next.last_updated_utc ||
+    prev.ad_break !== next.ad_break ||
+    prev.ingest_engine !== next.ingest_engine ||
+    prev.platform_detected !== next.platform_detected ||
+    prev.cam_kind !== next.cam_kind ||
+    prev.cam_kind_override !== next.cam_kind_override ||
+    (prev.sub_hosts?.length || 0) !== (next.sub_hosts?.length || 0) ||
+    prev.i_told_you_verified !== next.i_told_you_verified ||
+    prev.i_told_you_unverified !== next.i_told_you_unverified ||
+    prev.overlay.pts_ms !== next.overlay.pts_ms ||
+    prev.latency.total_lag_s !== next.latency.total_lag_s ||
+    prev.latency.state !== next.latency.state ||
+    prev.worker.running !== next.worker.running ||
+    prev.worker.restarts !== next.worker.restarts ||
+    prev.worker.circuit_open !== next.worker.circuit_open ||
+    prev.worker.rss_mb !== next.worker.rss_mb ||
+    prev.worker.degraded_level !== next.worker.degraded_level ||
+    prev.conflicts.length !== next.conflicts.length ||
+    prev.congruence.display_text !== next.congruence.display_text ||
+    prev.action.display_text !== next.action.display_text
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export const useTerminalStore = create<TerminalStore>((set, get) => ({
+  snapshot: null,
+  tilesById: {},
+  visibleIds: [],
+  speechItems: [],
+  judgments: [],
+  wsConnected: false,
+  wsHasConnectedOnce: false,
+  syncSignal: 0,
+  highlightedId: null,
+  focusedId: null,
+  layoutLocked: false,
+  lockedOrder: [],
+  unmutedIds: [],
+  toastMsg: null,
+
+  applySnapshot: (snap) =>
+    set((state) => {
+      const nextById: Record<string, TileState> = {};
+      const nextIds: string[] = [];
+      let mapChanged = Object.keys(state.tilesById).length !== snap.visible_tiles.length;
+
+      for (const t of snap.visible_tiles) {
+        nextIds.push(t.channel_id);
+        const prev = state.tilesById[t.channel_id];
+        if (tileChanged(prev, t)) {
+          nextById[t.channel_id] = t;
+          mapChanged = true;
+        } else {
+          nextById[t.channel_id] = prev!;
+        }
+      }
+
+      const idsChanged =
+        nextIds.length !== state.visibleIds.length ||
+        nextIds.some((id, idx) => id !== state.visibleIds[idx]);
+
+      return {
+        snapshot: snap,
+        tilesById: mapChanged ? nextById : state.tilesById,
+        visibleIds: idsChanged ? nextIds : state.visibleIds,
+      };
+    }),
+
+  patchSettingsOptimistic: (patch) => {
+    const cur = get().snapshot;
+    if (!cur) return null;
+    const merged: UserSettings = { ...cur.settings, ...patch };
+    set({ snapshot: { ...cur, settings: merged } });
+    return merged;
+  },
+
+  setInitialFeed: (speech, judgments) => set({ speechItems: speech, judgments }),
+  pushUtterance: (u) => set((s) => ({ speechItems: [u, ...s.speechItems].slice(0, 200) })),
+  pushJudgment: (j) => set((s) => ({ judgments: [j, ...s.judgments].slice(0, 200) })),
+  setWsConnected: (connected) =>
+    set((s) => ({ wsConnected: connected, wsHasConnectedOnce: s.wsHasConnectedOnce || connected })),
+  bumpSyncSignal: () => set((s) => ({ syncSignal: s.syncSignal + 1 })),
+  setHighlightedId: (cid) => set({ highlightedId: cid }),
+  setFocusedId: (cid) => set({ focusedId: cid }),
+
+  toggleLayoutLock: () =>
+    set((s) => {
+      const nextLocked = !s.layoutLocked;
+      return {
+        layoutLocked: nextLocked,
+        lockedOrder: nextLocked ? [...s.visibleIds] : s.lockedOrder,
+      };
+    }),
+
+  toggleMute: (cid) =>
+    set((s) => {
+      const exists = s.unmutedIds.includes(cid);
+      return {
+        unmutedIds: exists ? s.unmutedIds.filter((x) => x !== cid) : [...s.unmutedIds, cid],
+      };
+    }),
+
+  soloChannel: (cid) =>
+    set((s) => {
+      if (s.unmutedIds.length === 1 && s.unmutedIds[0] === cid) {
+        return { unmutedIds: [] };
+      }
+      return { unmutedIds: [cid] };
+    }),
+
+  muteAll: () => set({ unmutedIds: [] }),
+  setToastMsg: (msg) => set({ toastMsg: msg }),
+}));

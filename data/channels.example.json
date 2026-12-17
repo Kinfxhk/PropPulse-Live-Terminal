@@ -1,0 +1,23 @@
+{
+  "version": "2.5",
+  "channels": [
+    {
+      "name": "Example Futures Desk (YouTube)",
+      "url": "https://www.youtube.com/@example_futures_desk/live",
+      "platform": "youtube",
+      "subscribers": 50000,
+      "language": "en",
+      "prop_firms": ["Futures"],
+      "default_instruments": ["NQ", "ES"]
+    },
+    {
+      "name": "範例期貨交易台 (Twitch)",
+      "url": "https://www.twitch.tv/example_trader_live",
+      "platform": "twitch",
+      "subscribers": 25000,
+      "language": "zh",
+      "prop_firms": ["Futures"],
+      "default_instruments": ["NQ", "GC"]
+    }
+  ]
+}

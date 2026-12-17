@@ -1,0 +1,511 @@
+"""
+Isolated Per-Stream Worker Supervisor (Phase-1 Hardened):
+- Hard cap <= 12 simultaneous OS Process Groups (enforced inside `_spawn_locked` too!)
+- Fixed `CancelledError + finally` RSS twin-worker spawn race (per-proc identity token + await reader cancel)
+- 1 MB `StreamReader` readline limit + kills old proc before respawn (zero orphan leaks!)
+- Always `await proc.wait()` (zero POSIX `<defunct>` zombies!)
+- Win32 Job Object (`KILL_ON_JOB_CLOSE`) on Windows + `PYTHONUTF8=1` & `OMP/OPENBLAS/MKL_NUM_THREADS=1`
+- Config delivered securely over stdin (never exposes URLs/cookies on `ps aux` CLI!)
+- Case-insensitive `_read_stderr` capturing real Python `RuntimeError` / `ModuleNotFoundError` / `MemoryError`
+- Per-slot `stdin_lock` preventing concurrent `stdin.drain()` races
+- Telemetry stall watchdog (>28s dead silence -> recycle) + RAM Guard hysteresis (15s dwell) + true Stage-3 `watch_only`
+- `reset_baselines(cid)` on host handoff & `update_size_tier(cid, tier)` on Bento promotion
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+import psutil
+
+from backend.platform_hw import (
+    WindowsKillJob,
+    probe_system_memory,
+    spawn_isolated_popen_kwargs,
+    terminate_process_tree,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKER_SCRIPT = ROOT / "backend" / "stream_worker.py"
+
+MAX_HARD_SLOTS = 12
+WORKER_SOFT_RSS_MB = 600.0
+WORKER_HARD_RSS_MB = 950.0  # Realistic private tree ceiling (prevents healthy 720p recycle storm)
+STALL_TIMEOUT_S = 28.0
+
+
+@dataclass
+class ManagedSlot:
+    channel_id: str
+    stream_url: str
+    platform: str
+    size_tier: str
+    language: str
+    is_replay_test: bool = False
+    cookies_from_browser: str | None = None
+    webcam_roi: list[float] | None = None
+    dom_roi: list[float] | None = None
+    proc: asyncio.subprocess.Process | None = None
+    reader_task: asyncio.Task | None = None
+    stderr_task: asyncio.Task | None = None
+    stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    restarts: int = 0
+    recent_crash_times: list[float] = field(default_factory=list)
+    circuit_open: bool = False
+    stopping: bool = False
+    rss_mb: float = 0.0
+    degraded_level: int = 0
+    last_error: str | None = None
+    last_telemetry_ts: float = 0.0
+
+
+class StreamSupervisor:
+    def __init__(
+        self,
+        orchestrator_port: int,
+        on_worker_event: Callable[[str, dict[str, Any]], Awaitable[None]],
+        get_ram_cap_gb: Callable[[], int],
+        get_analysis_mode: Callable[[], str],
+        internal_secret: str = "",
+    ):
+        self.orchestrator_port = orchestrator_port
+        self.on_worker_event = on_worker_event
+        self.get_ram_cap_gb = get_ram_cap_gb
+        self.get_analysis_mode = get_analysis_mode
+        self.internal_secret = internal_secret
+        self.slots: dict[str, ManagedSlot] = {}
+        self._lock = asyncio.Lock()
+        self._watchdog_task: asyncio.Task | None = None
+        self.global_shed_level: int = 0  # 0=normal, 1=80%, 2=90%, 3=95%
+        self._last_shed_change_ts: float = 0.0
+        self.last_memory_snapshot: dict[str, Any] = {}
+        self._win_job = WindowsKillJob()
+
+    def start_watchdog(self) -> None:
+        if self._watchdog_task is None or self._watchdog_task.done():
+            self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+
+    async def stop_all(self) -> None:
+        if self._watchdog_task and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
+            try:
+                await self._watchdog_task
+            except asyncio.CancelledError:
+                pass
+        async with self._lock:
+            slots_to_stop = list(self.slots.values())
+            self.slots.clear()
+        await asyncio.gather(*(self._terminate_slot_locked(s) for s in slots_to_stop), return_exceptions=True)
+
+    async def start_slot(
+        self,
+        channel_id: str,
+        stream_url: str,
+        platform: str,
+        size_tier: str = "compact",
+        language: str = "en",
+        is_replay_test: bool = False,
+        cookies_from_browser: str | None = None,
+        webcam_roi: list[float] | None = None,
+        dom_roi: list[float] | None = None,
+        force_restart: bool = False,
+    ) -> bool:
+        async with self._lock:
+            existing = self.slots.get(channel_id)
+            if existing and existing.proc and existing.proc.returncode is None and not force_restart:
+                if existing.stream_url == stream_url:
+                    if existing.size_tier != size_tier:
+                        existing.size_tier = size_tier
+                        fps = self._compute_target_cv_fps(size_tier, self.global_shed_level)
+                        asyncio.create_task(self.send_command(channel_id, {"cmd": "SET_CV_FPS", "cv_fps": fps, "degraded_level": self.global_shed_level}))
+                    return True
+            if existing:
+                await self._terminate_slot_locked(existing)
+
+            # Count ALL non-stopping slots (including backoff slots) so MAX_HARD_SLOTS is NEVER breached!
+            active_count = sum(1 for cid, s in self.slots.items() if cid != channel_id and not s.stopping and not s.circuit_open)
+            if active_count >= MAX_HARD_SLOTS:
+                return False
+
+            slot = ManagedSlot(
+                channel_id=channel_id,
+                stream_url=stream_url,
+                platform=platform,
+                size_tier=size_tier,
+                language=language,
+                is_replay_test=is_replay_test,
+                cookies_from_browser=cookies_from_browser,
+                webcam_roi=webcam_roi,
+                dom_roi=dom_roi,
+            )
+            self.slots[channel_id] = slot
+            return await self._spawn_locked(slot)
+
+    async def stop_slot(self, channel_id: str) -> None:
+        async with self._lock:
+            slot = self.slots.pop(channel_id, None)
+        if slot:
+            await self._terminate_slot_locked(slot)
+
+    async def send_command(self, channel_id: str, cmd: dict[str, Any]) -> bool:
+        slot = self.slots.get(channel_id)
+        if not slot or not slot.proc or slot.proc.returncode is not None or not slot.proc.stdin:
+            return False
+        async with slot.stdin_lock:
+            if not slot.proc or slot.proc.returncode is not None or not slot.proc.stdin:
+                return False
+            try:
+                payload = (json.dumps(cmd, ensure_ascii=False) + "\n").encode("utf-8")
+                slot.proc.stdin.write(payload)
+                await slot.proc.stdin.drain()
+                return True
+            except Exception:
+                return False
+
+    async def resync_live_edge(self, channel_id: str) -> bool:
+        return await self.send_command(channel_id, {"cmd": "RESYNC_LIVE_EDGE"})
+
+    async def reset_baselines(self, channel_id: str) -> bool:
+        return await self.send_command(channel_id, {"cmd": "RESET_BASELINES"})
+
+    async def update_roi(self, channel_id: str, webcam_roi: list[float] | None, dom_roi: list[float] | None) -> bool:
+        slot = self.slots.get(channel_id)
+        if slot:
+            slot.webcam_roi = webcam_roi
+            slot.dom_roi = dom_roi
+        return await self.send_command(channel_id, {"cmd": "SET_ROI", "webcam_roi": webcam_roi, "dom_roi": dom_roi})
+
+    async def set_cam_kind(self, channel_id: str, cam_kind: str | None) -> bool:
+        return await self.send_command(channel_id, {"cmd": "SET_CAM_KIND", "cam_kind": cam_kind or "auto"})
+
+    async def broadcast_analysis_mode(self, mode: str) -> None:
+        for cid, slot in list(self.slots.items()):
+            eff_mode = "watch_only" if self.global_shed_level >= 3 else mode
+            fps = self._compute_target_cv_fps(slot.size_tier, self.global_shed_level)
+            await self.send_command(cid, {"cmd": "SET_ANALYSIS_MODE", "analysis_mode": eff_mode, "cv_fps": fps})
+
+    async def reset_circuit_and_restart(self, channel_id: str) -> bool:
+        slot = self.slots.get(channel_id)
+        if not slot:
+            return False
+        slot.circuit_open = False
+        slot.recent_crash_times.clear()
+        slot.restarts = 0
+        slot.last_error = None
+        return await self.start_slot(
+            channel_id=slot.channel_id,
+            stream_url=slot.stream_url,
+            platform=slot.platform,
+            size_tier=slot.size_tier,
+            language=slot.language,
+            is_replay_test=slot.is_replay_test,
+            cookies_from_browser=slot.cookies_from_browser,
+            webcam_roi=slot.webcam_roi,
+            dom_roi=slot.dom_roi,
+            force_restart=True,
+        )
+
+    def _compute_target_cv_fps(self, size_tier: str, shed_level: int) -> float:
+        mode = self.get_analysis_mode()
+        if mode in ("audio_ocr", "watch_only") or shed_level >= 3:
+            return 0.0
+        if shed_level == 2:
+            return 3.0 if size_tier == "hero" else 0.0
+        if shed_level == 1:
+            return 4.0 if size_tier == "hero" else 2.0
+        ram_cap = self.get_ram_cap_gb()
+        if ram_cap >= 24:
+            return 8.0 if size_tier == "hero" else (5.0 if size_tier == "medium" else 4.0)
+        return 6.0 if size_tier == "hero" else (4.0 if size_tier == "medium" else 3.0)
+
+    async def _spawn_locked(self, slot: ManagedSlot) -> bool:
+        # Secondary hard-cap enforcement inside _spawn_locked (closes backoff race!)
+        running_other = sum(1 for cid, s in self.slots.items() if cid != slot.channel_id and s.proc and s.proc.returncode is None)
+        if running_other >= MAX_HARD_SLOTS:
+            return False
+
+        eff_mode = "watch_only" if self.global_shed_level >= 3 else self.get_analysis_mode()
+        cfg = {
+            "channel_id": slot.channel_id,
+            "stream_url": slot.stream_url,
+            "platform": slot.platform,
+            "size_tier": slot.size_tier,
+            "language": slot.language,
+            "is_replay_test": slot.is_replay_test,
+            "cookies_from_browser": slot.cookies_from_browser,
+            "webcam_roi": slot.webcam_roi,
+            "dom_roi": slot.dom_roi,
+            "cv_fps": self._compute_target_cv_fps(slot.size_tier, self.global_shed_level),
+            "analysis_mode": eff_mode,
+            "orchestrator_url": f"http://127.0.0.1:{self.orchestrator_port}",
+        }
+        kwargs = spawn_isolated_popen_kwargs()
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["OMP_NUM_THREADS"] = "1"
+        env["OPENBLAS_NUM_THREADS"] = "1"
+        env["MKL_NUM_THREADS"] = "1"
+        if self.internal_secret:
+            env["PROPPULSE_INTERNAL_SECRET"] = self.internal_secret
+
+        slot.stopping = False
+        # Pass config securely over stdin (`--config-stdin`) so URLs/cookies NEVER appear in `ps aux`!
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-u",
+            str(WORKER_SCRIPT),
+            "--config-stdin",
+            cwd=str(ROOT),
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=1024 * 1024,  # 1 MB readline cap prevents 64KB ValueError crashes!
+            **kwargs,
+        )
+        slot.proc = proc
+        if proc.pid:
+            self._win_job.assign_pid(proc.pid)
+        if proc.stdin:
+            proc.stdin.write((json.dumps(cfg, ensure_ascii=False) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+
+        slot.last_telemetry_ts = time.monotonic()
+        slot.reader_task = asyncio.create_task(self._read_stdout(slot, proc))
+        slot.stderr_task = asyncio.create_task(self._read_stderr(slot, proc))
+        return True
+
+    async def _terminate_slot_locked(self, slot: ManagedSlot) -> None:
+        slot.stopping = True
+        proc = slot.proc
+        slot.proc = None  # Disassociate BEFORE cancelling readers so cancelled finally NEVER respawns twin worker!
+        tasks_to_await: list[asyncio.Task] = []
+        for t in (slot.reader_task, slot.stderr_task):
+            if t and not t.done():
+                t.cancel()
+                tasks_to_await.append(t)
+        slot.reader_task = None
+        slot.stderr_task = None
+
+        if proc:
+            try:
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.write(b'{"cmd":"SHUTDOWN"}\n')
+                    await proc.stdin.drain()
+            except Exception:
+                pass
+            if proc.returncode is None and proc.pid:
+                await asyncio.to_thread(terminate_process_tree, proc.pid, 2.5)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+            except Exception:
+                pass
+
+        for t in tasks_to_await:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def _read_stdout(self, slot: ManagedSlot, proc: asyncio.subprocess.Process) -> None:
+        if not proc or not proc.stdout:
+            return
+        cancelled = False
+        try:
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if not text or not text.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(text)
+                except Exception:
+                    continue
+                slot.last_telemetry_ts = time.monotonic()
+                await self.on_worker_event(slot.channel_id, ev)
+        except asyncio.CancelledError:
+            cancelled = True
+            return
+        except Exception as exc:
+            slot.last_error = f"stdout_err: {exc}"
+        finally:
+            # CRITICAL FIX (M-351): NEVER trigger exit/respawn if cancelled or proc was already replaced!
+            if not cancelled and slot.proc is proc and not slot.stopping:
+                await self._handle_worker_exit(slot, proc)
+
+    async def _read_stderr(self, slot: ManagedSlot, proc: asyncio.subprocess.Process) -> None:
+        if not proc or not proc.stderr:
+            return
+        try:
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    break
+                msg = line.decode("utf-8", errors="replace").strip()
+                msg_lc = msg.lower()
+                # Case-insensitive so RuntimeError / ModuleNotFoundError / ValueError / MemoryError are captured!
+                if msg and ("error" in msg_lc or "exception" in msg_lc or "failed" in msg_lc):
+                    slot.last_error = msg[-220:]
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    async def _handle_worker_exit(self, slot: ManagedSlot, proc: asyncio.subprocess.Process) -> None:
+        # Ensure exited/broken process tree is fully killed & reaped before deciding on respawn!
+        if proc.returncode is None and proc.pid:
+            await asyncio.to_thread(terminate_process_tree, proc.pid, 2.0)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.5)
+        except Exception:
+            pass
+
+        if slot.stopping or slot.proc is not proc or self.slots.get(slot.channel_id) is not slot:
+            return
+
+        now = time.monotonic()
+        slot.recent_crash_times = [t for t in slot.recent_crash_times if now - t < 90.0]
+        slot.recent_crash_times.append(now)
+        slot.restarts += 1
+
+        if len(slot.recent_crash_times) >= 3:
+            slot.circuit_open = True
+            slot.last_error = slot.last_error or "連續異常崩潰 3 次，已觸發隔離斷路器（其他頻道不受影響）"
+            await self.on_worker_event(
+                slot.channel_id,
+                {"type": "worker_status", "running": False, "circuit_open": True, "restarts": slot.restarts, "error": slot.last_error},
+            )
+            return
+
+        # Jittered exponential backoff prevents 12-worker reconnect thundering herd
+        base_backoff = min(15.0, 2.0 * (2 ** (len(slot.recent_crash_times) - 1)))
+        backoff = round(base_backoff * random.uniform(0.8, 1.25), 2)
+        await self.on_worker_event(
+            slot.channel_id,
+            {"type": "worker_status", "running": False, "circuit_open": False, "restarts": slot.restarts, "error": f"Worker 重啟中 ({backoff:.1f}s)..."},
+        )
+        await asyncio.sleep(backoff)
+        async with self._lock:
+            if not slot.stopping and self.slots.get(slot.channel_id) is slot and not slot.circuit_open and slot.proc is proc:
+                await self._spawn_locked(slot)
+
+    async def _watchdog_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(3.0)
+                snap = await asyncio.to_thread(probe_system_memory)
+                ram_cap = self.get_ram_cap_gb()
+                app_gb = snap.app_tree_gb
+                ratio = app_gb / max(1.0, float(ram_cap))
+
+                # Hysteresis bands (prevents 3s oscillation on 16GB laptops!)
+                cur_shed = self.global_shed_level
+                if ratio >= 0.95 or snap.reclaimable_gb < 1.5 or snap.swap_percent >= 88.0:
+                    cand_shed = 3
+                elif ratio >= 0.90 or snap.reclaimable_gb < 2.2:
+                    cand_shed = 2
+                elif ratio >= 0.80 or snap.reclaimable_gb < 3.0:
+                    cand_shed = 1
+                else:
+                    # Require lower exit thresholds to step down cleanly
+                    if cur_shed >= 1 and (ratio > 0.72 or snap.reclaimable_gb < 3.6):
+                        cand_shed = cur_shed
+                    else:
+                        cand_shed = 0
+
+                now_m = time.monotonic()
+                if cand_shed > cur_shed:
+                    new_shed = cand_shed  # Step UP immediately for RAM safety
+                    self._last_shed_change_ts = now_m
+                elif cand_shed < cur_shed and (now_m - self._last_shed_change_ts) >= 15.0:
+                    new_shed = cand_shed  # Step DOWN only after 15s stable dwell
+                    self._last_shed_change_ts = now_m
+                else:
+                    new_shed = cur_shed
+
+                self.last_memory_snapshot = {
+                    "total_gb": snap.total_gb,
+                    "reclaimable_gb": snap.reclaimable_gb,
+                    "app_tree_gb": snap.app_tree_gb,
+                    "ram_cap_gb": ram_cap,
+                    "cap_ratio_pct": round(ratio * 100.0, 1),
+                    "swap_percent": snap.swap_percent,
+                    "shed_level": new_shed,
+                    "probe_method": snap.probe_method,
+                }
+
+                shed_changed = new_shed != self.global_shed_level
+                self.global_shed_level = new_shed
+
+                for cid, slot in list(self.slots.items()):
+                    proc = slot.proc
+                    if not proc or proc.returncode is not None or not proc.pid:
+                        slot.rss_mb = 0.0
+                        continue
+                    rss_mb = await asyncio.to_thread(self._tree_rss_mb, proc.pid)
+                    slot.rss_mb = round(rss_mb, 1)
+                    slot.degraded_level = new_shed
+
+                    # Telemetry stall watchdog (catches frozen FFmpeg TCP sockets!)
+                    stalled = (now_m - slot.last_telemetry_ts) > STALL_TIMEOUT_S
+
+                    if rss_mb > WORKER_HARD_RSS_MB or stalled:
+                        reason = (
+                            f"單台記憶體超標 ({rss_mb:.0f} MB > {WORKER_HARD_RSS_MB:.0f} MB)，隔離熱重啟"
+                            if rss_mb > WORKER_HARD_RSS_MB
+                            else f"單台超過 {int(STALL_TIMEOUT_S)}s 無遙測回應，自動重啟"
+                        )
+                        async with self._lock:
+                            # CRITICAL: Re-validate slot still exists and wasn't stopped while awaiting!
+                            if self.slots.get(cid) is not slot or slot.stopping or slot.proc is not proc:
+                                continue
+                            slot.last_error = reason
+                            await self._terminate_slot_locked(slot)
+                            slot.restarts += 1
+                            await self._spawn_locked(slot)
+                        continue
+                    elif rss_mb > WORKER_SOFT_RSS_MB:
+                        await self.send_command(cid, {"cmd": "GC_TRIM"})
+
+                    if shed_changed:
+                        if new_shed >= 3:
+                            await self.send_command(cid, {"cmd": "SET_ANALYSIS_MODE", "analysis_mode": "watch_only", "cv_fps": 0.0})
+                        else:
+                            await self.send_command(
+                                cid,
+                                {
+                                    "cmd": "SET_ANALYSIS_MODE",
+                                    "analysis_mode": self.get_analysis_mode(),
+                                    "cv_fps": self._compute_target_cv_fps(slot.size_tier, new_shed),
+                                    "degraded_level": new_shed,
+                                },
+                            )
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                await asyncio.sleep(2.0)
+
+    @staticmethod
+    def _tree_rss_mb(pid: int) -> float:
+        try:
+            from backend.platform_hw import _proc_private_bytes
+            p = psutil.Process(pid)
+            total = _proc_private_bytes(p)
+            for c in p.children(recursive=True):
+                try:
+                    total += _proc_private_bytes(c)
+                except Exception:
+                    pass
+            return total / (1024 * 1024)
+        except Exception:
+            return 0.0

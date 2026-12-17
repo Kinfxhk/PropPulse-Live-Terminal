@@ -1,0 +1,28 @@
+# Runtime, User State & Private Local Data
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.bak.*
+data/user_settings.json
+data/source_*.md
+demo_output/
+docs/audit/
+docs/ARCHITECTURE_BLUEPRINT.md
+models/
+
+# Local private recording & catalog scraping helpers (contain third-party channel handles/clips)
+scripts/record_*.py
+scripts/build_catalog.py
+
+# Python & Node Environments
+.venv/
+__pycache__/
+*.pyc
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# OS & Logs
+.DS_Store
+Thumbs.db
+*.log

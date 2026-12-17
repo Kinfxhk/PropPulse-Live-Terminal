@@ -1,0 +1,826 @@
+#!/usr/bin/env python3
+"""
+Unit & contract regression tests for PropPulse Live Terminal (Phase-1 Hardened):
+- 50-trader / 33-channel catalog, collision-free host attribution, London TZ & CME holidays
+- Prop Firm multi-asset instrument normalizer (including inverse FX separation 6J vs USDJPY, 6C vs USDCAD)
+- Multilingual NLP (negation, conditional, past-tense, Chinese, money `$`, lot vs points, DLL, atomic FLIP, SIM)
+- Screen OCR field parser (Balance/QTY/$50K exclusion, $-450, POS: 0, TopstepX, SIM101, anti-marquee)
+- Face adapter forehead-None guard & Action detector webcam-DOM overlap exclusion
+- Strict `！` No-Guessing / Conflict Protocol, consensus dedup & SIM/circuit_open exclusion
+- Persistent SQLite store, host handoff, clear_pnl, scoped reset, pnl_scope isolation & >200 trade aggregation
+- 64-bit-safe ChannelFMP4Buffer & orchestrator internal auth / path-traversal guards
+"""
+from __future__ import annotations
+
+import struct
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from backend.action_order_detector import ActionOrderDetector
+from backend.discovery import CME_HOLIDAYS, compute_schedule_alignment, load_catalog, resolve_active_host
+from backend.face_live_adapter import GazeClusterCalibrator, _measure_cheek_a_star, classify_cam_kind
+from backend.fusion_engine import FusionEngine, InstrumentNormalizer
+from backend.models_schema import SubHostState, TileState, UNCERTAIN_MARK, UserSettings
+from backend.orchestrator import AppState, ChannelFMP4Buffer, _validate_media_source_path, app
+from backend.platform_hw import hardware_profile
+from backend.prediction_oracle import PredictionOracle, grade_prediction_move
+from backend.screen_ocr import (
+    CrossPlatformScreenOCR,
+    OCRTemporalDebouncer,
+    POS_PATTERNS,
+    TICKER_PATTERN,
+    detect_platform_layout,
+    parse_multi_host_banner,
+)
+from backend.storage import LocalStore
+from backend.vad_audio import SileroAudioSegmenter, detect_fill_chime
+
+
+class TestPropPulseCore(unittest.TestCase):
+    def test_empty_default_catalog_and_schedule_alignment(self):
+        # Default open-source catalog ships intentionally EMPTY (zero hardcoded streamer links!)
+        cat = load_catalog()
+        self.assertEqual(cat["channels"], [])
+        self.assertEqual(cat["traders"], [])
+
+        # Verify schedule alignment, collision-free host attribution, DST timezone, & CME holiday guard with fixture data
+        fixture_traders = {
+            "t_joey": {
+                "id": "t_joey",
+                "name": "Joey",
+                "title_match_keywords": ["Joey", "Midday Markets"],
+                "schedules": [{"days": [0, 1, 2, 3, 4], "start": "09:00", "end": "12:00", "tz": "America/New_York", "show": "Morning Desk"}],
+            },
+            "t_london": {
+                "id": "t_london",
+                "name": "London Host",
+                "title_match_keywords": ["London Open"],
+                "schedules": [{"days": [0, 1, 2, 3, 4], "start": "08:00", "end": "10:00", "tz": "Europe/London", "show": "London Open"}],
+            },
+        }
+        fixture_ch = {
+            "id": "ch_shared_desk",
+            "name": "Shared Futures Desk",
+            "display_name": "Shared Futures Desk",
+            "is_shared_network": True,
+            "is_official": True,
+            "host_trader_ids": ["t_joey", "t_london"],
+        }
+
+        sched = compute_schedule_alignment(fixture_ch, fixture_traders, target_tz_name="Asia/Hong_Kong")
+        self.assertIsNotNone(sched["next_scheduled"])
+
+        # Title match attribution on shared network
+        host = resolve_active_host(fixture_ch, "Midday Markets with Joey LIVE", sched, fixture_traders)
+        self.assertEqual(host["trader_name"], "Joey")
+        self.assertEqual(host["attribution_source"], "title_match")
+
+        # Collision-free keyword check: generic "NASDAQ" title must NOT misattribute to a random host!
+        host_generic = resolve_active_host(fixture_ch, "Live NASDAQ Futures Session", {"active_scheduled_hosts": []}, fixture_traders)
+        self.assertIsNone(host_generic["trader_id"])
+        self.assertEqual(host_generic["attribution_source"], "network_default")
+
+        # CME Christmas holiday (2026-12-25) MUST be skipped cleanly
+        self.assertIn(datetime(2026, 12, 25).date(), CME_HOLIDAYS)
+        xmas_morning = datetime(2026, 12, 25, 13, 0, tzinfo=timezone.utc)
+        sched_xmas = compute_schedule_alignment(fixture_ch, fixture_traders, now_utc=xmas_morning)
+        self.assertEqual(sched_xmas["scheduled_hosts_now"], [])
+        if sched_xmas["next_scheduled"]:
+            self.assertNotEqual(sched_xmas["next_scheduled"]["start_utc"][:10], "2026-12-25")
+
+    def test_instrument_normalizer_all_propfirm_classes_and_fx_inverse(self):
+        norm = InstrumentNormalizer()
+        cases = [
+            ("Watching MNQH26 sweep on Nasdaq", "NQ"),
+            ("Looking for US100 longs", "NQ"),
+            ("Scalping MES1! right now", "ES"),
+            ("Gold XAUUSD breaking out", "GC"),
+            ("Crude oil WTI CLH26", "CL"),
+            ("EURUSD 6E bounce", "6E"),
+            ("Bitcoin MBT futures long", "BTC"),
+            ("US30 Dow YM short", "YM"),
+            ("Russell M2K breakout", "RTY"),
+            # Inverse FX separation (P0 direction-inversion fix!)
+            ("Going long USDJPY 155.20", "USDJPY"),
+            ("Long 6J yen futures", "6J"),
+            ("Short USDCAD on oil rally", "USDCAD"),
+            ("Short 6C Canadian dollar futures", "6C"),
+        ]
+        for text, expected in cases:
+            canon, _raw, _all = norm.detect_from_text(text)
+            self.assertEqual(canon, expected, f"Failed for: {text}")
+
+        # Removed noisy aliases must NOT trigger false instruments
+        for noisy in ("Profit target met today!", "That was a nasty candle", "I lost a pound"):
+            canon, _, _ = norm.detect_from_text(noisy, is_speech=True, language="en")
+            self.assertIsNone(canon, f"Noisy text falsely matched {canon}: {noisy}")
+
+    def test_nlp_negation_conditional_past_chinese_money_and_flip(self):
+        fe = FusionEngine()
+        # Negation / conditional / past-tense / third-party must NOT open live positions!
+        for txt in (
+            "I would never short NQ here",
+            "Don't buy ES right now",
+            "If NQ breaks 21500 I'll go long",
+            "Yesterday I went long 5 NQ and made $1000",
+            "My buddy went short 3 ES",
+        ):
+            p = fe.parse_utterance(txt, language="en")
+            self.assertFalse(p["long_entry"], f"False long_entry on: {txt}")
+            self.assertFalse(p["short_entry"], f"False short_entry on: {txt}")
+
+        # Chinese / Cantonese live entry without ASCII \b failure
+        p_zh = fe.parse_utterance("我進場做多 2 口那指", language="zh")
+        self.assertTrue(p_zh["long_entry"])
+        self.assertEqual(p_zh["instrument"], "NQ")
+        self.assertEqual(p_zh["size_str"], "2 口")
+
+        # Strict `$` requirement on money + account size exclusion + rejecting `points` as lot size
+        p_pts = fe.parse_utterance("I'm long 2 NQ, target is 25 points on my $50K account", language="en")
+        self.assertTrue(p_pts["long_entry"])
+        self.assertIn("2", p_pts["size_str"] or "")
+        self.assertNotIn("25", p_pts["size_str"] or "")
+        self.assertIsNone(p_pts["money_val"])
+
+        p_up_pts = fe.parse_utterance("Up 500 points on Nasdaq", language="en")
+        self.assertIsNone(p_up_pts["money_val"])
+
+        p_dll = fe.parse_utterance("Hit daily loss limit, I'm done for the day", language="en")
+        self.assertTrue(p_dll["day_red_claim"])
+
+        # Atomic FLIP transition on stop-out + reversal
+        settings = UserSettings()
+        t = TileState(channel_id="c_flip", channel_name="F", active_host_name="F", is_live=True, source_kind="live", status="IN_TRADE", status_light="green", instrument="NQ", direction="LONG")
+        tr = fe.apply_multimodal_update(
+            t,
+            settings,
+            speech_text="Stopped out on long, flipping short 2 NQ now",
+            face_info={"face_detected": True, "calibrated": True},
+        )
+        self.assertEqual(tr["event"], "FLIP")
+        self.assertEqual(tr["direction"], "SHORT")
+        self.assertEqual(t.direction, "SHORT")
+        self.assertEqual(t.status, "IN_TRADE")
+
+    def test_ocr_parse_text_fields_hardened(self):
+        # Excludes Balance/$50K/QTY preset; parses Day P&L $-1,250.00 + Open P&L +$320 + SIM101
+        ocr_inst = CrossPlatformScreenOCR()
+        parsed = ocr_inst.parse_text_fields(
+            t_top="MNQH26 1m SIM101 Balance: $50,420",
+            t_dom="QTY: 5 Day P&L: $-1,250.00 Open P&L: +$320.50 Short 4 /MYM",
+        )
+        # DOM active order ticket ticker (/MYM) takes priority over top strip!
+        self.assertEqual(parsed["ticker"], "MYM")
+        self.assertEqual(parsed["screen_direction"], "SHORT")
+        self.assertEqual(parsed["screen_position"], "-4")
+        self.assertEqual(parsed["day_pnl_usd"], -1250.0)
+        self.assertEqual(parsed["unrealized_pnl_text"], "+$320.50")
+        self.assertTrue(parsed["is_sim_or_replay"])
+        self.assertEqual(parsed["account_type"], "sim")
+
+        # Explicit POS: 0 -> FLAT (and top ticker MNQH26 is used when DOM has no ticker)
+        parsed_flat = ocr_inst.parse_text_fields(t_top="MNQH26", t_dom="POS: 0 QTY: 2")
+        self.assertEqual(parsed_flat["ticker"], "MNQH26")
+        self.assertEqual(parsed_flat["screen_direction"], "FLAT")
+        self.assertEqual(parsed_flat["screen_position"], "FLAT")
+
+    def test_face_and_action_safety_guards(self):
+        import numpy as np
+
+        # Forehead None / tiny image MUST return None (never +140a* false blush!)
+        dummy = np.zeros((10, 10, 3), dtype=np.uint8)
+        self.assertIsNone(_measure_cheek_a_star(dummy, np.zeros((468, 2), dtype=np.float32)))
+
+        # Action detector MUST ignore motion inside webcam_roi overlapping dom_roi!
+        det = ActionOrderDetector()
+        try:
+            f1 = np.zeros((270, 480, 3), dtype=np.uint8)
+            f2 = f1.copy()
+            f2[20:90, 20:100] = 255  # Motion exclusively inside webcam area (0.0..0.3, 0.0..0.4)
+            det.process_frame(f1, 1.0, [0.0, 0.0, 0.3, 0.4], [0.0, 0.0, 0.5, 0.5], {}, degraded_level=2)
+            res = det.process_frame(f2, 1.2, [0.0, 0.0, 0.3, 0.4], [0.0, 0.0, 0.5, 0.5], {}, degraded_level=2)
+            self.assertNotEqual(res["state"], "ORDER_CLICK")
+            self.assertFalse(res["cursor_in_dom"])
+        finally:
+            det.close()
+
+    def test_strict_conflict_protocol_never_guesses(self):
+        fe = FusionEngine()
+        settings = UserSettings()
+
+        # 1. Verbal says flat, OCR shows +3 LONG => MUST emit `！`
+        t = TileState(channel_id="c_conf", channel_name="A", active_host_name="A", subscribers=100000, is_live=True)
+        fe.apply_multimodal_update(
+            t, settings,
+            speech_text="I am flat, not in yet on ES.",
+            ocr_info={"ticker": "ESH26", "screen_position": "+3", "screen_direction": "LONG", "pnl_text": "-$500", "pnl_usd": -500},
+            face_info={"face_detected": True, "calibrated": True, "blinks_last_5s": 5},
+        )
+        self.assertEqual(t.status, "UNCERTAIN")
+        self.assertEqual(t.status_light, "conflict")
+        self.assertEqual(t.direction, UNCERTAIN_MARK)
+        self.assertEqual(t.position_size, UNCERTAIN_MARK)
+        self.assertTrue(len(t.conflicts) >= 1)
+
+        # 1b. Subsequent silent CV frame MUST NOT wipe out active verbal-vs-screen `！` conflict!
+        fe.apply_multimodal_update(
+            t, settings,
+            speech_text=None,
+            ocr_info={"ticker": "ESH26", "screen_position": "+3", "screen_direction": "LONG", "pnl_text": "-$500", "pnl_usd": -500},
+            face_info={"face_detected": True, "calibrated": True, "blinks_last_5s": 5},
+        )
+        self.assertEqual(t.status, "UNCERTAIN")
+        self.assertEqual(t.status_light, "conflict")
+        self.assertEqual(t.direction, UNCERTAIN_MARK)
+
+        # 2. Simultaneous bullish & bearish speech => `！`
+        t2 = TileState(channel_id="c_amb", channel_name="B", active_host_name="B", subscribers=50000, is_live=True)
+        fe.apply_multimodal_update(
+            t2, settings,
+            speech_text="NQ looks bullish looking for longs, actually bearish looking for shorts.",
+            face_info={"face_detected": False, "calibrated": False},
+        )
+        self.assertEqual(t2.direction, UNCERTAIN_MARK)
+        self.assertEqual(t2.congruence.level, UNCERTAIN_MARK)
+        self.assertIsNone(t2.congruence.score)
+
+        # 3. Uncalibrated face MUST emit `！` congruence instead of fake score
+        t3 = TileState(channel_id="c_uncal", channel_name="C", active_host_name="C", subscribers=50000, is_live=True)
+        fe.apply_multimodal_update(
+            t3, settings,
+            speech_text="I'm in long 2 NQ contracts",
+            face_info={"face_detected": True, "calibrated": False},
+        )
+        self.assertEqual(t3.status_light, "green")
+        self.assertEqual(t3.congruence.level, UNCERTAIN_MARK)
+        self.assertIsNone(t3.congruence.score)
+
+        # 4. Generic close with unknown PnL => transition outcome MUST be `！`
+        tr_close = fe.apply_multimodal_update(
+            t3, settings,
+            speech_text="Flattened out of the trade.",
+            face_info={"face_detected": True, "calibrated": True},
+        )
+        self.assertEqual(tr_close["event"], "CLOSE")
+        self.assertEqual(tr_close["outcome"], UNCERTAIN_MARK)
+
+    def test_consensus_bar_separates_conflicts_dedups_and_excludes_sim(self):
+        fe = FusionEngine()
+        settings = UserSettings(consensus_mode="equal")
+
+        t_bull = TileState(channel_id="b1", channel_name="B1", active_host_name="B1", active_host_id="tr_b1", subscribers=100000, is_live=True, source_kind="live", status="IN_TRADE", status_light="green", instrument="NQ", direction="LONG", position_size="+2")
+        # Duplicate mirror of SAME canonical trader tr_b1 MUST be deduplicated to 1 vote!
+        t_bull_dup = TileState(channel_id="b1_kick", channel_name="B1 Kick", active_host_name="B1", active_host_id="tr_b1", subscribers=10000, is_live=True, source_kind="live", status="IN_TRADE", status_light="green", instrument="NQ", direction="LONG", position_size="+2")
+        # SIM account MUST be excluded from real live consensus!
+        t_sim = TileState(channel_id="sim1", channel_name="Sim", active_host_name="Sim", subscribers=50000, is_live=True, source_kind="live", is_sim_or_replay=True, status="IN_TRADE", status_light="green", instrument="NQ", direction="LONG", position_size="+5")
+        t_bear = TileState(channel_id="s1", channel_name="S1", active_host_name="S1", subscribers=100000, is_live=True, source_kind="live", status="IN_TRADE", status_light="green", instrument="NQ", direction="SHORT", position_size="-1")
+        t_conf = TileState(channel_id="u1", channel_name="U1", active_host_name="U1", subscribers=200000, is_live=True, source_kind="live", status="UNCERTAIN", status_light="conflict", instrument="NQ", direction="！", position_size="！")
+
+        cons = fe.compute_top_consensus([t_bull, t_bull_dup, t_sim, t_bear, t_conf], settings)
+        nq = [i for i in cons["instruments"] if i["instrument"] == "NQ"][0]
+        self.assertEqual(nq["bull_count"], 1)
+        self.assertEqual(nq["bear_count"], 1)
+        self.assertEqual(nq["uncertain_count"], 1)
+        self.assertEqual(nq["verdict"], UNCERTAIN_MARK)
+
+    def test_session_scorecard_excludes_uncertain_day_pnl_and_supports_scoped_reset(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = LocalStore(db_path=Path(td) / "test.db", settings_path=Path(td) / "settings.json")
+            try:
+                t1 = store.open_observed_trade("ch1", "RIPS", "NQ", "LONG", "+2", source_kind="live")
+                store.close_open_trade_for_channel("ch1", "WIN", 600.0, instrument="NQ", trader_name="RIPS", pnl_scope="trade")
+                # Day-scoped PnL MUST NOT double-add into observed_pnl_usd!
+                store.open_observed_trade("ch1", "RIPS", "NQ", "SHORT", "-1", source_kind="live")
+                store.close_open_trade_for_channel("ch1", UNCERTAIN_MARK, -1200.0, instrument="NQ", trader_name="RIPS", pnl_scope="day")
+                # Synthetic trade to test scoped reset
+                store.open_observed_trade("ch_syn", "SynHost", "ES", "LONG", "+1", source_kind="synthetic")
+
+                sc = store.get_scorecard("session", source_filter="live")
+                row = sc["leaderboard"][0]
+                self.assertEqual(row["wins"], 1)
+                self.assertEqual(row["losses"], 0)
+                self.assertEqual(row["unresolved"], 1)
+                self.assertEqual(row["win_rate_pct"], 100.0)
+                self.assertEqual(row["observed_pnl_usd"], 600.0)
+                self.assertEqual(row["unresolved_ratio_pct"], 50.0)
+
+                # Test clear_pnl=True in manual resolution
+                self.assertTrue(store.resolve_trade_manually(t1["id"], "BREAKEVEN", clear_pnl=True))
+                sc_after = store.get_scorecard("session", source_filter="live")
+                self.assertEqual(sc_after["leaderboard"][0]["observed_pnl_usd"], 0.0)
+
+                # Test host handoff cleanup
+                store.open_observed_trade("ch_net", "HostA", "NQ", "LONG", "+1", source_kind="live")
+                closed_n = store.close_all_open_for_host_handoff("ch_net", "HostA")
+                self.assertEqual(closed_n, 1)
+
+                # Scoped reset of synthetic MUST NOT wipe live rows!
+                store.reset_current_session_stats(source_filter="synthetic")
+                self.assertEqual(store.get_scorecard("session", source_filter="synthetic")["total_trades_count"], 0)
+                self.assertGreater(store.get_scorecard("session", source_filter="live")["total_trades_count"], 0)
+            finally:
+                store.close()
+
+    def test_p0_source_kind_isolation_in_scorecard_and_consensus(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = LocalStore(db_path=Path(td) / "iso.db", settings_path=Path(td) / "s.json")
+            try:
+                store.open_observed_trade("ch_live", "HostLive", "NQ", "LONG", "+1", source_kind="live")
+                store.close_open_trade_for_channel("ch_live", "WIN", 300.0, instrument="NQ", trader_name="HostLive")
+                store.open_observed_trade("ch_syn", "HostSyn", "NQ", "SHORT", "-2", source_kind="synthetic")
+                store.close_open_trade_for_channel("ch_syn", "LOSS", -500.0, instrument="NQ", trader_name="HostSyn")
+                store.open_observed_trade("ch_rep", "HostRep", "ES", "LONG", "+1", source_kind="replay")
+                store.open_observed_trade("ch_unk", "HostUnk", "GC", "LONG", "+1", source_kind="unknown")
+
+                sc_live = store.get_scorecard("session", source_filter="live")
+                self.assertEqual(len(sc_live["leaderboard"]), 1)
+                self.assertEqual(sc_live["leaderboard"][0]["trader_name"], "HostLive")
+                self.assertEqual(sc_live["total_trades_count"], 1)
+
+                fe = FusionEngine()
+                settings = UserSettings(consensus_mode="equal")
+                t_live = TileState(channel_id="c1", channel_name="L", active_host_name="L", is_live=True, source_kind="live", status="IN_TRADE", status_light="green", instrument="NQ", direction="LONG")
+                t_syn = TileState(channel_id="c2", channel_name="S", active_host_name="S", is_live=True, is_replay_test=True, source_kind="synthetic", status="IN_TRADE", status_light="green", instrument="NQ", direction="SHORT")
+                cons = fe.compute_top_consensus([t_live, t_syn], settings, include_non_live=True)
+                self.assertEqual(cons["source_scope"], "live")
+                self.assertEqual(cons["active_live_tiles"], 1)
+                self.assertEqual(cons["instruments"][0]["bull_count"], 1)
+                self.assertEqual(cons["instruments"][0]["bear_count"], 0)
+            finally:
+                store.close()
+
+    def test_p0_close_trade_pairs_by_instrument_and_host(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = LocalStore(db_path=Path(td) / "pair.db", settings_path=Path(td) / "s.json")
+            try:
+                t_nq = store.open_observed_trade("ch_topstep", "Andre", "NQ", "LONG", "+2", source_kind="live")
+                store.open_observed_trade("ch_topstep", "Andre", "ES", "SHORT", "-4", source_kind="live")
+                store.open_observed_trade("ch_topstep", "Imani", "YM", "SHORT", "-4", source_kind="live")
+
+                closed = store.close_open_trade_for_channel("ch_topstep", "WIN", 420.0, instrument="NQ", trader_name="Andre")
+                self.assertIsNotNone(closed)
+                self.assertEqual(closed["id"], t_nq["id"])
+
+                sc = store.get_scorecard("session", source_filter="live")
+                by_host = {r["trader_name"]: r for r in sc["leaderboard"]}
+                self.assertIn("Andre", by_host)
+                self.assertIn("Imani", by_host)
+                self.assertEqual(by_host["Andre"]["wins"], 1)
+                self.assertEqual(by_host["Andre"]["open_trades"], 1)
+                self.assertEqual(by_host["Imani"]["open_trades"], 1)
+            finally:
+                store.close()
+
+    def test_p0_scorecard_no_200_row_truncation(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = LocalStore(db_path=Path(td) / "big.db", settings_path=Path(td) / "s.json")
+            try:
+                for i in range(235):
+                    store.open_observed_trade("ch1", "TraderA", "NQ", "LONG", "+1", source_kind="live")
+                    outcome = "WIN" if i < 135 else "LOSS"
+                    pnl = 100.0 if i < 135 else -50.0
+                    store.close_open_trade_for_channel("ch1", outcome, pnl, instrument="NQ", trader_name="TraderA")
+                sc = store.get_scorecard("session", source_filter="live")
+                row = sc["leaderboard"][0]
+                self.assertEqual(sc["total_trades_count"], 235)
+                self.assertEqual(row["wins"], 135)
+                self.assertEqual(row["losses"], 100)
+                self.assertEqual(row["observed_pnl_usd"], 8500.0)
+            finally:
+                store.close()
+
+    def test_p0_single_trade_profit_on_red_day_not_false_conflict(self):
+        fe = FusionEngine()
+        settings = UserSettings()
+        t = TileState(channel_id="c_pnl", channel_name="P", active_host_name="P", is_live=True, source_kind="live", status="IN_TRADE", instrument="NQ", direction="LONG")
+        fe.apply_multimodal_update(
+            t, settings,
+            speech_text="Took profit +$200 on that bounce!",
+            ocr_info={"pnl_usd": -850.0, "pnl_text": "-$850", "pnl_scope": "day"},
+            face_info={"face_detected": True, "calibrated": True},
+        )
+        self.assertEqual([c for c in t.conflicts if c.field == "pnl"], [])
+
+        fe.apply_multimodal_update(
+            t, settings,
+            speech_text="I'm green on the day right now!",
+            ocr_info={"pnl_usd": -850.0, "pnl_text": "-$850", "pnl_scope": "day"},
+            face_info={"face_detected": True, "calibrated": True},
+        )
+        self.assertTrue(any(c.field == "pnl" for c in t.conflicts))
+
+    def test_p1_consensus_low_coverage_not_majority_bull(self):
+        fe = FusionEngine()
+        settings = UserSettings(consensus_mode="equal")
+        tiles = [
+            TileState(channel_id="b0", channel_name="B0", active_host_name="B0", is_live=True, source_kind="live", status="IN_TRADE", status_light="green", instrument="NQ", direction="LONG")
+        ] + [
+            TileState(channel_id=f"f{i}", channel_name=f"F{i}", active_host_name=f"F{i}", is_live=True, source_kind="live", status="WATCHING", status_light="yellow", instrument="NQ", direction="FLAT", direction_bias="FLAT")
+            for i in range(9)
+        ]
+        cons = fe.compute_top_consensus(tiles, settings)
+        nq = cons["instruments"][0]
+        self.assertEqual(nq["bull_count"], 1)
+        self.assertEqual(nq["flat_count"], 9)
+        self.assertEqual(nq["verdict"], "FLAT")
+        self.assertIn("僅 1 台有方向", nq["verdict_note"])
+
+    def test_fmp4_buffer_init_cache_64bit_and_orphan_mdat_drop(self):
+        buf = ChannelFMP4Buffer()
+        q = buf.subscribe()
+
+        # Orphan mdat before init_segment MUST be dropped!
+        orphan_mdat = struct.pack(">I", 12) + b"mdat" + b"XXXX"
+        buf.feed(orphan_mdat)
+        self.assertTrue(q.empty())
+
+        ftyp = struct.pack(">I", 12) + b"ftyp" + b"isom"
+        moov = struct.pack(">I", 12) + b"moov" + b"1234"
+        buf.feed(ftyp + moov)
+        self.assertEqual(buf.init_segment, ftyp + moov)
+        self.assertEqual(buf.init_version, 1)
+
+        # Feed 30 micro-fragments into bounded maxsize=24 queue -> drops oldest cleanly without drift!
+        for i in range(30):
+            moof = struct.pack(">I", 12) + b"moof" + f"{i:04d}".encode()
+            mdat = struct.pack(">I", 12) + b"mdat" + f"{i:04d}".encode()
+            buf.feed(moof + mdat)
+        self.assertLessEqual(q.qsize(), 24)
+        items = []
+        while not q.empty():
+            items.append(q.get_nowait())
+        self.assertEqual(items[-1][0], 1)
+        self.assertIn(b"0029", items[-1][1])
+
+        # 64-bit largesize box (size==1 + 8-byte uint64) parses cleanly
+        moof64 = struct.pack(">I4sQ", 1, b"moof", 20) + b"ABCD"
+        mdat64 = struct.pack(">I4sQ", 1, b"mdat", 20) + b"WXYZ"
+        buf.feed(moof64 + mdat64)
+        ver, frag64 = q.get_nowait()
+        self.assertEqual(ver, 1)
+        self.assertIn(b"WXYZ", frag64)
+
+        # Oversized corrupt box (>16MB) clears buffer safely without OOM
+        buf.feed(struct.pack(">I", 50 * 1024 * 1024) + b"mdat" + b"0000")
+        self.assertEqual(len(buf._buf), 0)
+
+    def test_security_internal_auth_and_path_traversal_guards(self):
+        with self.assertRaises(HTTPException) as ctx:
+            _validate_media_source_path("/etc/passwd")
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        client = TestClient(app)
+        # Missing X-PropPulse-Internal token MUST be rejected with 403!
+        r = client.post("/internal/stream/ch_topstepofficial/snapshot", content=b"jpg")
+        self.assertEqual(r.status_code, 403)
+        r_ocr = client.post("/internal/ocr/inspect", content=b"img")
+        self.assertEqual(r_ocr.status_code, 403)
+
+    def test_hardware_profile_cross_platform_fields(self):
+        hw = hardware_profile()
+        for k in ("os", "cpu_cores", "memory", "asr", "recommended_ram_cap_gb"):
+            self.assertIn(k, hw)
+
+    def test_spanish_speech_does_not_hijack_si_or_es(self):
+        norm = InstrumentNormalizer()
+        canon, _, _ = norm.detect_from_text("Si el precio es muy bueno, esperamos", is_speech=True, language="es")
+        self.assertIsNone(canon)
+        canon2, _, _ = norm.detect_from_text("Estoy mirando el /ES y MNQ ahora", is_speech=True, language="es")
+        self.assertIn(canon2, ("ES", "NQ"))
+
+    def test_side_profile_yaw_emits_uncertain_instead_of_guessing(self):
+        eng = FusionEngine()
+        cong = eng.evaluate_congruence(
+            face_info={"face_detected": True, "calibrated": True, "side_profile": True},
+            action_info={},
+            voice_stress_pct=10.0,
+            parsed_speech=None,
+            direct_contradictions=[],
+        )
+        self.assertEqual(cong.level, "！")
+        self.assertIsNone(cong.score)
+
+    def test_topstepx_position_and_anti_marquee_ocr(self):
+        matched = None
+        for _kind, pat in POS_PATTERNS:
+            m = pat.search("Imani Short 4 /MYM 48,140 UP&L: $298.00")
+            if m and m.lastindex and m.lastindex >= 2:
+                matched = (m.group(1).upper(), m.group(2))
+                break
+        self.assertEqual(matched, ("SHORT", "4"))
+        banner = "| /GCG7: 3668 | /MCLF7: 77.75 | /NQH7: 26279 | /ESH7: 6989 |"
+        tickers = list(dict.fromkeys(m.group(1).upper() for m in TICKER_PATTERN.finditer(banner)))
+        self.assertGreaterEqual(len(tickers), 3)
+
+    def test_phase2_six_platform_ocr_box_color_and_2of3_debouncer(self):
+        self.assertEqual(detect_platform_layout("TopstepX 50KTC UP&L: $200"), "TopstepX")
+        self.assertEqual(detect_platform_layout("NinjaTrader SIM101 Buy Mkt"), "NinjaTrader")
+        self.assertEqual(detect_platform_layout("Tradovate Open P/L Total P/L"), "Tradovate")
+        self.assertEqual(detect_platform_layout("Quantower DOM Surface Net P&L"), "Quantower")
+        self.assertEqual(detect_platform_layout("TradingView Bar Replay"), "TradingView")
+        self.assertEqual(detect_platform_layout("MetaTrader 5 Free Margin"), "MetaTrader")
+
+        ocr = CrossPlatformScreenOCR()
+        parsed_red = ocr.parse_text_fields(
+            t_dom="Buy Mkt Sell Mkt",
+            t_top="NinjaTrader NQH26",
+            dom_boxes=[{"text": "2", "conf": 0.94, "bg_color": "red"}],
+        )
+        self.assertEqual(parsed_red["screen_direction"], "SHORT")
+        self.assertEqual(parsed_red["screen_position"], "-2")
+
+        deb = OCRTemporalDebouncer()
+        # 2 frames confirm LONG, then 1 glitch frame SHORT MUST be suppressed!
+        deb.push("ch_deb", {"screen_direction": "LONG", "screen_position": "+2", "ticker": "NQH26"})
+        c2 = deb.push("ch_deb", {"screen_direction": "LONG", "screen_position": "+2", "ticker": "NQH26"})
+        self.assertEqual(c2["screen_direction"], "LONG")
+        c3 = deb.push("ch_deb", {"screen_direction": "SHORT", "screen_position": "-2", "ticker": "NQH26"})
+        self.assertEqual(c3["screen_direction"], "LONG")  # Single-frame glitch rejected!
+
+    def test_phase2_silero_vad_fill_chime_and_multi_monitor_gaze(self):
+        import numpy as np
+
+        seg = SileroAudioSegmenter()
+        self.assertEqual(seg.vad_backend, "silero_onnx")
+        # Pure silence -> no speech flushed
+        sil = np.zeros(4000, dtype=np.int16).tobytes()
+        out_s = seg.push_chunk(sil, pts_ms=250)
+        self.assertIsNone(out_s["flushed_segment"])
+        self.assertEqual(out_s["clicks"], 0)
+
+        # Synthetic 1500Hz tonal platform fill chime -> detected cleanly!
+        t = np.arange(4000, dtype=np.float32) / 16000.0
+        chime = (np.sin(2 * np.pi * 1500.0 * t) * 0.45).astype(np.float32)
+        self.assertTrue(detect_fill_chime(chime))
+
+        # 60s Multi-Monitor Gaze Clustering: train left monitor (-0.65, 0.0) & center (0.0, 0.0)
+        cal = GazeClusterCalibrator(max_clusters=3, min_samples=35)
+        for i in range(40):
+            gx = -0.65 if i % 2 == 0 else 0.02
+            cal.update_and_score(gx, 0.0, is_calm=True)
+        self.assertGreaterEqual(len(cal.centers), 2)
+        # Looking at learned left chart monitor (-0.65, 0.0) now scores low aversion (< 0.12)!
+        self.assertLess(cal.update_and_score(-0.64, 0.01, is_calm=True), 0.12)
+
+    def test_phase2_multi_position_table_and_pts_ring_alignment(self):
+        import asyncio
+        fe = FusionEngine()
+        settings = UserSettings()
+        t = TileState(channel_id="c_multi", channel_name="M", active_host_name="M", is_live=True, source_kind="live")
+        fe.apply_multimodal_update(t, settings, speech_text="I'm in long 2 NQ contracts.", face_info={"face_detected": True, "calibrated": True})
+        fe.apply_multimodal_update(t, settings, speech_text="Entered short 1 ES contract.", face_info={"face_detected": True, "calibrated": True})
+        self.assertIn("NQ", t.positions)
+        self.assertIn("ES", t.positions)
+        self.assertEqual(t.positions["NQ"]["direction"], "LONG")
+        self.assertEqual(t.positions["ES"]["direction"], "SHORT")
+
+        # Verify PTS ring lookup returns exact matching frame (e.g. head_shake at 10000ms instead of calm frame at 13000ms!)
+        from backend.orchestrator import state as orch_state
+        from collections import deque
+        cid = "ch_unit_pts_ring"
+        orch_state.tiles[cid] = TileState(
+            channel_id=cid, channel_name="UnitRing", active_host_name="UnitRing",
+            is_live=True, status="WATCHING", direction="FLAT", source_kind="live",
+        )
+        tile = orch_state.tiles[cid]
+        try:
+            orch_state._pts_ring[cid] = deque([
+                (10000, {"face_detected": True, "calibrated": True, "head_shake": True}, {"hand_near_face": True}, {}),
+                (13000, {"face_detected": True, "calibrated": True, "head_shake": False}, {"hand_near_face": False}, {}),
+            ], maxlen=60)
+            f_snap, a_snap, _ = orch_state._lookup_pts_aligned_frame(cid, 10200)
+            self.assertTrue(f_snap["head_shake"])
+            self.assertTrue(a_snap["hand_near_face"])
+
+            # Verify non-host speaker_match="other" does NOT open a live position for primary host!
+            rec = asyncio.run(
+                orch_state.process_transcript(cid, "I'm in long 5 NQ right now!", "en", 10200, speaker_match="other")
+            )
+            self.assertIsNotNone(rec)
+            self.assertIn("[旁白/來賓]", rec["text"])
+            self.assertEqual(tile.direction, "FLAT")
+        finally:
+            orch_state.tiles.pop(cid, None)
+            orch_state._pts_ring.pop(cid, None)
+
+    def test_phase2_pyav_single_ingest_zero_reencode_copy(self):
+        import av
+        import numpy as np
+        import threading
+        from backend.pyav_ingest import run_pyav_single_ingest
+
+        with tempfile.TemporaryDirectory() as td:
+            mp4_path = Path(td) / "sample_h264.mp4"
+            sc = av.open(str(mp4_path), mode="w", format="mp4")
+            sv = sc.add_stream("h264", rate=24)
+            sv.cctx.width, sv.cctx.height, sv.cctx.pix_fmt = 320, 180, "yuv420p"
+            sa = sc.add_stream("aac", rate=16000)
+            sa.cctx.layout = "mono"
+            for i in range(16):
+                vf = av.VideoFrame.from_ndarray(np.full((180, 320, 3), i * 10, dtype=np.uint8), format="bgr24")
+                for p in sv.encode(vf):
+                    sc.mux(p)
+            af = av.AudioFrame.from_ndarray(np.zeros((1, 1024), dtype=np.float32), format="fltp", layout="mono")
+            af.sample_rate = 16000
+            for p in sa.encode(af):
+                sc.mux(p)
+            for p in sv.encode():
+                sc.mux(p)
+            for p in sa.encode():
+                sc.mux(p)
+            sc.close()
+
+            stop_ev = threading.Event()
+            resync_ev = threading.Event()
+            seen_engine = []
+            seen_frames = []
+
+            def _on_frame(bgr, pts_ms, _s):
+                seen_frames.append((bgr.shape, pts_ms))
+                if len(seen_frames) >= 2:
+                    stop_ev.set()
+
+            handled, count, eng = run_pyav_single_ingest(
+                v_url=str(mp4_path),
+                a_url=str(mp4_path),
+                http_headers={},
+                is_local_file=True,
+                is_live=False,
+                orchestrator_url="http://127.0.0.1:9",  # unreachable port OK; poster fails silently
+                channel_id="test_pyav",
+                auth_headers={},
+                stop_event=stop_ev,
+                resync_live_event=resync_ev,
+                get_analysis_mode=lambda: "full",
+                get_cv_fps=lambda: 8.0,
+                is_ad_break=lambda: False,
+                on_video_frame=_on_frame,
+                on_audio_pcm=lambda _b, _p: None,
+                on_engine_ready=lambda e: seen_engine.append(e),
+            )
+            self.assertTrue(handled)
+            self.assertEqual(eng, "pyav_copy")
+            self.assertEqual(seen_engine, ["pyav_copy"])
+            self.assertGreaterEqual(count, 2)
+            self.assertEqual(seen_frames[0][0], (180, 320, 3))
+
+    def test_v25_avatar_vtuber_static_detection_and_voice_pivot(self):
+        import cv2
+        import numpy as np
+
+        # 1. Flat cell-shaded cartoon vector graphic -> avatar_2d_vtuber
+        cartoon = np.full((128, 128, 3), (255, 220, 40), dtype=np.uint8)
+        cv2.circle(cartoon, (64, 64), 40, (255, 180, 255), -1)
+        cv2.circle(cartoon, (64, 64), 40, (0, 0, 0), 3)
+        cv2.circle(cartoon, (48, 55), 10, (0, 0, 0), -1)
+        cv2.circle(cartoon, (80, 55), 10, (0, 0, 0), -1)
+        kind_vt, _ = classify_cam_kind(cartoon, static_duration_s=0.0, eye_to_face_h=0.18, has_face=True)
+        self.assertEqual(kind_vt, "avatar_2d_vtuber")
+
+        # 2. Static graphic sustained >= 4.0s -> static_logo
+        kind_st, _ = classify_cam_kind(cartoon, static_duration_s=5.2, has_face=False)
+        self.assertEqual(kind_st, "static_logo")
+
+        # 3. Natural noisy human-skin texture patch -> human_real
+        rng = np.random.default_rng(7)
+        human = np.zeros((128, 128, 3), dtype=np.uint8)
+        human[:, :, 0] = np.clip(115 + rng.normal(0, 14, (128, 128)), 0, 255).astype(np.uint8)
+        human[:, :, 1] = np.clip(145 + rng.normal(0, 14, (128, 128)), 0, 255).astype(np.uint8)
+        human[:, :, 2] = np.clip(195 + rng.normal(0, 14, (128, 128)), 0, 255).astype(np.uint8)
+        kind_hu, _ = classify_cam_kind(human, static_duration_s=0.0, eye_to_face_h=0.06, has_face=True)
+        self.assertEqual(kind_hu, "human_real")
+
+        # 4. FusionEngine MUST NOT fabricate facial scores on avatar_2d_vtuber / static_logo!
+        fe = FusionEngine()
+        cong_vt = fe.evaluate_congruence(
+            {"face_detected": True, "calibrated": True, "cam_kind": "avatar_2d_vtuber", "micro_expression_applicable": False},
+            {},
+            12.0,
+            None,
+            [],
+        )
+        self.assertIsNone(cong_vt.score)
+        self.assertIn("VTuber", cong_vt.display_text)
+
+    def test_v25_multi_host_banner_and_host_granularity_consensus(self):
+        # Parse TopstepTV-style multi-host top banner into 3 distinct individual sub-hosts
+        banner = "Opening Call | Andre Short 4 /ES 6986 | Jack No Position | Imani Short 4 /MYM 48,140"
+        hosts = parse_multi_host_banner(banner)
+        self.assertEqual(len(hosts), 3)
+        self.assertEqual(hosts[0]["name"], "Andre")
+        self.assertEqual(hosts[0]["direction"], "SHORT")
+        self.assertEqual(hosts[0]["ticker"], "ES")
+        self.assertEqual(hosts[1]["name"], "Jack")
+        self.assertEqual(hosts[1]["direction"], "FLAT")
+        self.assertEqual(hosts[2]["name"], "Imani")
+        self.assertEqual(hosts[2]["ticker"], "MYM")
+
+        # Host-granularity consensus expands multi-host tile into individual votes!
+        fe = FusionEngine()
+        tile = TileState(
+            channel_id="ch_multi_desk",
+            channel_name="Multi Desk",
+            active_host_name="Multi Desk",
+            is_live=True,
+            source_kind="live",
+            status="WATCHING",
+            instrument="NQ",
+            sub_hosts=[
+                SubHostState(slot_id="s0", label="Andre", instrument="ES", direction="SHORT", position_size="-4"),
+                SubHostState(slot_id="s1", label="Jack", instrument=None, direction="FLAT", position_size="FLAT"),
+                SubHostState(slot_id="s2", label="Imani", instrument="YM", direction="SHORT", position_size="-4"),
+            ],
+        )
+        c_host = fe.compute_top_consensus([tile], UserSettings(consensus_granularity="host"))
+        by_inst = {b["instrument"]: b for b in c_host["instruments"]}
+        self.assertIn("ES", by_inst)
+        self.assertIn("YM", by_inst)
+        self.assertEqual(by_inst["ES"]["bear_count"], 1)
+        self.assertEqual(by_inst["YM"]["bear_count"], 1)
+
+    def test_v25_i_told_you_prediction_oracle_verify_flip_and_hindsight(self):
+        import asyncio
+        fe = FusionEngine()
+
+        # Bilingual EN + ZH pre-move call & "I told you" extraction
+        sig_en = fe.extract_prediction_and_brag("Watch NQ going to rip to 21650 right here!", language="en")
+        self.assertIsNotNone(sig_en["prediction"])
+        self.assertEqual(sig_en["prediction"]["instrument"], "NQ")
+        self.assertEqual(sig_en["prediction"]["direction"], "LONG")
+        self.assertEqual(sig_en["prediction"]["target_price"], 21650.0)
+
+        sig_zh = fe.extract_prediction_and_brag("我睇跌納指，準備插水！", language="zh")
+        self.assertIsNotNone(sig_zh["prediction"])
+        self.assertEqual(sig_zh["prediction"]["direction"], "SHORT")
+
+        sig_ity = fe.extract_prediction_and_brag("Boom! I told you guys NQ would rip!", language="en")
+        self.assertIsNotNone(sig_ity["i_told_you"])
+        self.assertEqual(sig_ity["i_told_you"]["claimed_direction"], "LONG")
+
+        sig_ity_zh = fe.extract_prediction_and_brag("我早講過啦，講中晒！", language="zh")
+        self.assertIsNotNone(sig_ity_zh["i_told_you"])
+
+        # End-to-end Oracle verification: VERIFIED_ORACLE vs FLIP_CAUGHT vs UNVERIFIED_BRAG
+        with tempfile.TemporaryDirectory() as td:
+            st = LocalStore(db_path=Path(td) / "oracle.db", settings_path=Path(td) / "s.json")
+            try:
+                ora = PredictionOracle(st, offline=True)
+                # 1. Host A makes pre-move LONG call on NQ @ 21500 -> price moves to 21660 -> says "I told you!" -> VERIFIED_ORACLE!
+                asyncio.run(
+                    ora.record_pre_move_call(
+                        channel_id="ch_a", trader_name="HostA", instrument="NQ", direction="LONG",
+                        quote_text="NQ going to rip to 21650", source_kind="live", target_price=21650.0, entry_price_override=21500.0,
+                    )
+                )
+                ev_ok = asyncio.run(
+                    ora.evaluate_i_told_you_claim(
+                        channel_id="ch_a", trader_name="HostA", instrument="NQ", claimed_direction="LONG",
+                        quote_text="I told you guys NQ would rip!", source_kind="live", current_price_override=21660.0,
+                    )
+                )
+                self.assertEqual(ev_ok["verdict"], "VERIFIED_ORACLE")
+
+                # 2. Host B predicts SHORT on ES, then later claims "I told you it would go up!" -> FLIP_CAUGHT!
+                asyncio.run(
+                    ora.record_pre_move_call(
+                        channel_id="ch_b", trader_name="HostB", instrument="ES", direction="SHORT",
+                        quote_text="ES gonna dump", source_kind="live", entry_price_override=6000.0,
+                    )
+                )
+                ev_flip = asyncio.run(
+                    ora.evaluate_i_told_you_claim(
+                        channel_id="ch_b", trader_name="HostB", instrument="ES", claimed_direction="LONG",
+                        quote_text="I told you ES would bounce up!", source_kind="live",
+                    )
+                )
+                self.assertEqual(ev_flip["verdict"], "FLIP_CAUGHT")
+
+                # 3. Host C says "Called it! 我早講過" with ZERO prior recorded call -> UNVERIFIED_BRAG!
+                ev_brag = asyncio.run(
+                    ora.evaluate_i_told_you_claim(
+                        channel_id="ch_c", trader_name="HostC", instrument="GC", claimed_direction="LONG",
+                        quote_text="Called it! 我早講過會升!", source_kind="live",
+                    )
+                )
+                self.assertEqual(ev_brag["verdict"], "UNVERIFIED_BRAG")
+
+                # Leaderboard strict accuracy & source isolation
+                board = st.get_oracle_leaderboard(scope="session", source_filter="live")
+                by_name = {r["trader_name"]: r for r in board["leaderboard"]}
+                self.assertEqual(by_name["HostA"]["hits"], 1)
+                self.assertEqual(by_name["HostA"]["hit_rate_pct"], 100.0)
+                self.assertEqual(by_name["HostA"]["verified_i_told_you"], 1)
+                self.assertEqual(by_name["HostB"]["flip_caught"], 1)
+                self.assertEqual(by_name["HostC"]["hindsight_brags"], 1)
+                self.assertEqual(st.get_oracle_leaderboard(scope="session", source_filter="synthetic")["leaderboard"], [])
+            finally:
+                st.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,342 @@
+@import "tailwindcss";
+
+/*
+ * Native 3-Theme Design System:
+ * 1) macOS Light  (data-theme="light" / default)
+ * 2) macOS Dark   (data-theme="dark")
+ * 3) Proton Gray  (data-theme="proton")
+ * Crisp 1px hairlines, WCAG AA contrast across all 3 themes, zero neon glow / AI-slop.
+ */
+:root {
+  color-scheme: light;
+  --bg: #f5f5f7;
+  --bar: #eeeef0;
+  --paper: #ffffff;
+  --field: #ffffff;
+  --hover: #e8e9ed;
+  --selected: #e1eefe;
+  --track: #dedee2;
+  --thumb: #ffffff;
+  --ink: #1d1d1f;
+  --soft: #505158;
+  --muted: #64656b;
+  --line: #d3d3d7;
+  --rule: #e7e7ea;
+  --accent: #0062c7;
+  --solid: #0065d0;
+  --on-solid: #ffffff;
+  --up: #007249;
+  --up-bg: rgba(0, 114, 73, 0.10);
+  --down: #ba2826;
+  --down-bg: rgba(186, 40, 38, 0.10);
+  --danger-solid: #b91c1c;
+  --danger-border: #991b1b;
+  --warn: #8c5200;
+  --warn-bg: rgba(140, 82, 0, 0.11);
+  --conflict: #9a3412;
+  --conflict-bg: rgba(194, 65, 12, 0.11);
+  --off: #85868d;
+  --shade: rgb(24 24 30 / 0.24);
+  --float: 0 10px 36px rgb(0 0 0 / 0.14), 0 2px 5px rgb(0 0 0 / 0.06);
+  --gap: 6px;
+  --radius: 6px;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #080809;
+  --bar: #1d1d1f;
+  --paper: #121213;
+  --field: #242426;
+  --hover: #27272a;
+  --selected: #183757;
+  --track: #0c0c0d;
+  --thumb: #47474a;
+  --ink: #f7f7f8;
+  --soft: #d2d2d6;
+  --muted: #a6a6ad;
+  --line: #39393c;
+  --rule: #2b2b2e;
+  --accent: #6bb5ff;
+  --solid: #1871dc;
+  --on-solid: #ffffff;
+  --up: #56d79b;
+  --up-bg: rgba(86, 215, 155, 0.13);
+  --down: #ff827a;
+  --down-bg: rgba(255, 130, 122, 0.14);
+  --danger-solid: #b91c1c;
+  --danger-border: #dc2626;
+  --warn: #ffc267;
+  --warn-bg: rgba(255, 194, 103, 0.14);
+  --conflict: #ffb37b;
+  --conflict-bg: rgba(234, 88, 12, 0.20);
+  --off: #8c8c93;
+  --shade: rgb(0 0 0 / 0.56);
+  --float: 0 14px 40px rgb(0 0 0 / 0.55), 0 2px 6px rgb(0 0 0 / 0.35);
+}
+
+:root[data-theme="proton"] {
+  color-scheme: dark;
+  --bg: #30313a;
+  --bar: #41434e;
+  --paper: #373943;
+  --field: #454752;
+  --hover: #484a58;
+  --selected: #545472;
+  --track: #2c2e37;
+  --thumb: #5c5e6d;
+  --ink: #fafaff;
+  --soft: #e1e1ea;
+  --muted: #c2c3d0;
+  --line: #565864;
+  --rule: #4a4c58;
+  --accent: #d0caff;
+  --solid: #cac3ff;
+  --on-solid: #292444;
+  --up: #83e6bc;
+  --up-bg: rgba(131, 230, 188, 0.14);
+  --down: #ffa9a6;
+  --down-bg: rgba(255, 169, 166, 0.15);
+  --danger-solid: #b91c1c;
+  --danger-border: #dc2626;
+  --warn: #ffcf82;
+  --warn-bg: rgba(255, 207, 130, 0.15);
+  --conflict: #ffc38b;
+  --conflict-bg: rgba(249, 115, 22, 0.22);
+  --off: #abadbc;
+  --shade: rgb(12 12 24 / 0.42);
+  --float: 0 14px 36px rgb(10 10 20 / 0.42), 0 2px 6px rgb(10 10 20 / 0.25);
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line) transparent;
+  }
+
+  html,
+  body,
+  #root {
+    margin: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--ink);
+  }
+
+  body {
+    font: 12.5px/1.38 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "PingFang HK", "PingFang TC", "Microsoft JhengHei", sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background: var(--selected);
+    color: var(--ink);
+  }
+
+  button,
+  select,
+  input {
+    font: inherit;
+    color: inherit;
+    accent-color: var(--accent);
+  }
+
+  button,
+  select,
+  input[type="checkbox"],
+  input[type="range"] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  select:disabled,
+  input:disabled {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  svg {
+    flex: none;
+    stroke-width: 1.75;
+  }
+}
+
+@layer components {
+  .segments {
+    display: inline-flex;
+    flex: none;
+    align-items: stretch;
+    padding: 2px;
+    gap: 1px;
+    background: var(--track);
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    color: var(--soft);
+  }
+
+  .segments button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 22px;
+    font-size: 11.5px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--soft);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .segments button:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--ink);
+  }
+
+  .segments button[aria-pressed="true"] {
+    background: var(--thumb);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.14);
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .appearance button {
+    padding: 0;
+    width: 24px;
+  }
+
+  .pp-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid var(--line);
+    background: var(--paper);
+    color: var(--ink);
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease, opacity 110ms ease;
+  }
+
+  .pp-btn:hover:not(:disabled) {
+    background: var(--hover);
+  }
+
+  .pp-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .pp-btn[aria-pressed="true"],
+  .pp-btn-active {
+    background: var(--selected);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .pp-btn-solid {
+    background: var(--solid);
+    border-color: var(--solid);
+    color: var(--on-solid);
+    font-weight: 600;
+  }
+
+  .pp-btn-solid:hover:not(:disabled) {
+    filter: brightness(1.06);
+    background: var(--solid);
+  }
+
+  /* Guaranteed WCAG AA (>= 6.4:1) red alert button across macOS Light, Dark, and Proton Gray */
+  .pp-lag-alert-btn {
+    background: var(--danger-solid);
+    border-color: var(--danger-border);
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .pp-lag-alert-btn:hover:not(:disabled) {
+    filter: brightness(1.08);
+    background: var(--danger-solid);
+  }
+
+  .pp-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: 4px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--soft);
+    flex-shrink: 0;
+    transition: background-color 100ms ease, color 100ms ease, opacity 100ms ease;
+  }
+
+  .pp-icon-btn:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--ink);
+  }
+
+  .pp-icon-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .pp-icon-btn[aria-pressed="true"] {
+    background: var(--selected);
+    color: var(--accent);
+  }
+
+  .pp-input {
+    border: 1px solid var(--line);
+    background: var(--field);
+    color: var(--ink);
+    border-radius: 5px;
+    font-size: 12px;
+  }
+
+  .pp-input::placeholder {
+    color: var(--muted);
+  }
+
+  .pp-input:focus {
+    border-color: var(--accent);
+    outline: none;
+  }
+
+  .pp-input:focus-visible {
+    border-color: var(--accent);
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+  }
+
+  .pp-mono {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}

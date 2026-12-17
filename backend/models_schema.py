@@ -1,0 +1,300 @@
+"""
+Core Pydantic data models & the strict `！` No-Guessing / Conflict Protocol (Phase-1 Hardened).
+Whenever signals conflict or evidence is insufficient, the system MUST emit `！`
+with an explicit `conflict_reason` rather than guessing.
+"""
+from __future__ import annotations
+
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+UNCERTAIN_MARK = "！"
+
+StatusLight = Literal["green", "yellow", "red", "grey", "conflict"]
+TradeStatus = Literal["IN_TRADE", "WATCHING", "RED_DAY", "OFFLINE", "UNCERTAIN"]
+DirectionValue = Literal["LONG", "SHORT", "FLAT", "！"]
+ActionState = Literal["IDLE_CHAT", "PLAYING_MOUSE", "STALKING_ENTRY", "ORDER_CLICK", "！"]
+CongruenceLevel = Literal["HIGH", "MEDIUM", "LOW", "！"]
+SourceKind = Literal["live", "replay", "synthetic", "unknown"]
+EvidenceSource = Literal["none", "verbal", "ocr", "matched", "conflict", "manual"]
+AccountType = Literal["live", "funded", "eval", "sim", "replay", "unknown"]
+LayoutMode = Literal["bento", "grid", "focus"]
+ConsensusMode = Literal["equal", "smart"]
+AnalysisMode = Literal["full", "audio_ocr", "watch_only"]
+CamKind = Literal["human_real", "avatar_2d_vtuber", "static_logo", "no_cam", "unknown"]
+CamFilterMode = Literal["all", "human_only", "cam_or_vtuber"]
+ConsensusGranularity = Literal["channel", "host"]
+UILanguage = Literal["zh", "en"]
+
+ALLOWED_WHISPER_MODELS = {"tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "large-v3", "large-v3-turbo"}
+
+
+class ConflictDetail(BaseModel):
+    field: str
+    reason: str
+    sources: list[str] = Field(default_factory=list)
+
+
+class UserSettings(BaseModel):
+    ram_cap_gb: int = Field(default=16, ge=8, le=32)
+    max_tiles: int = Field(default=12, ge=1, le=12)
+    layout_mode: LayoutMode = "bento"
+    consensus_mode: ConsensusMode = "equal"
+    merge_micro_contracts: bool = True  # NQ+MNQ -> NQ
+    analysis_mode: AnalysisMode = "full"
+    global_overlay_enabled: bool = False  # Clean unobstructed chart video by default; 1-click toggle in header!
+    three_d_hud_enabled: bool = False
+    latency_warn_s: float = Field(default=4.0, ge=1.0, le=30.0)
+    latency_alert_s: float = Field(default=7.0, ge=2.0, le=60.0)
+    auto_soft_catchup: bool = True
+    prefer_lowest_latency_mirror: bool = True
+    red_overrides_green: bool = False  # False => green + red border if still in trade while red on day
+    show_offline_tiles: bool = False
+    cam_only: bool = False
+    cam_filter_mode: CamFilterMode = "all"
+    consensus_granularity: ConsensusGranularity = "channel"
+    ui_language: UILanguage = "zh"
+    target_timezone: str = "Asia/Hong_Kong"
+    whisper_model: str = "base"
+    cookies_from_browser: str | None = None
+    filter_platforms: list[str] = Field(default_factory=lambda: ["youtube", "kick", "twitch", "custom"])
+    filter_languages: list[str] = Field(default_factory=lambda: ["en", "zh"])
+    filter_firms: list[str] = Field(default_factory=list)
+    filter_instruments: list[str] = Field(default_factory=list)
+    filter_lights: list[str] = Field(default_factory=list)
+    min_subscribers: int = Field(default=0, ge=0)
+
+    @field_validator("target_timezone")
+    @classmethod
+    def _validate_tz(cls, v: str) -> str:
+        try:
+            ZoneInfo(v)
+            return v
+        except Exception:
+            return "Asia/Hong_Kong"
+
+    @field_validator("whisper_model")
+    @classmethod
+    def _validate_whisper(cls, v: str) -> str:
+        return v if v in ALLOWED_WHISPER_MODELS else "base"
+
+    @model_validator(mode="after")
+    def _validate_lag_bounds(self) -> "UserSettings":
+        if self.latency_warn_s >= self.latency_alert_s:
+            self.latency_alert_s = round(min(60.0, self.latency_warn_s + 2.0), 1)
+        return self
+
+
+class LatencyInfo(BaseModel):
+    upstream_lag_s: float | None = None
+    client_buffer_lag_s: float = 0.0
+    total_lag_s: float | None = None  # Strictly None whenever upstream_lag_s is unknown!
+    stream_wall_utc: str | None = None
+    is_simulated_drift: bool = False
+    state: Literal["live", "warn", "lagging", "unknown"] = "unknown"
+    last_sync_utc: str | None = None
+
+
+class CongruenceInfo(BaseModel):
+    score: int | None = Field(default=None, ge=0, le=100)
+    level: CongruenceLevel = "！"
+    display_text: str = "！ 校準中"
+    evidence_chips: list[str] = Field(default_factory=list)
+    conflict_reason: str | None = None
+
+
+class ActionInfo(BaseModel):
+    state: ActionState = "！"
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    display_text: str = "！ 待偵測"
+    signals: list[str] = Field(default_factory=list)
+    click_events_10s: int = 0
+    cursor_in_dom: bool = False
+
+
+class WorkerHealth(BaseModel):
+    running: bool = False
+    pid: int | None = None
+    rss_mb: float = 0.0
+    restarts: int = 0
+    circuit_open: bool = False
+    degraded_level: int = 0  # 0=full, 1=reduced_fps, 2=audio_ocr_only, 3=watch_only
+    cv_fps: float = 0.0
+    error: str | None = None
+
+
+class SubHostState(BaseModel):
+    slot_id: str
+    label: str
+    cam_kind: CamKind = "unknown"
+    bbox: list[float] | None = None
+    speaking: bool = False
+    mouth_activity: float = 0.0
+    face_detected: bool = False
+    calibrated: bool = False
+    head_euler_deg: list[float] | None = None
+    gaze_vec: list[float] | None = None
+    ear: float | None = None
+    mar: float | None = None
+    blink_rate_pm: float | None = None
+    cheek_flush_delta: float | None = None
+    lip_tension: float | None = None
+    congruence_score: int | None = None
+    congruence_level: CongruenceLevel = "！"
+    instrument: str | None = None
+    direction: DirectionValue = "FLAT"
+    position_size: str = "FLAT"
+    last_quote: str | None = None
+
+
+class OverlayTelemetry(BaseModel):
+    pts_ms: int = 0
+    frame_w: int = 480
+    frame_h: int = 270
+    webcam_roi: list[float] | None = None
+    dom_roi: list[float] | None = None
+    cam_kind: CamKind = "unknown"
+    micro_expression_applicable: bool = True
+    face_detected: bool = False
+    face_bbox: list[float] | None = None
+    face_points_2d: list[list[float]] = Field(default_factory=list)
+    head_euler_deg: list[float] | None = None
+    gaze_vec: list[float] | None = None
+    ear: float | None = None
+    mar: float | None = None
+    blink_rate_pm: float | None = None
+    cheek_flush_delta: float | None = None
+    lip_tension: float | None = None
+    brow_tension: float | None = None
+    pose_points_2d: list[list[float]] = Field(default_factory=list)
+    hand_bboxes: list[list[float]] = Field(default_factory=list)
+    voice_f0_hz: float | None = None
+    voice_stress_pct: float | None = None
+    ocr_snippet: str | None = None
+
+
+class TileState(BaseModel):
+    channel_id: str
+    channel_name: str
+    active_host_name: str
+    active_host_id: str | None = None
+    subscribers: int = 0
+    size_tier: Literal["hero", "medium", "compact"] = "compact"
+    pinned: bool = False
+    muted_ui: bool = True
+    overlay_enabled: bool = True
+    is_live: bool = False
+    is_upcoming: bool = False
+    is_replay_test: bool = False
+    source_kind: SourceKind = "unknown"
+    active_platform: str | None = None
+    platforms: list[str] = Field(default_factory=list)
+    active_stream_url: str | None = None
+    live_title: str | None = None
+    viewer_count: int | None = None
+    stream_start_utc: str | None = None
+    uptime_s: int | None = None
+    upcoming_countdown_s: int | None = None
+    schedule_next_utc: str | None = None
+    schedule_show: str | None = None
+    schedule_next_local: str | None = None
+    schedule_next_et: str | None = None
+    language: str = "en"
+    prop_firms: list[str] = Field(default_factory=list)
+
+    # Core trading state (strict `！` on conflict/ambiguity)
+    status: TradeStatus = "OFFLINE"
+    status_light: StatusLight = "grey"
+    direction: DirectionValue = "FLAT"
+    direction_bias: DirectionValue = "FLAT"
+    instrument: str = "—"
+    raw_contract: str | None = None
+    position_size: str = "FLAT"
+    positions: dict[str, dict[str, Any]] = Field(default_factory=dict)  # Multi-instrument concurrent positions
+    evidence_source: EvidenceSource = "none"
+    account_type: AccountType = "unknown"
+    platform_detected: str = "unknown"
+    ingest_engine: str = "init"
+    ad_break: bool = False
+    is_sim_or_replay: bool = False
+    daily_pnl_text: str | None = None
+    trade_realized_pnl_text: str | None = None
+    day_realized_pnl_text: str | None = None
+    unrealized_pnl_text: str | None = None
+    in_trade_while_red: bool = False
+    conflicts: list[ConflictDetail] = Field(default_factory=list)
+
+    # Multimodal intelligence
+    cam_kind: CamKind = "unknown"
+    cam_kind_override: CamKind | None = None
+    sub_hosts: list[SubHostState] = Field(default_factory=list)
+    prediction_hit_rate: float | None = None
+    prediction_hits: int = 0
+    prediction_misses: int = 0
+    i_told_you_verified: int = 0
+    i_told_you_unverified: int = 0
+    congruence: CongruenceInfo = Field(default_factory=CongruenceInfo)
+    action: ActionInfo = Field(default_factory=ActionInfo)
+    latency: LatencyInfo = Field(default_factory=LatencyInfo)
+    worker: WorkerHealth = Field(default_factory=WorkerHealth)
+    overlay: OverlayTelemetry = Field(default_factory=OverlayTelemetry)
+    last_utterance: str | None = None
+    last_utterance_utc: str | None = None
+    last_updated_utc: str | None = None
+    ocr_updated_utc: str | None = None
+
+
+class CustomChannelCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    url: str = Field(min_length=4, max_length=600)
+    platform: Literal["youtube", "kick", "twitch", "custom"] = "youtube"
+    subscribers: int = Field(default=0, ge=0, le=50_000_000)
+    language: str = "en"
+    prop_firms: list[str] = Field(default_factory=list)
+    default_instruments: list[str] = Field(default_factory=lambda: ["NQ"])
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, v: str) -> str:
+        s = v.strip()
+        if not (s.startswith("https://") or s.startswith("http://")):
+            raise ValueError("URL 必須以 https:// 或 http:// 開頭")
+        return s
+
+
+class ROIConfig(BaseModel):
+    webcam_roi: list[float] | None = None
+    dom_roi: list[float] | None = None
+    clear_webcam_roi: bool = False
+    clear_dom_roi: bool = False
+
+    @field_validator("webcam_roi", "dom_roi")
+    @classmethod
+    def _validate_roi(cls, v: list[float] | None) -> list[float] | None:
+        if v is None:
+            return None
+        if len(v) != 4:
+            raise ValueError("ROI 必須包含 4 個歸一化數值 [x, y, w, h]")
+        x, y, w, h = [float(val) for val in v]
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.02 <= w <= 1.0 and 0.02 <= h <= 1.0):
+            raise ValueError("ROI 座標超出有效範圍 [0..1]")
+        return [round(x, 4), round(y, 4), round(min(1.0 - x, w), 4), round(min(1.0 - y, h), 4)]
+
+
+class ManualTradeResolution(BaseModel):
+    outcome: Literal["WIN", "LOSS", "BREAKEVEN", "！"]
+    pnl_usd: float | None = None
+    clear_pnl: bool = False
+    note: str | None = None
+    scope: Literal["session", "all"] = "session"
+    source_filter: str = "live"
+
+
+class ManualLiveOverride(BaseModel):
+    direction: Literal["LONG", "SHORT", "FLAT"]
+    instrument: str | None = None
+    position_size: str | None = None
+    clear_conflicts: bool = True
+    note: str | None = None

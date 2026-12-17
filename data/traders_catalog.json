@@ -1,0 +1,7 @@
+{
+  "version": "2.5",
+  "generated_utc": null,
+  "note": "Default catalog is intentionally empty for GitHub distribution. Add your own YouTube, Twitch, Kick, or custom livestream links via the WebUI or Import JSON (see data/channels.example.json).",
+  "traders": [],
+  "channels": []
+}
