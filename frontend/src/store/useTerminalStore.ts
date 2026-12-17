@@ -43,6 +43,12 @@ function tileChanged(prev: TileState | undefined, next: TileState): boolean {
     prev.instrument !== next.instrument ||
     prev.raw_contract !== next.raw_contract ||
     prev.position_size !== next.position_size ||
+    prev.entry_price !== next.entry_price ||
+    prev.stop_loss !== next.stop_loss ||
+    prev.take_profit !== next.take_profit ||
+    prev.chart_timeframe !== next.chart_timeframe ||
+    prev.chart_visual_bias !== next.chart_visual_bias ||
+    prev.vlm_updated_utc !== next.vlm_updated_utc ||
     prev.pinned !== next.pinned ||
     prev.overlay_enabled !== next.overlay_enabled ||
     prev.size_tier !== next.size_tier ||

@@ -13,6 +13,7 @@ import {
   MoreHorizontal,
   RefreshCw,
   Settings,
+  Sparkles,
   Trophy,
   Unlock,
   VolumeX,
@@ -21,6 +22,7 @@ import {
 import { api } from "../api";
 import { bi, type UILang } from "../i18n";
 import { Appearance } from "./Appearance";
+import type { DockTab } from "./SpeechFeedPanel";
 import type { ConsensusPayload, InstrumentConsensus, MemoryInfo, TileState, UserSettings } from "../types";
 
 interface Props {
@@ -33,14 +35,14 @@ interface Props {
   demoActive: boolean;
   offlineMode?: boolean;
   speechOpen: boolean;
-  dockTab: "judgments" | "speech" | "all";
+  dockTab: DockTab;
   judgmentCount: number;
   scorecardOpen: boolean;
   layoutLocked: boolean;
   activeFilterCount: number;
   onToggleLayoutLock: () => void;
   onMuteAll: () => void;
-  onOpenDockTab: (tab: "judgments" | "speech" | "all") => void;
+  onOpenDockTab: (tab: DockTab) => void;
   onToggleScorecard: () => void;
   onOpenSettings: () => void;
   onUpdateSettings: (patch: Partial<UserSettings>) => void;
@@ -397,6 +399,17 @@ export const TopConsensusBar: React.FC<Props> = ({
 
           <button
             type="button"
+            onClick={() => onOpenDockTab("ai_chat")}
+            aria-pressed={speechOpen && dockTab === "ai_chat"}
+            className="pp-btn hidden sm:inline-flex"
+            title={bi(lang, "打開即時 AI 交易室問答與多台總結（LM Studio / Ollama / llama.cpp / API / CLI）", "Open Live Desk AI Chat & Multi-Stream Summary")}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span className="hidden xl:inline">{bi(lang, "AI 助手", "AI Chat")}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onToggleScorecard}
             aria-pressed={scorecardOpen}
             className="pp-btn hidden sm:inline-flex"
@@ -557,6 +570,17 @@ export const TopConsensusBar: React.FC<Props> = ({
           >
             <MessageSquareText className="h-3.5 w-3.5" />
             統一語音發言串
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onOpenDockTab("ai_chat");
+              setMoreMenuOpen(false);
+            }}
+            className="pp-btn justify-start"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            {bi(lang, "AI 助手與多台總結", "AI Desk Chat")}
           </button>
           <button
             type="button"

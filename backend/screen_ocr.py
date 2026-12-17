@@ -27,6 +27,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+from backend.chart_vision_engine import analyze_chart_geometry, parse_chart_trade_fields
+
 ROOT = Path(__file__).resolve().parent.parent
 INSTRUMENTS_JSON = ROOT / "data" / "instruments_dict.json"
 
@@ -635,6 +637,10 @@ class CrossPlatformScreenOCR:
         else:
             pnl_usd, pnl_text, pnl_scope = None, None, "unknown"
 
+        chart_fields = parse_chart_trade_fields(t_dom=t_dom, t_top=t_top, t_bottom=t_bottom)
+        if screen_direction is None and chart_fields["price_geometry_direction"] and screen_position != "FLAT":
+            screen_direction = chart_fields["price_geometry_direction"]
+
         return {
             "raw_text": raw_text or None,
             "platform_detected": platform_detected,
@@ -651,6 +657,12 @@ class CrossPlatformScreenOCR:
             "account_type": account_type,
             "is_sim_or_replay": is_sim_or_replay,
             "multi_host_positions": parse_multi_host_banner(t_top),
+            "entry_price": chart_fields["entry_price"],
+            "stop_loss": chart_fields["stop_loss"],
+            "take_profit": chart_fields["take_profit"],
+            "chart_timeframe": chart_fields["chart_timeframe"],
+            "chart_clock": chart_fields["chart_clock"],
+            "price_geometry_direction": chart_fields["price_geometry_direction"],
         }
 
     def inspect_screen(
@@ -694,13 +706,21 @@ class CrossPlatformScreenOCR:
             dom_red_ratio=red_ratio,
             dom_boxes=dom_boxes,
         )
+        geom = analyze_chart_geometry(bgr)
         if channel_id:
             parsed = self.debouncer.push(channel_id, parsed)
         confs = [c for c in (c_dom, c_top, c_bot) if c > 0]
+        visual_bias = geom["rr_box_direction"] or parsed.get("price_geometry_direction")
         parsed.update({
             "ocr_backend": self.backend,
             "ocr_confidence": round(float(np.mean(confs)), 2) if confs else 0.0,
             "dom_green_ratio": green_ratio,
             "dom_red_ratio": red_ratio,
+            "rr_box_direction": geom["rr_box_direction"],
+            "rr_ratio": geom["rr_ratio"],
+            "rr_entry_y_norm": geom["rr_entry_y_norm"],
+            "axis_pills": geom["axis_pills"],
+            "has_position_line": geom["has_position_line"],
+            "chart_visual_bias": visual_bias,
         })
         return parsed

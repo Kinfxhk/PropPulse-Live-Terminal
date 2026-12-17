@@ -29,12 +29,20 @@ Monitor up to **12 process-isolated trading livestreams simultaneously** (YouTub
   - **`FLIP_CAUGHT`**: Predicted the opposite direction earlier, then claimed victory after reversal.
   - **`UNVERIFIED_BRAG`**: Claimed victory with zero prior pre-move prediction recorded in the last 60 minutes.
 
-### 4. Strict `！` No-Guessing Conflict Protocol & 6-Platform OCR
+### 4. Strict `！` No-Guessing Conflict Protocol, 100× Chart Vision & 6-Platform OCR
 - **Supported Trading Platforms**: TopstepX, NinjaTrader (`2 L @ price`, `Realized:`/`Unrealized:`), Tradovate (`Open P/L`, `Total P/L`), Quantower, TradingView, MetaTrader 4/5 — with per-box HSV red/green pill disambiguation and 2-of-3 frame temporal debouncing.
+- **Deterministic Chart Vision Engine (`<12 ms`, 0 extra model RAM)**: Extracts **`entry_price`**, **`stop_loss`**, **`take_profit`**, **`chart_timeframe`** (`1m/5m/15m/1H/2000T`), **`chart_clock`**, and exact **`entry_time_utc`** on trade entry. Pure-OpenCV geometry detects TradingView / TopstepX stacked Green/Red Risk-Reward Boxes (direction + R:R ratio) and right price-axis colored pills + horizontal position lines.
+- **Optional Multimodal Vision-LLM (`VLM`) Boost**: Auto-triggers (with cooldown) only on `ORDER_CLICK` / `！` conflict when enabled — keeping idle overhead at 0 — plus a 1-click **`AI 識圖 / VLM`** button inside every tile.
 - **Never Guesses on Contradictions**: Verbal vs. screen OCR mismatch, ambiguous contract/PnL, side-profile >40°, or uncalibrated baselines always emit an explicit **`！`** badge with inspectable evidence and 1-click live manual override.
 - **Multi-Instrument Top Distribution Bar**: Supports futures (`NQ/MNQ`, `ES/MES`, `YM/MYM`, `RTY/M2K`, `GC/MGC`, `CL/MCL`, `SI`, `6E/6B/6J`), FX (`EURUSD`, `GBPUSD`, `USDJPY`, `XAUUSD`), indices (`US100`, `US500`, `US30`, `GER40`), and crypto (`BTC`, `ETH`, `SOL`). Separates active held positions from verbal bias, with `Equal / Weighted` and `By Channel / By Host` toggles.
 
-### 5. Native Desktop-Grade WebUI (3 Themes + Bilingual EN / 繁體中文)
+### 5. Pluggable AI Engine Hub & Live Desk AI Chat · 本機/雲端 AI 與即時交易室問答
+- **Local Servers (1-Click Auto-Discovery)**: **LM Studio** (`:1234/v1`), **Ollama** (`:11434`), and **llama.cpp `llama-server`** (`:8080/v1`) — detected automatically in **Settings → AI Engine**.
+- **Cloud & Custom APIs**: **OpenAI**, **Anthropic Claude**, **Google Gemini**, **OpenRouter**, and any **Custom OpenAI-Compatible API** (vLLM, DeepSeek, Groq, xAI). API keys are stored strictly locally in `user_settings.json` (`chmod 0600`) and masked (`sk-••••1234`) in all API/WebSocket payloads.
+- **Safe Local CLI Adapters**: Connect installed local CLIs (**`claude`**, **`codex`**, **`gemini`**, **`ollama`**, **`llama-cli`**, **`grok`**) using a strict allowlist, `exec` + `stdin` piping (never `shell=True`), and hard timeouts.
+- **Live Desk AI Chat (`AI 助手 / AI Chat`)**: Never miss fast-moving commentary — ask *"What did this host just share?"*, compare active **Entry / SL / TP** across desks, or generate a **multi-channel summary** grounded strictly in the last `5 / 15 / 30 / 60 min` of timestamped transcripts, chart telemetry, and `！` conflict logs. Includes a zero-LLM **Offline Digest** fallback out of the box.
+
+### 6. Native Desktop-Grade WebUI (3 Themes + Bilingual EN / 繁體中文)
 - **Three Built-In Themes**: `macOS Light`, `macOS Dark`, and `Proton Gray` — switch seamlessly mid-stream without remounting `<video>` or dropping audio.
 - **Individual Mute / Solo + Unified Speech & Signal Dock**: Mute any or all tiles in the browser while Silero VAD + `faster-whisper` (`base` int8) keeps transcribing every stream in the background; `1 / √N` automatic gain leveling prevents distortion when multiple streams are unmuted.
 - **Session-Only Observed Log + CSV / JSON Export**: Strictly tracks only what is observed while the tool is open; live, replay, and demo data are strictly isolated.
@@ -95,7 +103,7 @@ rm -rf "$TMP_DIR"
 # EVAL-01 multilingual NLP / 6-platform OCR / conflict fixture evaluation
 .venv/bin/python scripts/eval_harness.py
 
-# 8-stage end-to-end live pipeline & crash-isolation test
+# 9-stage end-to-end live pipeline, V3 AI & crash-isolation test
 .venv/bin/python tests/test_e2e_live.py
 
 # PERF-01 1 -> 4 -> 6 -> 9 -> 12 channel scaling & RAM benchmark

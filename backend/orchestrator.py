@@ -22,7 +22,7 @@ import time
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -40,7 +40,16 @@ from backend.discovery import (
     scan_all_channels,
 )
 from backend.fusion_engine import FusionEngine
+from backend.llm_provider import (
+    ai_chat_complete,
+    ai_desk_chat,
+    ai_vision_inspect_chart,
+    is_masked_api_key,
+    probe_local_ai_backends,
+    sanitize_ai_config_dict,
+)
 from backend.models_schema import (
+    AIProviderConfig,
     ActionInfo,
     CongruenceInfo,
     CustomChannelCreate,
@@ -367,6 +376,8 @@ class AppState:
         self._pts_ring: dict[str, deque[tuple[int, dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
         self._recent_asr_dedup: dict[str, tuple[float, str]] = {}
         self._active_screen_conflict: dict[str, bool] = {}
+        self._vlm_last_ts: dict[str, float] = {}
+        self._vlm_inflight: set[str] = set()
         self._bg_tasks: list[asyncio.Task] = []
 
         self.supervisor = StreamSupervisor(
@@ -574,6 +585,12 @@ class AppState:
         tile.direction = "FLAT"
         tile.direction_bias = "FLAT"
         tile.position_size = "FLAT"
+        tile.entry_price = None
+        tile.entry_time_utc = None
+        tile.stop_loss = None
+        tile.take_profit = None
+        tile.vlm_last_summary = None
+        tile.vlm_updated_utc = None
         tile.positions.clear()
         tile.raw_contract = None
         tile.evidence_source = "none"
@@ -937,6 +954,17 @@ class AppState:
             await self._maybe_emit_judgment(tile, face, act, ocr_for_fusion, prev_action_state, prev_cong_level)
 
             click_inc = 1 if (tile.action.state == "ORDER_CLICK" and prev_action_state != "ORDER_CLICK") else 0
+            # Event-driven background VLM boost on ORDER_CLICK or `！` conflict (strict cooldown, non-blocking)
+            if (
+                self.settings.ai.provider != "disabled"
+                and self.settings.ai.enable_vlm_chart_boost
+                and (click_inc > 0 or contradiction_inc > 0)
+                and channel_id not in self._vlm_inflight
+                and (now_m - self._vlm_last_ts.get(channel_id, 0.0)) >= self.settings.ai.vlm_cooldown_s
+            ):
+                buf_vlm = self.streams.get(channel_id)
+                if buf_vlm and buf_vlm.latest_snapshot_jpg:
+                    asyncio.create_task(self._safe_bg_vlm_inspect(channel_id))
             if channel_id not in self._last_tick_ts:
                 self._last_tick_ts[channel_id] = now_m
                 if click_inc > 0 or contradiction_inc > 0:
@@ -1264,6 +1292,9 @@ class AppState:
                 congruence_at_entry=tile.congruence.score,
                 evidence=tr.get("evidence", ""),
                 source_kind=tile.source_kind,
+                entry_price=tr.get("entry_price") if tr.get("entry_price") is not None else tile.entry_price,
+                stop_loss=tr.get("stop_loss") if tr.get("stop_loss") is not None else tile.stop_loss,
+                take_profit=tr.get("take_profit") if tr.get("take_profit") is not None else tile.take_profit,
             )
         elif ev == "CLOSE":
             self.store.close_open_trade_for_channel(
@@ -1295,7 +1326,204 @@ class AppState:
                 congruence_at_entry=tile.congruence.score,
                 evidence=f"反手開倉: {tr.get('evidence', '')}",
                 source_kind=tile.source_kind,
+                entry_price=tr.get("entry_price") if tr.get("entry_price") is not None else tile.entry_price,
+                stop_loss=tr.get("stop_loss") if tr.get("stop_loss") is not None else tile.stop_loss,
+                take_profit=tr.get("take_profit") if tr.get("take_profit") is not None else tile.take_profit,
             )
+
+    def sanitized_settings_dict(self) -> dict[str, Any]:
+        d = self.settings.model_dump()
+        d["ai"] = sanitize_ai_config_dict(self.settings.ai)
+        return d
+
+    async def _safe_bg_vlm_inspect(self, channel_id: str) -> None:
+        try:
+            await self.run_vlm_chart_inspect(channel_id, force=False)
+        except Exception:
+            pass
+
+    async def run_vlm_chart_inspect(self, channel_id: str, *, force: bool = False) -> dict[str, Any]:
+        tile = self.tiles.get(channel_id)
+        if not tile:
+            raise HTTPException(404, "Channel not found")
+        if self.settings.ai.provider == "disabled":
+            raise HTTPException(400, "AI provider is disabled — configure LM Studio / Ollama / llama.cpp / API / CLI in Settings first")
+        buf = self.streams.get(channel_id)
+        jpeg = buf.latest_snapshot_jpg if buf else b""
+        if not jpeg:
+            raise HTTPException(409, "No live video frame available for this channel yet")
+        if channel_id in self._vlm_inflight:
+            raise HTTPException(429, "VLM inspection already running for this channel")
+
+        now_m = time.monotonic()
+        if not force and (now_m - self._vlm_last_ts.get(channel_id, 0.0)) < self.settings.ai.vlm_cooldown_s:
+            return {"skipped": "cooldown"}
+
+        self._vlm_inflight.add(channel_id)
+        self._vlm_last_ts[channel_id] = now_m
+        try:
+            hint = (
+                f"Channel={tile.channel_name}, Host={tile.active_host_name}, "
+                f"Current OCR inst={tile.instrument}, dir={tile.direction}, size={tile.position_size}, "
+                f"entry={tile.entry_price}, sl={tile.stop_loss}, tp={tile.take_profit}, "
+                f"last_quote={(tile.last_utterance or '')[:140]}"
+            )
+            res = await ai_vision_inspect_chart(jpeg, hint, self.settings.ai)
+
+            if res.get("platform") and res["platform"] != "unknown":
+                tile.platform_detected = str(res["platform"])
+            if res.get("timeframe"):
+                tile.chart_timeframe = str(res["timeframe"])
+            if res.get("chart_time"):
+                tile.chart_clock = str(res["chart_time"])
+            if res.get("entry_price") is not None:
+                tile.entry_price = float(res["entry_price"])
+            if res.get("stop_loss") is not None:
+                tile.stop_loss = float(res["stop_loss"])
+            if res.get("take_profit") is not None:
+                tile.take_profit = float(res["take_profit"])
+            if res.get("unrealized_pnl"):
+                tile.unrealized_pnl_text = str(res["unrealized_pnl"])
+            if res.get("account_type") and res["account_type"] != "unknown":
+                tile.account_type = res["account_type"]
+                if res["account_type"] in ("sim", "replay"):
+                    tile.is_sim_or_replay = True
+            if res.get("instrument") and tile.instrument in ("—", "！", ""):
+                canon, raw_c, _ = self.fusion.normalizer.detect_from_text(str(res["instrument"]), is_speech=False)
+                tile.instrument = canon or str(res["instrument"])
+                tile.raw_contract = raw_c or str(res["instrument"])
+            if res.get("direction") in ("LONG", "SHORT"):
+                tile.chart_visual_bias = res["direction"]
+                if res.get("confidence", 0.0) >= 0.7 and res.get("position_size") and str(res["position_size"]).upper() != "FLAT" and not tile.conflicts:
+                    if tile.status == "WATCHING":
+                        tile.status = "IN_TRADE"
+                        tile.status_light = "green"
+                        tile.direction = res["direction"]
+                        tile.direction_bias = res["direction"]
+                        tile.position_size = str(res["position_size"])
+                        tile.entry_time_utc = tile.entry_time_utc or utc_now_iso()
+                        tile.evidence_source = "ocr"
+
+            summary_bits = [
+                f"{res.get('instrument') or tile.instrument}",
+                f"{res.get('direction') or '—'} {res.get('position_size') or ''}".strip(),
+            ]
+            if res.get("entry_price") is not None:
+                summary_bits.append(f"@{res['entry_price']}")
+            if res.get("stop_loss") is not None:
+                summary_bits.append(f"SL {res['stop_loss']}")
+            if res.get("take_profit") is not None:
+                summary_bits.append(f"TP {res['take_profit']}")
+            if res.get("timeframe"):
+                summary_bits.append(f"[{res['timeframe']}]")
+            tile.vlm_last_summary = (res.get("reasoning") or " · ".join(summary_bits))[:220]
+            tile.vlm_updated_utc = utc_now_iso()
+
+            j_rec = self.store.add_judgment({
+                "channel_id": channel_id,
+                "trader_name": tile.active_host_name,
+                "stream_wall_utc": tile.latency.stream_wall_utc or utc_now_iso(),
+                "instrument": res.get("instrument") or tile.instrument,
+                "status_light": tile.status_light,
+                "face_detected": tile.overlay.face_detected,
+                "action_state": tile.action.state,
+                "congruence_score": tile.congruence.score,
+                "congruence_level": tile.congruence.level,
+                "headline": f"VLM 深度識圖 · {' '.join(summary_bits[:3])}",
+                "commentary": f"{' · '.join(summary_bits)} — {res.get('reasoning') or '視覺掃描完成'}",
+                "metrics": [
+                    f"VLM:{res.get('platform', 'chart')}",
+                    *( [f"@{res['entry_price']}"] if res.get("entry_price") is not None else [] ),
+                    *( [f"SL {res['stop_loss']}"] if res.get("stop_loss") is not None else [] ),
+                    *( [f"TP {res['take_profit']}"] if res.get("take_profit") is not None else [] ),
+                ][:5],
+                "is_alert": res.get("direction") == "！",
+                "source_kind": tile.source_kind,
+            })
+            await self.broadcast_payload({"type": "judgment", "data": j_rec})
+            await self.broadcast_state()
+            return {"ok": True, "channel_id": channel_id, "vlm": res, "tile": tile.model_dump()}
+        finally:
+            self._vlm_inflight.discard(channel_id)
+
+    def build_ai_desk_context(
+        self,
+        channel_id: str | None = None,
+        window_minutes: int = 15,
+    ) -> dict[str, Any]:
+        """Collect grounded real-time wall state, chart levels, transcripts, judgments & predictions for AI Chat."""
+        win = max(1, min(180, int(window_minutes)))
+        cutoff_iso = (datetime.now(timezone.utc) - timedelta(minutes=win)).isoformat()
+        visible = self.get_visible_tiles()
+        if channel_id:
+            target_tile = self.tiles.get(channel_id)
+            scoped_tiles = [target_tile] if target_tile else []
+            scope_label = f"{target_tile.channel_name} ({target_tile.active_host_name})" if target_tile else channel_id
+        else:
+            scoped_tiles = visible
+            scope_label = f"All Live Channels ({len(visible)})"
+
+        utts = [
+            u for u in self.store.get_utterances(limit=160, channel_id=channel_id, current_session_only=True)
+            if str(u.get("timestamp_utc") or "") >= cutoff_iso
+        ]
+        jdgs = [
+            j for j in self.store.get_judgments(limit=80, channel_id=channel_id, current_session_only=True)
+            if str(j.get("timestamp_utc") or "") >= cutoff_iso
+        ]
+        oracle = self.store.get_oracle_leaderboard(scope="session", source_filter="all", limit=30)
+        preds = [
+            p for p in oracle.get("recent_predictions", [])
+            if (not channel_id or p.get("channel_id") == channel_id) and str(p.get("called_utc") or "") >= cutoff_iso
+        ]
+        ity = [
+            e for e in oracle.get("recent_i_told_you", [])
+            if (not channel_id or e.get("channel_id") == channel_id) and str(e.get("timestamp_utc") or "") >= cutoff_iso
+        ]
+        consensus = self.fusion.compute_top_consensus(visible, self.settings, include_non_live=self.demo_active)
+
+        tile_summaries = [
+            {
+                "channel_id": t.channel_id,
+                "channel_name": t.channel_name,
+                "active_host_name": t.active_host_name,
+                "status": t.status,
+                "status_light": t.status_light,
+                "instrument": t.instrument,
+                "direction": t.direction,
+                "direction_bias": t.direction_bias,
+                "position_size": t.position_size,
+                "entry_price": t.entry_price,
+                "entry_time_utc": t.entry_time_utc,
+                "stop_loss": t.stop_loss,
+                "take_profit": t.take_profit,
+                "chart_timeframe": t.chart_timeframe,
+                "chart_clock": t.chart_clock,
+                "chart_visual_bias": t.chart_visual_bias,
+                "day_realized_pnl_text": t.day_realized_pnl_text,
+                "unrealized_pnl_text": t.unrealized_pnl_text,
+                "congruence_score": t.congruence.score,
+                "congruence_level": t.congruence.level,
+                "action_state": t.action.state,
+                "conflicts": [c.reason for c in t.conflicts],
+                "vlm_last_summary": t.vlm_last_summary,
+                "last_utterance": t.last_utterance,
+            }
+            for t in scoped_tiles
+            if t is not None
+        ]
+        return {
+            "generated_utc": utc_now_iso(),
+            "scope_label": scope_label,
+            "channel_id": channel_id,
+            "window_minutes": win,
+            "consensus": consensus,
+            "tiles": tile_summaries,
+            "utterances": utts,
+            "judgments": jdgs,
+            "predictions": preds,
+            "i_told_you": ity,
+        }
 
     def build_state_payload(self) -> dict[str, Any]:
         visible = self.get_visible_tiles()
@@ -1308,7 +1536,7 @@ class AppState:
             "last_discovery_utc": self.last_discovery_utc,
             "memory": self.supervisor.last_memory_snapshot,
             "asr_stats": self.asr.stats,
-            "settings": self.settings.model_dump(),
+            "settings": self.sanitized_settings_dict(),
             "consensus": consensus,
             "visible_tiles": [t.model_dump() for t in visible],
             "all_channels_summary": [
@@ -1653,7 +1881,7 @@ async def api_discovery_scan():
 
 @app.get("/api/settings")
 async def api_get_settings():
-    return state.settings.model_dump()
+    return state.sanitized_settings_dict()
 
 
 @app.put("/api/settings")
@@ -1661,6 +1889,12 @@ async def api_update_settings(new_settings: UserSettings):
     old_model = state.settings.whisper_model
     old_mode = state.settings.analysis_mode
     old_tz = state.settings.target_timezone
+    # Preserve stored secret API key if frontend sends back masked placeholder (`sk-••••1234`)
+    if is_masked_api_key(new_settings.ai.api_key):
+        if new_settings.ai.provider == state.settings.ai.provider:
+            new_settings.ai.api_key = state.settings.ai.api_key
+        else:
+            new_settings.ai.api_key = ""
     state.settings = state.store.save_settings(new_settings)
     if new_settings.whisper_model != old_model:
         state.asr.set_model(new_settings.whisper_model)
@@ -1670,7 +1904,81 @@ async def api_update_settings(new_settings: UserSettings):
         state._refresh_schedule()
     await state.sync_workers_to_visible()
     await state.broadcast_state()
-    return state.settings.model_dump()
+    return state.sanitized_settings_dict()
+
+
+# ---- V3 Pluggable AI Engine Hub, VLM Chart Inspection & Live Desk AI Chat ----
+@app.get("/api/ai/discover")
+async def api_ai_discover():
+    """Auto-discover local LM Studio, Ollama, llama.cpp servers & allowlisted local CLIs."""
+    return await probe_local_ai_backends(state.settings.ai)
+
+
+@app.post("/api/ai/test")
+async def api_ai_test(request: Request):
+    """Test connectivity to the configured or candidate AI backend."""
+    try:
+        raw = await request.json()
+    except Exception:
+        raw = {}
+    if isinstance(raw, dict) and raw:
+        candidate = AIProviderConfig(**{**state.settings.ai.model_dump(), **raw})
+        if is_masked_api_key(candidate.api_key):
+            candidate.api_key = state.settings.ai.api_key if candidate.provider == state.settings.ai.provider else ""
+    else:
+        candidate = state.settings.ai
+
+    if candidate.provider == "disabled":
+        return {"ok": False, "error": "AI provider is disabled"}
+    try:
+        reply, meta = await ai_chat_complete(
+            [{"role": "user", "content": "Reply with exactly: PropPulse AI OK"}],
+            candidate,
+            timeout_s=20.0,
+        )
+        return {"ok": True, "reply": reply[:160], "meta": meta}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:300]}
+
+
+@app.post("/api/ai/chat")
+async def api_ai_chat(request: Request):
+    """Grounded live-desk AI chat for single channel catch-up or multi-channel synthesis."""
+    body = await request.json()
+    question = str(body.get("question") or "").strip()
+    if not question:
+        raise HTTPException(400, "question is required")
+    channel_id = body.get("channel_id") or None
+    if channel_id and channel_id not in state.tiles:
+        raise HTTPException(404, "Channel not found")
+    window_minutes = int(body.get("window_minutes") or 15)
+    history = body.get("history") if isinstance(body.get("history"), list) else []
+    lang = str(body.get("lang") or state.settings.ui_language or "zh")
+    ctx = state.build_ai_desk_context(channel_id=channel_id, window_minutes=window_minutes)
+    try:
+        res = await ai_desk_chat(question, ctx, state.settings.ai, history=history, lang=lang)
+        res["context_stats"] = {
+            "scope_label": ctx["scope_label"],
+            "window_minutes": ctx["window_minutes"],
+            "tiles_count": len(ctx["tiles"]),
+            "utterances_count": len(ctx["utterances"]),
+            "judgments_count": len(ctx["judgments"]),
+            "predictions_count": len(ctx["predictions"]),
+        }
+        return res
+    except Exception as exc:
+        raise HTTPException(502, f"AI backend error: {str(exc)[:280]}")
+
+
+@app.post("/api/slots/{channel_id}/vlm_inspect")
+async def api_slot_vlm_inspect(channel_id: str):
+    """On-demand Vision-LLM deep chart & DOM analysis for a single live stream frame."""
+    try:
+        return await state.run_vlm_chart_inspect(channel_id, force=True)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"VLM chart inspect failed: {str(exc)[:280]}")
 
 
 # ---- Per-Tile Controls (Pin, Mute, Overlay, Resync, Restart, ROI, Manual Override, Custom Channels) ----

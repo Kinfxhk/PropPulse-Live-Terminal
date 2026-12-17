@@ -7,6 +7,7 @@ import {
   Headphones,
   Pin,
   RefreshCw,
+  Sparkles,
   Volume2,
   VolumeX,
   Zap,
@@ -117,6 +118,7 @@ const TraderTileInner: React.FC<Props> = ({
   const videoBoxRef = useRef<HTMLDivElement | null>(null);
   const [showDetails, setShowDetails] = useState(false);
   const [overrideBusy, setOverrideBusy] = useState(false);
+  const [vlmBusy, setVlmBusy] = useState(false);
 
   const lastProgressRef = useRef<{ ct: number; ts: number }>({ ct: -1, ts: Date.now() });
 
@@ -539,6 +541,18 @@ const TraderTileInner: React.FC<Props> = ({
       onNotifyError?.(`手動覆核失敗：${err?.message || "未知錯誤"}`);
     } finally {
       setOverrideBusy(false);
+    }
+  };
+
+  const handleVlmInspect = async () => {
+    setVlmBusy(true);
+    try {
+      await api.vlmInspectSlot(tile.channel_id);
+      setShowDetails(true);
+    } catch (err: any) {
+      onNotifyError?.(`VLM 識圖失敗：${err?.message || "請先在設定→AI引擎配置視覺模型"}`);
+    } finally {
+      setVlmBusy(false);
     }
   };
 
@@ -1159,6 +1173,48 @@ const TraderTileInner: React.FC<Props> = ({
           </button>
         </div>
 
+        {isLive && (tile.entry_price != null || tile.stop_loss != null || tile.take_profit != null || tile.chart_timeframe || tile.chart_visual_bias) && (
+          <div className="pp-mono flex flex-wrap items-center gap-1.5 text-[10px]" style={{ color: "var(--soft)" }}>
+            {tile.chart_timeframe && (
+              <span className="rounded px-1 py-px" style={{ background: "var(--bar)", border: "1px solid var(--rule)" }}>
+                {tile.chart_timeframe}
+              </span>
+            )}
+            {tile.entry_price != null && (
+              <span style={{ color: "var(--ink)" }} title="圖表進場價 Entry Price">
+                @{tile.entry_price}
+              </span>
+            )}
+            {tile.stop_loss != null && (
+              <span style={{ color: "var(--down)" }} title="止損 Stop Loss">
+                SL {tile.stop_loss}
+              </span>
+            )}
+            {tile.take_profit != null && (
+              <span style={{ color: "var(--up)" }} title="止盈 Take Profit">
+                TP {tile.take_profit}
+              </span>
+            )}
+            {tile.entry_time_utc && (
+              <span style={{ color: "var(--muted)" }} title={`進場時間 ${tile.entry_time_utc}`}>
+                {tile.entry_time_utc.slice(11, 19)}Z
+              </span>
+            )}
+            {tile.chart_visual_bias && tile.status === "WATCHING" && (
+              <span
+                className="rounded px-1 py-px"
+                style={{
+                  background: tile.chart_visual_bias === "LONG" ? "var(--up-bg)" : "var(--down-bg)",
+                  color: tile.chart_visual_bias === "LONG" ? "var(--up)" : "var(--down)",
+                }}
+                title="圖表 RR 框 / 視覺結構方向"
+              >
+                圖表{tile.chart_visual_bias === "LONG" ? "偏多" : "偏空"}
+              </span>
+            )}
+          </div>
+        )}
+
         {isLive && (
           <div className="flex items-center justify-between gap-1.5 text-[10.5px]">
             <span
@@ -1251,6 +1307,17 @@ const TraderTileInner: React.FC<Props> = ({
                 OCR 原文：{tile.overlay.ocr_snippet}
               </div>
             )}
+            {tile.vlm_last_summary && (
+              <div
+                className="rounded border px-1.5 py-1 text-[10px]"
+                style={{ background: "var(--paper)", borderColor: "var(--rule)", color: "var(--ink)" }}
+              >
+                <span className="font-semibold" style={{ color: "var(--accent)" }}>
+                  VLM 識圖：
+                </span>
+                {tile.vlm_last_summary}
+              </div>
+            )}
 
             {/* 1-Click Live Manual Override + Cam Kind Override */}
             {isLive && (
@@ -1326,6 +1393,18 @@ const TraderTileInner: React.FC<Props> = ({
                 {tile.platform_detected && tile.platform_detected !== "unknown" ? ` · ${tile.platform_detected}` : ""}
               </span>
               <span className="flex flex-wrap items-center gap-1">
+                {isLive && (
+                  <button
+                    type="button"
+                    disabled={vlmBusy}
+                    onClick={handleVlmInspect}
+                    className="pp-btn h-[18px] px-1.5 text-[10px]"
+                    title="送出目前畫面給視覺 AI 模型深度識別進場價/SL/TP/手數"
+                  >
+                    <Sparkles className="h-2.5 w-2.5" />
+                    {vlmBusy ? "識圖中…" : "AI識圖"}
+                  </button>
+                )}
                 {isLive && (
                   <button
                     type="button"

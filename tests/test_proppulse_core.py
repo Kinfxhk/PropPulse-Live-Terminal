@@ -821,6 +821,185 @@ class TestPropPulseCore(unittest.TestCase):
             finally:
                 st.close()
 
+    def test_v3_chart_vision_entry_sl_tp_timeframe_and_rr_box_geometry(self):
+        import cv2
+        import numpy as np
+        from backend.chart_vision_engine import analyze_chart_geometry, parse_chart_trade_fields
+
+        # 1. Text field extraction (Entry, SL, TP, Timeframe, Clock, Geometric Direction)
+        f_long = parse_chart_trade_fields(
+            t_dom="POS: +2 Avg Entry: 21,480.25 SL: 21,455.00 TP: 21,540.50",
+            t_top="NQH26 · 5m · TopstepX",
+            t_bottom="09:42:15 ET",
+        )
+        self.assertEqual(f_long["entry_price"], 21480.25)
+        self.assertEqual(f_long["stop_loss"], 21455.0)
+        self.assertEqual(f_long["take_profit"], 21540.5)
+        self.assertEqual(f_long["chart_timeframe"], "5m")
+        self.assertEqual(f_long["chart_clock"], "09:42:15 ET")
+        self.assertEqual(f_long["price_geometry_direction"], "LONG")
+
+        f_short = parse_chart_trade_fields(
+            t_dom="S 3 @ 6015.50 Stop Loss 6025.00 Target 5990.00",
+            t_top="ESH26 2000T",
+            t_bottom="10:15:00",
+        )
+        self.assertEqual(f_short["entry_price"], 6015.5)
+        self.assertEqual(f_short["stop_loss"], 6025.0)
+        self.assertEqual(f_short["take_profit"], 5990.0)
+        self.assertEqual(f_short["chart_timeframe"], "2000T")
+        self.assertEqual(f_short["price_geometry_direction"], "SHORT")
+
+        # Outlier SL > 15% away from entry MUST be rejected cleanly!
+        f_outlier = parse_chart_trade_fields(
+            t_dom="Entry: 21500.00 SL: 1200.00",
+            t_top="NQ 1m",
+        )
+        self.assertEqual(f_outlier["entry_price"], 21500.0)
+        self.assertIsNone(f_outlier["stop_loss"])
+
+        # 2. Pure-OpenCV TradingView/TopstepX LONG Risk-Reward Box (Green above Red) + Right Price-Axis Pill & Position Line
+        canvas = np.full((360, 640, 3), 24, dtype=np.uint8)
+        # Green TP zone (y=80..170, x=220..420), Red SL zone directly below (y=171..216, x=220..420) => ~2.0 R:R LONG
+        canvas[80:170, 220:420] = (70, 175, 50)
+        canvas[171:216, 220:420] = (50, 55, 190)
+        # Right Price-Axis blue Entry pill at y=164..178 + horizontal blue entry line across chart body
+        canvas[164:178, 578:635] = (210, 120, 35)
+        canvas[170:172, 120:578] = (210, 120, 35)
+        g_long = analyze_chart_geometry(canvas)
+        self.assertEqual(g_long["rr_box_direction"], "LONG")
+        self.assertIsNotNone(g_long["rr_ratio"])
+        self.assertGreaterEqual(g_long["rr_ratio"], 1.7)
+        self.assertTrue(g_long["has_position_line"])
+        self.assertTrue(any(p["color"] == "blue" for p in g_long["axis_pills"]))
+
+        # SHORT Risk-Reward Box (Red above Green)
+        canvas_s = np.full((360, 640, 3), 24, dtype=np.uint8)
+        canvas_s[80:125, 220:420] = (50, 55, 190)
+        canvas_s[126:216, 220:420] = (70, 175, 50)
+        g_short = analyze_chart_geometry(canvas_s)
+        self.assertEqual(g_short["rr_box_direction"], "SHORT")
+
+        # 3. FusionEngine copies entry_price/SL/TP/TF/entry_time_utc & clears them on FLAT
+        fe = FusionEngine()
+        settings = UserSettings()
+        tile = TileState(channel_id="c_v3", channel_name="V3", active_host_name="V3", is_live=True, source_kind="live")
+        ocr_in = {
+            "ticker": "NQH26",
+            "screen_direction": "LONG",
+            "screen_position": "+2",
+            "entry_price": 21480.25,
+            "stop_loss": 21455.0,
+            "take_profit": 21540.5,
+            "chart_timeframe": "5m",
+            "chart_clock": "09:42:15 ET",
+            "chart_visual_bias": "LONG",
+        }
+        tr_open = fe.apply_multimodal_update(tile, settings, ocr_info=ocr_in)
+        self.assertEqual(tr_open["event"], "OPEN")
+        self.assertEqual(tile.entry_price, 21480.25)
+        self.assertEqual(tile.stop_loss, 21455.0)
+        self.assertEqual(tile.take_profit, 21540.5)
+        self.assertEqual(tile.chart_timeframe, "5m")
+        self.assertIsNotNone(tile.entry_time_utc)
+        self.assertEqual(tile.positions["NQ"]["entry_price"], 21480.25)
+
+        fe.apply_multimodal_update(tile, settings, ocr_info={"ticker": "NQH26", "screen_direction": "FLAT", "screen_position": "FLAT"})
+        self.assertIsNone(tile.entry_price)
+        self.assertIsNone(tile.entry_time_utc)
+        self.assertIsNone(tile.stop_loss)
+        self.assertIsNone(tile.take_profit)
+
+    def test_v3_llm_provider_masking_cli_allowlist_vlm_json_and_offline_chat(self):
+        import asyncio
+        from backend.llm_provider import (
+            ai_desk_chat,
+            build_safe_cli_argv,
+            discover_local_clis,
+            is_masked_api_key,
+            mask_api_key,
+            parse_vlm_chart_json,
+            sanitize_ai_config_dict,
+        )
+        from backend.models_schema import AIProviderConfig
+
+        # 1. Strict API key masking (never leak raw secret!)
+        secret = "sk-proj-superSecretKey9876543210"
+        masked = mask_api_key(secret)
+        self.assertTrue(is_masked_api_key(masked))
+        self.assertNotIn("superSecretKey", masked)
+        self.assertTrue(masked.endswith("3210"))
+        san = sanitize_ai_config_dict(AIProviderConfig(provider="openai", api_key=secret))
+        self.assertTrue(san["has_api_key"])
+        self.assertNotIn("superSecretKey", san["api_key"])
+
+        # 2. Strict CLI allowlist & option-injection guard
+        for forbidden in ("bash", "sh", "/bin/sh", "rm", "curl", "python3"):
+            with self.assertRaises(ValueError):
+                build_safe_cli_argv(forbidden, "hello")
+        clis = discover_local_clis()
+        self.assertEqual(len(clis), 6)
+        installed_tool = next((c["tool"] for c in clis if c["installed"]), None)
+        if installed_tool:
+            with self.assertRaises(ValueError):
+                build_safe_cli_argv(installed_tool, "hello", model="--malicious-flag")
+
+        # 3. Robust VLM JSON parser with markdown fence & outlier rejection
+        raw_vlm = '''```json
+        {
+          "platform": "TopstepX",
+          "instrument": "nq",
+          "timeframe": "5m",
+          "direction": "LONG",
+          "position_size": "+3",
+          "entry_price": "21,490.50",
+          "stop_loss": "21,460.00",
+          "take_profit": "21,560.00",
+          "chart_time": "09:45:10 ET",
+          "account_type": "funded",
+          "confidence": 0.91,
+          "reasoning": "Blue avg entry line at 21490.50 with +3 badge on DOM."
+        }
+        ```'''
+        parsed = parse_vlm_chart_json(raw_vlm)
+        self.assertEqual(parsed["platform"], "TopstepX")
+        self.assertEqual(parsed["instrument"], "NQ")
+        self.assertEqual(parsed["direction"], "LONG")
+        self.assertEqual(parsed["entry_price"], 21490.5)
+        self.assertEqual(parsed["stop_loss"], 21460.0)
+        self.assertEqual(parsed["take_profit"], 21560.0)
+        self.assertEqual(parsed["account_type"], "funded")
+
+        # 4. Grounded Offline Desk Chat Digest fallback when AI provider is disabled
+        ctx = {
+            "scope_label": "All Live Channels (2)",
+            "window_minutes": 15,
+            "tiles": [
+                {
+                    "channel_name": "Desk A",
+                    "active_host_name": "Trader A",
+                    "instrument": "NQ",
+                    "direction": "LONG",
+                    "position_size": "+2",
+                    "entry_price": 21480.25,
+                    "stop_loss": 21455.0,
+                    "take_profit": 21540.5,
+                    "chart_timeframe": "5m",
+                    "conflicts": [],
+                }
+            ],
+            "utterances": [
+                {"timestamp_utc": "2026-12-17T14:35:00Z", "trader_name": "Trader A", "instrument": "NQ", "text": "Long 2 NQ off VWAP bounce!"}
+            ],
+            "judgments": [],
+            "predictions": [],
+            "i_told_you": [],
+        }
+        chat_res = asyncio.run(ai_desk_chat("Summarize all desks", ctx, AIProviderConfig(provider="disabled"), lang="en"))
+        self.assertTrue(chat_res["offline_fallback"])
+        self.assertIn("21480.25", chat_res["answer"])
+        self.assertIn("VWAP bounce", chat_res["answer"])
+
 
 if __name__ == "__main__":
     unittest.main()

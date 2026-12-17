@@ -167,6 +167,9 @@ class LocalStore:
                     instrument TEXT NOT NULL,
                     direction TEXT NOT NULL,
                     position_size TEXT,
+                    entry_price REAL,
+                    stop_loss REAL,
+                    take_profit REAL,
                     opened_utc TEXT NOT NULL,
                     closed_utc TEXT,
                     outcome TEXT NOT NULL DEFAULT 'OPEN',
@@ -272,6 +275,12 @@ class LocalStore:
                         conn.execute("ALTER TABLE observed_trades ADD COLUMN pnl_scope TEXT DEFAULT 'trade'")
                     if "trading_day_et" not in cols:
                         conn.execute("ALTER TABLE observed_trades ADD COLUMN trading_day_et TEXT")
+                    if "entry_price" not in cols:
+                        conn.execute("ALTER TABLE observed_trades ADD COLUMN entry_price REAL")
+                    if "stop_loss" not in cols:
+                        conn.execute("ALTER TABLE observed_trades ADD COLUMN stop_loss REAL")
+                    if "take_profit" not in cols:
+                        conn.execute("ALTER TABLE observed_trades ADD COLUMN take_profit REAL")
             sr_cols = {r[1] for r in conn.execute("PRAGMA table_info(session_runs)").fetchall()}
             if "trading_day_et" not in sr_cols:
                 conn.execute("ALTER TABLE session_runs ADD COLUMN trading_day_et TEXT")
@@ -320,6 +329,11 @@ class LocalStore:
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
+            if os.name == "posix":
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
             os.replace(tmp, self.settings_path)
         return settings
 
@@ -642,6 +656,9 @@ class LocalStore:
         congruence_at_entry: int | None = None,
         evidence: str = "",
         source_kind: str = "unknown",
+        entry_price: float | None = None,
+        stop_loss: float | None = None,
+        take_profit: float | None = None,
     ) -> dict[str, Any]:
         tid = f"trd_{uuid.uuid4().hex[:10]}"
         opened = utc_now_iso()
@@ -651,12 +668,14 @@ class LocalStore:
                 """
                 INSERT INTO observed_trades
                     (id, session_id, channel_id, trader_name, instrument, direction,
-                     position_size, opened_utc, outcome, pnl_scope, congruence_at_entry, evidence, source_kind, trading_day_et)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'trade', ?, ?, ?, ?)
+                     position_size, entry_price, stop_loss, take_profit,
+                     opened_utc, outcome, pnl_scope, congruence_at_entry, evidence, source_kind, trading_day_et)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'trade', ?, ?, ?, ?)
                 """,
                 (
                     tid, self.session_id, channel_id, trader_name, instrument, direction,
-                    position_size, opened, congruence_at_entry, evidence, source_kind, tday,
+                    position_size, entry_price, stop_loss, take_profit,
+                    opened, congruence_at_entry, evidence, source_kind, tday,
                 ),
             )
             self._db.commit()
@@ -664,6 +683,7 @@ class LocalStore:
         return {
             "id": tid, "channel_id": channel_id, "trader_name": trader_name,
             "instrument": instrument, "direction": direction, "position_size": position_size,
+            "entry_price": entry_price, "stop_loss": stop_loss, "take_profit": take_profit,
             "opened_utc": opened, "outcome": "OPEN", "source_kind": source_kind, "trading_day_et": tday,
         }
 

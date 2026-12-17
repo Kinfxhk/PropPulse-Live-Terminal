@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Download, Pin, Plus, RotateCcw, Settings, Trash2, Upload, X } from "lucide-react";
+import { CheckCircle2, Cpu, Download, Pin, Plus, RefreshCw, RotateCcw, Settings, Sparkles, Terminal, Trash2, Upload, X } from "lucide-react";
 import { api, fmtCountdown, fmtSubs } from "../api";
 import { bi, type UILang } from "../i18n";
-import type { ChannelSummary, UserSettings } from "../types";
+import type { AIDiscoveryResult, AIProviderConfig, AIProviderKind, CLIToolKind, ChannelSummary, UserSettings } from "../types";
+
+export type SettingsTab = "system" | "ai" | "filters" | "channels";
 
 interface Props {
   lang?: UILang;
+  initialTab?: SettingsTab;
   settings: UserSettings;
   allChannels: ChannelSummary[];
   demoActive?: boolean;
@@ -37,8 +40,34 @@ const LIGHTS = [
   { id: "conflict", label: "！ 衝突待核" },
 ];
 
+const DEFAULT_AI_CONFIG: AIProviderConfig = {
+  provider: "disabled",
+  base_url: "",
+  api_key: "",
+  model: "",
+  vision_model: "",
+  cli_tool: "claude",
+  cli_model_path: "",
+  enable_vlm_chart_boost: false,
+  vlm_cooldown_s: 15,
+  temperature: 0.2,
+  max_tokens: 700,
+};
+
+const AI_DEFAULT_URLS: Record<string, string> = {
+  lmstudio: "http://127.0.0.1:1234/v1",
+  ollama: "http://127.0.0.1:11434",
+  llamacpp: "http://127.0.0.1:8080/v1",
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+  gemini: "https://generativelanguage.googleapis.com/v1beta/openai",
+  openrouter: "https://openrouter.ai/api/v1",
+  custom_api: "http://127.0.0.1:8000/v1",
+};
+
 export const SettingsDrawer: React.FC<Props> = ({
   lang = "zh",
+  initialTab = "system",
   settings,
   allChannels,
   demoActive,
@@ -46,7 +75,61 @@ export const SettingsDrawer: React.FC<Props> = ({
   onUpdateSettings,
   onNotifyError,
 }) => {
-  const [tab, setTab] = useState<"system" | "filters" | "channels">("system");
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [aiDraft, setAiDraft] = useState<AIProviderConfig>(() => ({ ...DEFAULT_AI_CONFIG, ...(settings.ai || {}) }));
+  const [aiDiscovery, setAiDiscovery] = useState<AIDiscoveryResult | null>(null);
+  const [aiProbing, setAiProbing] = useState(false);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [aiSavedNotice, setAiSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setAiDraft({ ...DEFAULT_AI_CONFIG, ...(settings.ai || {}) });
+  }, [settings.ai]);
+
+  const handleDiscoverAI = async () => {
+    setAiProbing(true);
+    try {
+      const res = await api.discoverAI();
+      setAiDiscovery(res);
+    } catch (e: any) {
+      onNotifyError?.(e?.message || bi(lang, "自動偵測失敗", "Auto-detect failed"));
+    } finally {
+      setAiProbing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "ai" && !aiDiscovery && !aiProbing) {
+      handleDiscoverAI();
+    }
+  }, [tab]);
+
+  const handleSaveAI = () => {
+    onUpdateSettings({ ai: aiDraft });
+    setAiSavedNotice(true);
+    window.setTimeout(() => setAiSavedNotice(false), 2000);
+  };
+
+  const handleTestAI = async () => {
+    setAiTesting(true);
+    setAiTestResult(null);
+    try {
+      const res = await api.testAI(aiDraft);
+      if (res.ok) {
+        setAiTestResult({
+          ok: true,
+          msg: `${res.meta?.provider || aiDraft.provider} (${res.meta?.model || "ok"}) · ${res.meta?.latency_ms ?? 0}ms · ${res.reply || "OK"}`,
+        });
+      } else {
+        setAiTestResult({ ok: false, msg: res.error || "Connection failed" });
+      }
+    } catch (e: any) {
+      setAiTestResult({ ok: false, msg: e?.message || "Test failed" });
+    } finally {
+      setAiTesting(false);
+    }
+  };
   const [newName, setNewName] = useState("");
   const [newUrl, setNewUrl] = useState("");
   const [newPlatform, setNewPlatform] = useState("youtube");
@@ -203,15 +286,16 @@ export const SettingsDrawer: React.FC<Props> = ({
         >
           <div className="segments w-full">
             {[
-              { id: "system", label: "效能與延遲" },
-              { id: "filters", label: "自訂篩選" },
-              { id: "channels", label: `全部頻道 (${allChannels.length})` },
+              { id: "system", label: bi(lang, "效能延遲", "System") },
+              { id: "ai", label: bi(lang, "AI 引擎", "AI Engine") },
+              { id: "filters", label: bi(lang, "自訂篩選", "Filters") },
+              { id: "channels", label: `${bi(lang, "頻道", "Channels")} (${allChannels.length})` },
             ].map((t) => (
               <button
                 key={t.id}
                 type="button"
                 aria-pressed={tab === t.id}
-                onClick={() => setTab(t.id as "system" | "filters" | "channels")}
+                onClick={() => setTab(t.id as SettingsTab)}
                 className="flex-1"
               >
                 {t.label}
@@ -471,6 +555,316 @@ export const SettingsDrawer: React.FC<Props> = ({
                 </button>
               </div>
             </>
+          )}
+
+          {tab === "ai" && (
+            <div className="space-y-3">
+              {/* Auto-Discovery Banner */}
+              <div
+                className="space-y-2 rounded-md border p-2.5"
+                style={{ background: "var(--bg)", borderColor: "var(--line)" }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--ink)" }}>
+                    <Cpu className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                    <span>{bi(lang, "本機 AI 伺服器與 CLI 自動偵測", "Local AI Servers & Safe CLI Discovery")}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDiscoverAI}
+                    disabled={aiProbing}
+                    className="pp-btn h-[22px] px-2 text-[11px]"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${aiProbing ? "animate-spin" : ""}`} />
+                    {bi(lang, "重新偵測", "Scan")}
+                  </button>
+                </div>
+
+                {aiDiscovery && (
+                  <div className="space-y-2 text-[11px]">
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(["lmstudio", "ollama", "llamacpp"] as const).map((srvKey) => {
+                        const srv = aiDiscovery.servers[srvKey];
+                        const label = srvKey === "lmstudio" ? "LM Studio" : srvKey === "ollama" ? "Ollama" : "llama.cpp";
+                        return (
+                          <button
+                            key={srvKey}
+                            type="button"
+                            onClick={() =>
+                              setAiDraft((prev) => ({
+                                ...prev,
+                                provider: srvKey,
+                                base_url: srv?.base_url || AI_DEFAULT_URLS[srvKey],
+                                model: srv?.models?.[0] || prev.model,
+                              }))
+                            }
+                            className="pp-btn h-auto flex-col items-start gap-0.5 p-1.5 text-left"
+                            aria-pressed={aiDraft.provider === srvKey}
+                          >
+                            <div className="flex w-full items-center justify-between">
+                              <span className="font-semibold">{label}</span>
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{ background: srv?.online ? "var(--up)" : "var(--off)" }}
+                              />
+                            </div>
+                            <span className="pp-mono text-[10px]" style={{ color: "var(--muted)" }}>
+                              {srv?.online
+                                ? `${srv.models.length} ${bi(lang, "模型在線", "models")}`
+                                : bi(lang, "未啟動", "Offline")}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1 text-[10.5px] font-medium" style={{ color: "var(--muted)" }}>
+                        <Terminal className="h-3 w-3" />
+                        <span>{bi(lang, "本機已安裝 CLI（白名單安全執行，點擊即可切換）：", "Installed Local CLIs (allowlisted, zero shell=True):")}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {aiDiscovery.clis.map((c) => (
+                          <button
+                            key={c.tool}
+                            type="button"
+                            disabled={!c.installed}
+                            aria-pressed={aiDraft.provider === "cli" && aiDraft.cli_tool === c.tool}
+                            onClick={() =>
+                              setAiDraft((prev) => ({
+                                ...prev,
+                                provider: "cli",
+                                cli_tool: c.tool,
+                              }))
+                            }
+                            className="pp-btn pp-mono h-[22px] px-2 text-[10.5px]"
+                            style={{ opacity: c.installed ? 1 : 0.45 }}
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ background: c.installed ? "var(--up)" : "var(--off)" }}
+                            />
+                            {c.tool}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Provider Selector */}
+              <div className="space-y-1">
+                <label className="font-semibold" style={{ color: "var(--ink)" }}>
+                  {bi(lang, "AI 引擎供應商（供 AI Chat 及 VLM 圖表深度識別使用）", "AI Provider (Live Desk Chat & VLM Chart Boost)")}
+                </label>
+                <select
+                  value={aiDraft.provider}
+                  onChange={(e) => {
+                    const nextP = e.target.value as AIProviderKind;
+                    setAiDraft((prev) => ({
+                      ...prev,
+                      provider: nextP,
+                      base_url: AI_DEFAULT_URLS[nextP] || "",
+                      api_key: nextP === prev.provider ? prev.api_key : "",
+                    }));
+                  }}
+                  className="pp-input w-full px-2 py-1.5"
+                >
+                  <option value="disabled">{bi(lang, "關閉外部 AI（使用免費離線即時摘要）", "Disabled (Offline Deterministic Digest)")}</option>
+                  <option value="lmstudio">LM Studio (Local · :1234)</option>
+                  <option value="ollama">Ollama (Local · :11434)</option>
+                  <option value="llamacpp">llama.cpp server (Local · :8080)</option>
+                  <option value="cli">{bi(lang, "本機 CLI（claude / codex / gemini / ollama / llama-cli / grok）", "Local CLI (claude / codex / gemini / ollama / llama-cli / grok)")}</option>
+                  <option value="openai">OpenAI API</option>
+                  <option value="anthropic">Anthropic Claude API</option>
+                  <option value="gemini">Google Gemini API</option>
+                  <option value="openrouter">OpenRouter API</option>
+                  <option value="custom_api">{bi(lang, "自訂 OpenAI 相容 API（vLLM / DeepSeek / Groq / xAI）", "Custom OpenAI-Compatible API")}</option>
+                </select>
+              </div>
+
+              {aiDraft.provider === "cli" ? (
+                <div className="space-y-2 rounded-md border p-2.5" style={{ background: "var(--bg)", borderColor: "var(--line)" }}>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <label className="font-semibold" style={{ color: "var(--ink)" }}>CLI 工具</label>
+                      <select
+                        value={aiDraft.cli_tool}
+                        onChange={(e) => setAiDraft((prev) => ({ ...prev, cli_tool: e.target.value as CLIToolKind }))}
+                        className="pp-input pp-mono w-full px-2 py-1"
+                      >
+                        <option value="claude">claude (Claude Code)</option>
+                        <option value="codex">codex (OpenAI Codex)</option>
+                        <option value="gemini">gemini (Gemini CLI)</option>
+                        <option value="ollama">ollama (ollama run)</option>
+                        <option value="llama-cli">llama-cli (GGUF)</option>
+                        <option value="grok">grok (Grok CLI)</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="font-semibold" style={{ color: "var(--ink)" }}>
+                        {bi(lang, "模型名稱（選填）", "Model Override (Optional)")}
+                      </label>
+                      <input
+                        value={aiDraft.model}
+                        onChange={(e) => setAiDraft((prev) => ({ ...prev, model: e.target.value }))}
+                        placeholder={aiDraft.cli_tool === "ollama" ? "qwen2.5:7b" : "default"}
+                        className="pp-input pp-mono w-full px-2 py-1"
+                      />
+                    </div>
+                  </div>
+                  {aiDraft.cli_tool === "llama-cli" && (
+                    <div className="space-y-1">
+                      <label className="font-semibold" style={{ color: "var(--ink)" }}>
+                        {bi(lang, "本機 .gguf 模型路徑", "Local .gguf Model Path")}
+                      </label>
+                      <input
+                        value={aiDraft.cli_model_path}
+                        onChange={(e) => setAiDraft((prev) => ({ ...prev, cli_model_path: e.target.value }))}
+                        placeholder="/path/to/model.gguf"
+                        className="pp-input pp-mono w-full px-2 py-1"
+                      />
+                    </div>
+                  )}
+                  <p className="text-[10.5px]" style={{ color: "var(--muted)" }}>
+                    {bi(
+                      lang,
+                      "安全保護：僅允許白名單內 6 個 CLI，採非互動 stdin 管線與逾時中止，絕不使用 shell=True。",
+                      "Security: strictly allowlisted 6 CLIs via exec + stdin pipe with hard timeout (never shell=True)."
+                    )}
+                  </p>
+                </div>
+              ) : aiDraft.provider !== "disabled" ? (
+                <div className="space-y-2 rounded-md border p-2.5" style={{ background: "var(--bg)", borderColor: "var(--line)" }}>
+                  <div className="space-y-1">
+                    <label className="font-semibold" style={{ color: "var(--ink)" }}>API Base URL</label>
+                    <input
+                      value={aiDraft.base_url}
+                      onChange={(e) => setAiDraft((prev) => ({ ...prev, base_url: e.target.value }))}
+                      placeholder={AI_DEFAULT_URLS[aiDraft.provider] || "http://127.0.0.1:1234/v1"}
+                      className="pp-input pp-mono w-full px-2 py-1"
+                    />
+                  </div>
+
+                  {["openai", "anthropic", "gemini", "openrouter", "custom_api"].includes(aiDraft.provider) && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between">
+                        <label className="font-semibold" style={{ color: "var(--ink)" }}>API Key</label>
+                        {aiDraft.has_api_key && (
+                          <span className="text-[10px]" style={{ color: "var(--up)" }}>
+                            {bi(lang, "已安全儲存在本機 (0600)", "Saved locally (0600)")}
+                          </span>
+                        )}
+                      </div>
+                      <input
+                        type="password"
+                        value={aiDraft.api_key}
+                        onChange={(e) => setAiDraft((prev) => ({ ...prev, api_key: e.target.value }))}
+                        placeholder={aiDraft.has_api_key ? "sk-•••• (留空保留原本金鑰)" : "sk-... / AIza..."}
+                        className="pp-input pp-mono w-full px-2 py-1"
+                      />
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <label className="font-semibold" style={{ color: "var(--ink)" }}>
+                        {bi(lang, "對話模型 (Chat)", "Chat Model")}
+                      </label>
+                      <input
+                        value={aiDraft.model}
+                        onChange={(e) => setAiDraft((prev) => ({ ...prev, model: e.target.value }))}
+                        placeholder={aiDraft.provider === "lmstudio" ? "auto" : "gpt-4o-mini / qwen2.5"}
+                        className="pp-input pp-mono w-full px-2 py-1"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="font-semibold" style={{ color: "var(--ink)" }}>
+                        {bi(lang, "識圖模型 (VLM 選填)", "Vision Model (Optional)")}
+                      </label>
+                      <input
+                        value={aiDraft.vision_model}
+                        onChange={(e) => setAiDraft((prev) => ({ ...prev, vision_model: e.target.value }))}
+                        placeholder="qwen2.5-vl / gpt-4o"
+                        className="pp-input pp-mono w-full px-2 py-1"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Discovered model chips for LM Studio / Ollama */}
+                  {aiDiscovery?.servers?.[aiDraft.provider]?.models?.length ? (
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {aiDiscovery.servers[aiDraft.provider].models.slice(0, 8).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setAiDraft((prev) => ({ ...prev, model: m }))}
+                          className="pp-btn pp-mono h-[20px] px-1.5 text-[10px]"
+                          aria-pressed={aiDraft.model === m}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {/* VLM Deep Chart Boost Toggle */}
+              {aiDraft.provider !== "disabled" && (
+                <div className="space-y-2 rounded-md border p-2.5" style={{ background: "var(--bg)", borderColor: "var(--line)" }}>
+                  <label className="flex cursor-pointer items-start gap-2">
+                    <input
+                      type="checkbox"
+                      checked={aiDraft.enable_vlm_chart_boost}
+                      onChange={(e) => setAiDraft((prev) => ({ ...prev, enable_vlm_chart_boost: e.target.checked }))}
+                      className="mt-0.5"
+                    />
+                    <div>
+                      <div className="flex items-center gap-1 font-semibold" style={{ color: "var(--ink)" }}>
+                        <Sparkles className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                        <span>{bi(lang, "事件觸發 VLM 圖表深度補強（進場價 / SL / TP / 手數）", "Event-Driven VLM Chart Boost (Entry / SL / TP / Size)")}</span>
+                      </div>
+                      <p className="text-[10.5px]" style={{ color: "var(--muted)" }}>
+                        {bi(
+                          lang,
+                          "僅在偵測「下單點擊」或「！矛盾」時（受冷卻保護）才自動送單幀截圖給視覺模型深度複核，平時維持 0 額外開銷；直播格詳情內亦隨時支援一鍵「AI 識圖」。",
+                          "Triggers only on ORDER_CLICK or ！ conflict (with cooldown) so idle overhead stays zero; 1-click manual VLM Inspect is always available inside each tile."
+                        )}
+                      </p>
+                    </div>
+                  </label>
+                </div>
+              )}
+
+              {/* Save + Test Actions */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" onClick={handleSaveAI} className="pp-btn pp-btn-solid px-3">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {aiSavedNotice ? bi(lang, "已儲存", "Saved") : bi(lang, "儲存 AI 設定", "Save AI Settings")}
+                </button>
+                {aiDraft.provider !== "disabled" && (
+                  <button type="button" onClick={handleTestAI} disabled={aiTesting} className="pp-btn px-3">
+                    {aiTesting ? bi(lang, "測試中…", "Testing…") : bi(lang, "測試連線", "Test Connection")}
+                  </button>
+                )}
+              </div>
+
+              {aiTestResult && (
+                <div
+                  className="pp-mono rounded-md border px-2.5 py-2 text-[10.5px]"
+                  style={{
+                    background: aiTestResult.ok ? "var(--up-bg)" : "var(--down-bg)",
+                    borderColor: aiTestResult.ok ? "var(--up)" : "var(--down)",
+                    color: aiTestResult.ok ? "var(--up)" : "var(--down)",
+                  }}
+                >
+                  {aiTestResult.ok ? "✓ " : "✗ "}
+                  {aiTestResult.msg}
+                </div>
+              )}
+            </div>
           )}
 
           {tab === "filters" && (

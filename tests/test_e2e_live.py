@@ -155,7 +155,29 @@ def main() -> None:
         # 1-CLICK LATENCY SYNC TEST
         sync_r = httpx.post(f"{base}/api/latency/sync_all", timeout=5.0).json()
         assert len(sync_r["synced_channels"]) == 6
-        print(f"[8/8] 1-Click Global Latency Sync succeeded across all {len(sync_r['synced_channels'])} streams!")
+        print(f"[8/9] 1-Click Global Latency Sync succeeded across all {len(sync_r['synced_channels'])} streams!")
+
+        # V3 AI DISCOVERY + LIVE DESK CHAT + API KEY MASKING CHECK
+        disc = httpx.get(f"{base}/api/ai/discover", timeout=8.0).json()
+        assert "servers" in disc and "lmstudio" in disc["servers"] and "ollama" in disc["servers"] and "llamacpp" in disc["servers"]
+        assert len(disc.get("clis", [])) == 6
+        chat = httpx.post(
+            f"{base}/api/ai/chat",
+            json={"question": "Summarize all live desks", "window_minutes": 15, "lang": "en"},
+            timeout=10.0,
+        ).json()
+        assert chat.get("offline_fallback") is True
+        assert chat.get("context_stats", {}).get("tiles_count") == 6
+        assert len(chat.get("answer", "")) > 40
+        # Verify secret API key masking on PUT/GET /api/settings!
+        cur_s = httpx.get(f"{base}/api/settings", timeout=5.0).json()
+        cur_s["ai"]["provider"] = "openai"
+        cur_s["ai"]["api_key"] = "sk-test-secret-99998888"
+        saved_s = httpx.put(f"{base}/api/settings", json=cur_s, timeout=5.0).json()
+        assert saved_s["ai"]["has_api_key"] is True
+        assert "99998888" not in saved_s["ai"]["api_key"] or "••••" in saved_s["ai"]["api_key"]
+        assert "secret" not in saved_s["ai"]["api_key"]
+        print("[9/9] V3 AI Discovery, Grounded Live Desk Chat & Secret API Key Masking PASSED!")
     finally:
         srv.terminate()
         try:

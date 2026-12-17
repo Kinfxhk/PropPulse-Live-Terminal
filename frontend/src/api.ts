@@ -1,4 +1,4 @@
-import type { OraclePayload, ScorecardPayload, UserSettings, UtteranceItem } from "./types";
+import type { AIDiscoveryResult, AIProviderConfig, OraclePayload, ScorecardPayload, UserSettings, UtteranceItem } from "./types";
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 
@@ -178,6 +178,47 @@ export const api = {
     req<any>(`/api/scorecard/reset?source_filter=${sourceFilter}`, { method: "POST" }),
   startDemo: (count = 8) => req<any>(`/api/demo/start?count=${count}`, { method: "POST" }),
   stopDemo: () => req<any>("/api/demo/stop", { method: "POST" }),
+  discoverAI: () => req<AIDiscoveryResult>("/api/ai/discover", { timeoutMs: 8_000 }),
+  testAI: (cfg?: Partial<AIProviderConfig>) =>
+    req<{ ok: boolean; reply?: string; error?: string; meta?: { provider: string; model: string; latency_ms: number } }>(
+      "/api/ai/test",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cfg || {}),
+        timeoutMs: 25_000,
+      }
+    ),
+  aiChat: (payload: {
+    question: string;
+    channel_id?: string | null;
+    window_minutes?: number;
+    history?: { role: "user" | "assistant"; content: string }[];
+    lang?: string;
+  }) =>
+    req<{
+      answer: string;
+      meta?: { provider?: string; model?: string; latency_ms?: number };
+      offline_fallback?: boolean;
+      context_stats?: {
+        scope_label: string;
+        window_minutes: number;
+        tiles_count: number;
+        utterances_count: number;
+        judgments_count: number;
+        predictions_count: number;
+      };
+    }>("/api/ai/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      timeoutMs: 55_000,
+    }),
+  vlmInspectSlot: (cid: string) =>
+    req<{ ok: boolean; channel_id: string; vlm: any }>(`/api/slots/${enc(cid)}/vlm_inspect`, {
+      method: "POST",
+      timeoutMs: 55_000,
+    }),
 };
 
 export function fmtSubs(n: number): string {

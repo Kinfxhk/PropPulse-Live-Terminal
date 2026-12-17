@@ -4,8 +4,8 @@ import { api, fmtCountdown, fmtSubs } from "./api";
 import { bi, readStoredLang, saveStoredLang, type UILang } from "./i18n";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ScorecardPanel } from "./components/ScorecardPanel";
-import { SettingsDrawer } from "./components/SettingsDrawer";
-import { SpeechFeedPanel } from "./components/SpeechFeedPanel";
+import { SettingsDrawer, type SettingsTab } from "./components/SettingsDrawer";
+import { SpeechFeedPanel, type DockTab } from "./components/SpeechFeedPanel";
 import { TopConsensusBar } from "./components/TopConsensusBar";
 import { TraderTile } from "./components/TraderTile";
 import { useTerminalStore } from "./store/useTerminalStore";
@@ -136,9 +136,10 @@ export default function App() {
   const [bootError, setBootError] = useState<string | null>(null);
   const [lang, setLang] = useState<UILang>(() => readStoredLang("zh"));
   const [speechOpen, setSpeechOpen] = useState(false);
-  const [dockTab, setDockTab] = useState<"judgments" | "speech" | "all">("judgments");
+  const [dockTab, setDockTab] = useState<DockTab>("judgments");
   const [scorecardOpen, setScorecardOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("system");
 
   // Quick-add onboarding state (shown when default GitHub channel list is empty)
   const [quickName, setQuickName] = useState("");
@@ -318,7 +319,7 @@ export default function App() {
   );
 
   const handleOpenDockTab = useCallback(
-    (tab: "judgments" | "speech" | "all") => {
+    (tab: DockTab) => {
       if (speechOpen && dockTab === tab) {
         setSpeechOpen(false);
       } else {
@@ -578,7 +579,10 @@ export default function App() {
         onMuteAll={muteAll}
         onOpenDockTab={handleOpenDockTab}
         onToggleScorecard={() => setScorecardOpen((v) => !v)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          setSettingsTab("system");
+          setSettingsOpen(true);
+        }}
         onUpdateSettings={handleUpdateSettings}
         onSyncAll={handleSyncAll}
         onHighlightTile={handleHighlightTile}
@@ -1015,14 +1019,21 @@ export default function App() {
 
         {speechOpen && (
           <SpeechFeedPanel
+            lang={lang}
             items={speechItems}
             judgments={judgments}
+            visibleTiles={snapshot.visible_tiles}
+            aiConfig={s.ai}
             activeTab={dockTab}
             targetTimezone={s.target_timezone}
             onChangeTab={setDockTab}
             onClose={() => setSpeechOpen(false)}
             onHighlightTile={handleHighlightTile}
             onSoloChannel={soloChannel}
+            onOpenAISettings={() => {
+              setSettingsTab("ai");
+              setSettingsOpen(true);
+            }}
           />
         )}
       </div>
@@ -1050,6 +1061,7 @@ export default function App() {
       {settingsOpen && (
         <SettingsDrawer
           lang={lang}
+          initialTab={settingsTab}
           settings={s}
           allChannels={snapshot.all_channels_summary}
           demoActive={snapshot.demo_active}

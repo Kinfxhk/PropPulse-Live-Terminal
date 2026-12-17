@@ -12,6 +12,7 @@ import json
 import math
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -740,6 +741,10 @@ class FusionEngine:
             tile.status_light = "grey"
             tile.in_trade_while_red = False
             tile.direction_bias = "FLAT"
+            tile.entry_price = None
+            tile.entry_time_utc = None
+            tile.stop_loss = None
+            tile.take_profit = None
             tile.positions.clear()
             return transition
 
@@ -763,6 +768,21 @@ class FusionEngine:
         scr_day_pnl = None if ocr_stale else ocr_info.get("day_pnl_usd")
         scr_day_pnl_text = None if ocr_stale else ocr_info.get("day_pnl_text")
         scr_unreal_pnl_text = None if ocr_stale else ocr_info.get("unrealized_pnl_text")
+        scr_entry_price = None if ocr_stale else ocr_info.get("entry_price")
+        scr_stop_loss = None if ocr_stale else ocr_info.get("stop_loss")
+        scr_take_profit = None if ocr_stale else ocr_info.get("take_profit")
+        scr_chart_tf = None if ocr_stale else ocr_info.get("chart_timeframe")
+        scr_chart_clock = None if ocr_stale else ocr_info.get("chart_clock")
+        scr_visual_bias = None if ocr_stale else ocr_info.get("chart_visual_bias")
+
+        if scr_chart_tf:
+            tile.chart_timeframe = str(scr_chart_tf)
+        if scr_chart_clock:
+            tile.chart_clock = str(scr_chart_clock)
+        if scr_visual_bias in ("LONG", "SHORT"):
+            tile.chart_visual_bias = scr_visual_bias
+        elif not ocr_stale and ocr_info.get("rr_box_direction") is None and ocr_info.get("price_geometry_direction") is None:
+            tile.chart_visual_bias = None
 
         # Track SIM / REPLAY / EVAL / FUNDED account badges & detected trading platform layout
         ocr_acct = ocr_info.get("account_type")
@@ -1105,13 +1125,40 @@ class FusionEngine:
             else:
                 tile.status_light = "grey"
 
-        # 5b. Keep multi-instrument concurrent positions table synchronized cleanly
+        # 5b. Keep entry price / SL / TP / entry timestamp & multi-instrument positions table synchronized
+        if tile.status == "IN_TRADE":
+            if prev_status != "IN_TRADE" or (prev_dir in ("LONG", "SHORT") and tile.direction in ("LONG", "SHORT") and prev_dir != tile.direction):
+                tile.entry_time_utc = datetime.now(timezone.utc).isoformat()
+                if prev_dir in ("LONG", "SHORT") and tile.direction != prev_dir:
+                    tile.entry_price = scr_entry_price
+                    tile.stop_loss = scr_stop_loss
+                    tile.take_profit = scr_take_profit
+            if scr_entry_price is not None:
+                tile.entry_price = float(scr_entry_price)
+            if scr_stop_loss is not None:
+                tile.stop_loss = float(scr_stop_loss)
+            if scr_take_profit is not None:
+                tile.take_profit = float(scr_take_profit)
+            if transition.get("event") in ("OPEN", "FLIP"):
+                transition["entry_price"] = tile.entry_price
+                transition["stop_loss"] = tile.stop_loss
+                transition["take_profit"] = tile.take_profit
+        elif tile.direction == "FLAT":
+            tile.entry_price = None
+            tile.entry_time_utc = None
+            tile.stop_loss = None
+            tile.take_profit = None
+
         if not conflicts and tile.instrument not in ("—", UNCERTAIN_MARK, ""):
             if tile.status == "IN_TRADE" and tile.direction in ("LONG", "SHORT"):
                 tile.positions[tile.instrument] = {
                     "direction": tile.direction,
                     "size": tile.position_size,
                     "raw_contract": tile.raw_contract,
+                    "entry_price": tile.entry_price,
+                    "stop_loss": tile.stop_loss,
+                    "take_profit": tile.take_profit,
+                    "entry_time_utc": tile.entry_time_utc,
                 }
             elif tile.direction == "FLAT":
                 tile.positions.pop(tile.instrument, None)

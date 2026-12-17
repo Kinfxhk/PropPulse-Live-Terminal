@@ -27,6 +27,33 @@ CamKind = Literal["human_real", "avatar_2d_vtuber", "static_logo", "no_cam", "un
 CamFilterMode = Literal["all", "human_only", "cam_or_vtuber"]
 ConsensusGranularity = Literal["channel", "host"]
 UILanguage = Literal["zh", "en"]
+AIProviderKind = Literal[
+    "disabled",
+    "lmstudio",
+    "ollama",
+    "llamacpp",
+    "openai",
+    "anthropic",
+    "gemini",
+    "openrouter",
+    "custom_api",
+    "cli",
+]
+CLIToolKind = Literal["claude", "codex", "gemini", "ollama", "llama-cli", "grok"]
+
+
+class AIProviderConfig(BaseModel):
+    provider: AIProviderKind = "disabled"
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+    vision_model: str = ""
+    cli_tool: CLIToolKind = "claude"
+    cli_model_path: str = ""
+    enable_vlm_chart_boost: bool = False
+    vlm_cooldown_s: float = Field(default=15.0, ge=5.0, le=120.0)
+    temperature: float = Field(default=0.2, ge=0.0, le=1.2)
+    max_tokens: int = Field(default=700, ge=128, le=4096)
 
 ALLOWED_WHISPER_MODELS = {"tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "large-v3", "large-v3-turbo"}
 
@@ -65,6 +92,7 @@ class UserSettings(BaseModel):
     filter_instruments: list[str] = Field(default_factory=list)
     filter_lights: list[str] = Field(default_factory=list)
     min_subscribers: int = Field(default=0, ge=0)
+    ai: AIProviderConfig = Field(default_factory=AIProviderConfig)
 
     @field_validator("target_timezone")
     @classmethod
@@ -212,6 +240,15 @@ class TileState(BaseModel):
     instrument: str = "—"
     raw_contract: str | None = None
     position_size: str = "FLAT"
+    entry_price: float | None = None
+    entry_time_utc: str | None = None
+    stop_loss: float | None = None
+    take_profit: float | None = None
+    chart_timeframe: str | None = None
+    chart_clock: str | None = None
+    chart_visual_bias: DirectionValue | None = None
+    vlm_last_summary: str | None = None
+    vlm_updated_utc: str | None = None
     positions: dict[str, dict[str, Any]] = Field(default_factory=dict)  # Multi-instrument concurrent positions
     evidence_source: EvidenceSource = "none"
     account_type: AccountType = "unknown"

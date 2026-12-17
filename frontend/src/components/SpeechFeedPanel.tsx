@@ -1,16 +1,24 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Headphones, Search, X } from "lucide-react";
-import type { JudgmentItem, UtteranceItem } from "../types";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, Headphones, Search, Send, Settings, Sparkles, Trash2, X } from "lucide-react";
+import { api } from "../api";
+import { bi, type UILang } from "../i18n";
+import type { AIChatMessage, AIProviderConfig, JudgmentItem, TileState, UtteranceItem } from "../types";
+
+export type DockTab = "judgments" | "speech" | "all" | "ai_chat";
 
 interface Props {
+  lang?: UILang;
   items: UtteranceItem[];
   judgments: JudgmentItem[];
-  activeTab: "judgments" | "speech" | "all";
+  visibleTiles?: TileState[];
+  aiConfig?: AIProviderConfig;
+  activeTab: DockTab;
   targetTimezone: string;
-  onChangeTab: (tab: "judgments" | "speech" | "all") => void;
+  onChangeTab: (tab: DockTab) => void;
   onClose: () => void;
   onHighlightTile: (channelId: string) => void;
   onSoloChannel: (channelId: string) => void;
+  onOpenAISettings?: () => void;
 }
 
 const LIGHT_VAR: Record<string, string> = {
@@ -39,19 +47,110 @@ function fmtFullDateTime(iso: string | null | undefined, tz: string): string {
 }
 
 export const SpeechFeedPanel: React.FC<Props> = ({
+  lang = "zh",
   items,
   judgments,
+  visibleTiles = [],
+  aiConfig,
   activeTab,
   targetTimezone,
   onChangeTab,
   onClose,
   onHighlightTile,
   onSoloChannel,
+  onOpenAISettings,
 }) => {
   const [query, setQuery] = useState("");
   const [tradeOnly, setTradeOnly] = useState(false);
   const [alertsOnly, setAlertsOnly] = useState(false);
   const [selectedTrader, setSelectedTrader] = useState<string>("ALL");
+
+  // AI Desk Copilot Chat state
+  const [chatScope, setChatScope] = useState<string>("ALL");
+  const [chatWindowMin, setChatWindowMin] = useState<number>(15);
+  const [chatInput, setChatInput] = useState("");
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [chatMessages, setChatMessages] = useState<AIChatMessage[]>([]);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (activeTab === "ai_chat") {
+      chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [chatMessages.length, chatLoading, activeTab]);
+
+  const sendAIChat = async (promptOverride?: string) => {
+    const q = (promptOverride ?? chatInput).trim();
+    if (!q || chatLoading) return;
+    setChatError(null);
+    const userMsg: AIChatMessage = {
+      id: `u_${Date.now()}`,
+      role: "user",
+      content: q,
+      timestamp_utc: new Date().toISOString(),
+    };
+    const nextHistory = [...chatMessages, userMsg].slice(-12);
+    setChatMessages(nextHistory);
+    if (!promptOverride) setChatInput("");
+    setChatLoading(true);
+    try {
+      const res = await api.aiChat({
+        question: q,
+        channel_id: chatScope === "ALL" ? null : chatScope,
+        window_minutes: chatWindowMin,
+        history: chatMessages.slice(-6).map((m) => ({ role: m.role, content: m.content })),
+        lang,
+      });
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: `a_${Date.now()}`,
+          role: "assistant",
+          content: res.answer,
+          timestamp_utc: new Date().toISOString(),
+          meta: res.meta,
+          offline_fallback: res.offline_fallback,
+        },
+      ]);
+    } catch (err: any) {
+      setChatError(err?.message || bi(lang, "AI 回覆失敗", "AI request failed"));
+    } finally {
+      setChatLoading(false);
+    }
+  };
+
+  const quickPrompts =
+    lang === "en"
+      ? [
+          { label: "What did host just say?", q: "Summarize what the host(s) just shared and their key levels in the last window." },
+          { label: "All-desk summary", q: "Give a concise bullet summary across all active live streams: instruments, bias, entries, and disagreements." },
+          { label: "Compare Entries / SL / TP", q: "List every active position's entry price, stop loss, take profit, and timeframe visible on screen." },
+          { label: "Flag ！ conflicts", q: "Highlight any ！ conflicts, speech-vs-chart contradictions, red days, or unverified 'I told you' brags." },
+        ]
+      : [
+          { label: "剛才主播講咗咩？", q: "幫我快速整理剛才主播分享的重點觀點、關鍵價位同操作思路。" },
+          { label: "多台綜合總結", q: "用條列式總結目前所有開播交易台的共識方向、各自持倉品種同主要分歧。" },
+          { label: "對比進場/止損/止盈", q: "列出目前各台可觀察到的品種、進場價、止損 SL、止盈 TP 同圖表時間週期。" },
+          { label: "抽出 ！ 矛盾與吹水", q: "檢查剛才有沒有任何 ！ 語音與圖表矛盾、當日虧損紅燈，或事後孔明「我早講過」紀錄。" },
+        ];
+
+  const aiProviderBadge = (() => {
+    const p = aiConfig?.provider || "disabled";
+    if (p === "disabled") return bi(lang, "離線摘要", "Offline Digest");
+    if (p === "cli") return `CLI · ${aiConfig?.cli_tool || "claude"}`;
+    const names: Record<string, string> = {
+      lmstudio: "LM Studio",
+      ollama: "Ollama",
+      llamacpp: "llama.cpp",
+      openai: "OpenAI",
+      anthropic: "Claude",
+      gemini: "Gemini",
+      openrouter: "OpenRouter",
+      custom_api: "Custom API",
+    };
+    return names[p] || p;
+  })();
   const listRef = useRef<HTMLDivElement | null>(null);
   const anchorRef = useRef<{ tab: string; id: string; deltaTop: number } | null>(null);
   const tabScrollRef = useRef<Record<string, number>>({});
@@ -314,21 +413,28 @@ export const SpeechFeedPanel: React.FC<Props> = ({
               aria-pressed={activeTab === "judgments"}
               onClick={() => onChangeTab("judgments")}
             >
-              追蹤判斷 ({filteredJudgments.length})
+              {bi(lang, "判斷", "Signals")} ({filteredJudgments.length})
             </button>
             <button
               type="button"
               aria-pressed={activeTab === "speech"}
               onClick={() => onChangeTab("speech")}
             >
-              統一發言 ({filteredSpeech.length})
+              {bi(lang, "發言", "Speech")} ({filteredSpeech.length})
             </button>
             <button
               type="button"
               aria-pressed={activeTab === "all"}
               onClick={() => onChangeTab("all")}
             >
-              綜合
+              {bi(lang, "綜合", "All")}
+            </button>
+            <button
+              type="button"
+              aria-pressed={activeTab === "ai_chat"}
+              onClick={() => onChangeTab("ai_chat")}
+            >
+              {bi(lang, "AI 助手", "AI Chat")}
             </button>
           </div>
           <button type="button" onClick={onClose} className="pp-icon-btn" aria-label="關閉面板">
@@ -336,86 +442,274 @@ export const SpeechFeedPanel: React.FC<Props> = ({
           </button>
         </div>
 
-        {/* Dense Filter Strip */}
-        <div
-          className="space-y-1.5 border-b p-2 text-xs"
-          style={{ background: "var(--bg)", borderColor: "var(--rule)" }}
-        >
-          <div className="relative">
-            <Search
-              className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5"
-              style={{ color: "var(--muted)" }}
-            />
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜尋評論、動作判定、發言..."
-              className="pp-input w-full py-1 pl-7 pr-2 text-[11.5px]"
-            />
-          </div>
-          <div className="flex flex-wrap items-center gap-1">
-            <select
-              value={selectedTrader}
-              onChange={(e) => setSelectedTrader(e.target.value)}
-              className="pp-input max-w-[130px] px-1.5 py-0.5 text-[11px]"
-              aria-label="主播篩選"
+        {activeTab === "ai_chat" ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            {/* AI Chat Scope & Engine Strip */}
+            <div
+              className="space-y-1.5 border-b p-2 text-xs"
+              style={{ background: "var(--bg)", borderColor: "var(--rule)" }}
             >
-              <option value="ALL">全部主播</option>
-              {traders.map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
-            {activeTab !== "judgments" && (
-              <button
-                type="button"
-                onClick={() => setTradeOnly((v) => !v)}
-                aria-pressed={tradeOnly}
-                className="pp-btn h-[22px] text-[11px]"
-              >
-                只看交易
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setAlertsOnly((v) => !v)}
-              aria-pressed={alertsOnly}
-              className="pp-btn h-[22px] text-[11px]"
-            >
-              只看警示/！
-            </button>
-          </div>
-        </div>
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                  <span className="pp-mono truncate text-[10.5px] font-semibold" style={{ color: "var(--ink)" }}>
+                    {aiProviderBadge}
+                  </span>
+                  {aiConfig?.provider !== "disabled" && aiConfig?.model && (
+                    <span className="pp-mono truncate text-[10px]" style={{ color: "var(--muted)" }}>
+                      · {aiConfig.model}
+                    </span>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {chatMessages.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setChatMessages([]);
+                        setChatError(null);
+                      }}
+                      className="pp-icon-btn"
+                      title={bi(lang, "清除對話", "Clear chat")}
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  )}
+                  {onOpenAISettings && (
+                    <button
+                      type="button"
+                      onClick={onOpenAISettings}
+                      className="pp-btn h-[22px] px-1.5 text-[10.5px]"
+                      title={bi(lang, "設定 LM Studio / Ollama / llama.cpp / API / CLI", "Configure AI Engine")}
+                    >
+                      <Settings className="h-3 w-3" />
+                      {bi(lang, "引擎", "Engine")}
+                    </button>
+                  )}
+                </div>
+              </div>
 
-        {/* Dense List Body */}
-        <div ref={listRef} onScroll={handleScroll} className="flex-1 overflow-y-auto">
-          {activeTab === "judgments" ? (
-            filteredJudgments.length === 0 ? (
-              <div className="py-10 text-center text-xs" style={{ color: "var(--muted)" }}>
-                等待即時臉部與動作追蹤評估...
+              <div className="flex items-center gap-1">
+                <select
+                  value={chatScope}
+                  onChange={(e) => setChatScope(e.target.value)}
+                  className="pp-input min-w-0 flex-1 px-1.5 py-0.5 text-[11px]"
+                  aria-label={bi(lang, "提問範圍", "Chat scope")}
+                >
+                  <option value="ALL">
+                    {bi(lang, `全部直播台 (${visibleTiles.length})`, `All Live Streams (${visibleTiles.length})`)}
+                  </option>
+                  {visibleTiles.map((t) => (
+                    <option key={t.channel_id} value={t.channel_id}>
+                      {t.channel_name} ({t.active_host_name})
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={chatWindowMin}
+                  onChange={(e) => setChatWindowMin(Number(e.target.value))}
+                  className="pp-input pp-mono shrink-0 px-1.5 py-0.5 text-[11px]"
+                  aria-label={bi(lang, "回看時間窗口", "Context window")}
+                >
+                  <option value={5}>5m</option>
+                  <option value={15}>15m</option>
+                  <option value={30}>30m</option>
+                  <option value={60}>60m</option>
+                </select>
               </div>
-            ) : (
-              filteredJudgments.map(renderJudgmentCard)
-            )
-          ) : activeTab === "speech" ? (
-            filteredSpeech.length === 0 ? (
-              <div className="py-10 text-center text-xs" style={{ color: "var(--muted)" }}>
-                尚無符合條件的語音發言
+
+              <div className="flex flex-wrap gap-1">
+                {quickPrompts.map((qp, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    disabled={chatLoading}
+                    onClick={() => sendAIChat(qp.q)}
+                    className="pp-btn h-[21px] px-1.5 text-[10.5px]"
+                  >
+                    {qp.label}
+                  </button>
+                ))}
               </div>
-            ) : (
-              filteredSpeech.map(renderSpeechCard)
-            )
-          ) : mergedTimeline.length === 0 ? (
-            <div className="py-10 text-center text-xs" style={{ color: "var(--muted)" }}>
-              等待實時追蹤與發言事件...
             </div>
-          ) : (
-            mergedTimeline.map((entry) =>
-              entry.kind === "judgment" ? renderJudgmentCard(entry.data) : renderSpeechCard(entry.data)
-            )
-          )}
-        </div>
+
+            {/* Chat Message Thread */}
+            <div className="flex-1 space-y-2 overflow-y-auto p-2.5 text-[11.5px]">
+              {chatMessages.length === 0 && (
+                <div
+                  className="rounded-md border p-2.5 text-[11px] leading-relaxed"
+                  style={{ background: "var(--bg)", borderColor: "var(--rule)", color: "var(--soft)" }}
+                >
+                  <div className="mb-1 font-semibold" style={{ color: "var(--ink)" }}>
+                    {bi(lang, "即時交易室 AI 問答與多台總結", "Real-Time Live Desk AI Copilot")}
+                  </div>
+                  <p>
+                    {bi(
+                      lang,
+                      "聊天或播報太快漏聽？點上方快捷問題或直接提問，系統會將最近 5–60 分鐘的實時語音轉錄、進場/SL/TP 圖表讀數與 ！ 矛盾紀錄交給本機或雲端 AI 整理。支援 LM Studio、Ollama、llama.cpp、OpenAI、Claude、Gemini 及本機 CLI。",
+                      "Missed what a trader just shared? Ask about a single host or synthesize all live desks using timestamped transcripts, chart entry/SL/TP levels, and ！ conflict logs via LM Studio, Ollama, llama.cpp, Cloud APIs, or local CLIs."
+                    )}
+                  </p>
+                </div>
+              )}
+
+              {chatMessages.map((m) => (
+                <div
+                  key={m.id}
+                  className="rounded-md border px-2.5 py-2"
+                  style={{
+                    background: m.role === "user" ? "var(--selected)" : "var(--bg)",
+                    borderColor: m.role === "user" ? "var(--accent)" : "var(--rule)",
+                    color: "var(--ink)",
+                  }}
+                >
+                  <div className="mb-1 flex items-center justify-between gap-1 text-[10px]" style={{ color: "var(--muted)" }}>
+                    <span className="font-semibold" style={{ color: m.role === "user" ? "var(--accent)" : "var(--soft)" }}>
+                      {m.role === "user"
+                        ? bi(lang, "你", "You")
+                        : m.offline_fallback
+                        ? bi(lang, "PropPulse 離線摘要", "Offline Digest")
+                        : `${m.meta?.provider || "AI"}${m.meta?.model ? ` · ${m.meta.model}` : ""}`}
+                    </span>
+                    <span className="pp-mono">
+                      {fmtFullDateTime(m.timestamp_utc, targetTimezone).slice(-8)}
+                      {typeof m.meta?.latency_ms === "number" && m.meta.latency_ms > 0 ? ` · ${(m.meta.latency_ms / 1000).toFixed(1)}s` : ""}
+                    </span>
+                  </div>
+                  <div className="whitespace-pre-wrap break-words text-[11.5px] leading-relaxed">{m.content}</div>
+                </div>
+              ))}
+
+              {chatLoading && (
+                <div
+                  className="rounded-md border px-2.5 py-2 text-[11px]"
+                  style={{ background: "var(--bg)", borderColor: "var(--rule)", color: "var(--muted)" }}
+                >
+                  {bi(lang, "正在整合實時轉錄與圖表數據並分析中…", "Synthesizing live transcripts & chart telemetry…")}
+                </div>
+              )}
+
+              {chatError && (
+                <div
+                  className="rounded-md border px-2.5 py-1.5 text-[11px]"
+                  style={{ background: "var(--down-bg)", borderColor: "var(--down)", color: "var(--down)" }}
+                >
+                  {chatError}
+                </div>
+              )}
+              <div ref={chatEndRef} />
+            </div>
+
+            {/* Chat Composer */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                sendAIChat();
+              }}
+              className="flex items-center gap-1.5 border-t p-2"
+              style={{ background: "var(--bar)", borderColor: "var(--rule)" }}
+            >
+              <input
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder={bi(lang, "問剛才主播分享咗咩、多台總結…", "Ask what hosts shared, compare levels…")}
+                className="pp-input min-w-0 flex-1 px-2 py-1 text-[11.5px]"
+                disabled={chatLoading}
+              />
+              <button
+                type="submit"
+                disabled={chatLoading || !chatInput.trim()}
+                className="pp-btn pp-btn-solid shrink-0 px-2"
+                aria-label={bi(lang, "發送", "Send")}
+              >
+                <Send className="h-3.5 w-3.5" />
+              </button>
+            </form>
+          </div>
+        ) : (
+          <>
+            {/* Dense Filter Strip */}
+            <div
+              className="space-y-1.5 border-b p-2 text-xs"
+              style={{ background: "var(--bg)", borderColor: "var(--rule)" }}
+            >
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5"
+                  style={{ color: "var(--muted)" }}
+                />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜尋評論、動作判定、發言..."
+                  className="pp-input w-full py-1 pl-7 pr-2 text-[11.5px]"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                <select
+                  value={selectedTrader}
+                  onChange={(e) => setSelectedTrader(e.target.value)}
+                  className="pp-input max-w-[130px] px-1.5 py-0.5 text-[11px]"
+                  aria-label="主播篩選"
+                >
+                  <option value="ALL">全部主播</option>
+                  {traders.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+                {activeTab !== "judgments" && (
+                  <button
+                    type="button"
+                    onClick={() => setTradeOnly((v) => !v)}
+                    aria-pressed={tradeOnly}
+                    className="pp-btn h-[22px] text-[11px]"
+                  >
+                    只看交易
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAlertsOnly((v) => !v)}
+                  aria-pressed={alertsOnly}
+                  className="pp-btn h-[22px] text-[11px]"
+                >
+                  只看警示/！
+                </button>
+              </div>
+            </div>
+
+            {/* Dense List Body */}
+            <div ref={listRef} onScroll={handleScroll} className="flex-1 overflow-y-auto">
+              {activeTab === "judgments" ? (
+                filteredJudgments.length === 0 ? (
+                  <div className="py-10 text-center text-xs" style={{ color: "var(--muted)" }}>
+                    等待即時臉部與動作追蹤評估...
+                  </div>
+                ) : (
+                  filteredJudgments.map(renderJudgmentCard)
+                )
+              ) : activeTab === "speech" ? (
+                filteredSpeech.length === 0 ? (
+                  <div className="py-10 text-center text-xs" style={{ color: "var(--muted)" }}>
+                    尚無符合條件的語音發言
+                  </div>
+                ) : (
+                  filteredSpeech.map(renderSpeechCard)
+                )
+              ) : mergedTimeline.length === 0 ? (
+                <div className="py-10 text-center text-xs" style={{ color: "var(--muted)" }}>
+                  等待實時追蹤與發言事件...
+                </div>
+              ) : (
+                mergedTimeline.map((entry) =>
+                  entry.kind === "judgment" ? renderJudgmentCard(entry.data) : renderSpeechCard(entry.data)
+                )
+              )}
+            </div>
+          </>
+        )}
       </aside>
     </>
   );

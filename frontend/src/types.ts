@@ -13,6 +13,49 @@ export type CamKind = "human_real" | "avatar_2d_vtuber" | "static_logo" | "no_ca
 export type CamFilterMode = "all" | "human_only" | "cam_or_vtuber";
 export type ConsensusGranularity = "channel" | "host";
 export type UILanguage = "zh" | "en";
+export type AIProviderKind =
+  | "disabled"
+  | "lmstudio"
+  | "ollama"
+  | "llamacpp"
+  | "openai"
+  | "anthropic"
+  | "gemini"
+  | "openrouter"
+  | "custom_api"
+  | "cli";
+export type CLIToolKind = "claude" | "codex" | "gemini" | "ollama" | "llama-cli" | "grok";
+
+export interface AIProviderConfig {
+  provider: AIProviderKind;
+  base_url: string;
+  api_key: string;
+  has_api_key?: boolean;
+  model: string;
+  vision_model: string;
+  cli_tool: CLIToolKind;
+  cli_model_path: string;
+  enable_vlm_chart_boost: boolean;
+  vlm_cooldown_s: number;
+  temperature: number;
+  max_tokens: number;
+}
+
+export interface AIDiscoveryResult {
+  servers: Record<string, { online: boolean; base_url: string; models: string[]; status: string }>;
+  clis: { tool: CLIToolKind; installed: boolean; binary_name: string; supports_vision: boolean }[];
+  recommended: { provider: AIProviderKind; base_url?: string; model?: string; cli_tool?: CLIToolKind } | null;
+  default_urls: Record<string, string>;
+}
+
+export interface AIChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  timestamp_utc: string;
+  meta?: { provider?: string; model?: string; latency_ms?: number };
+  offline_fallback?: boolean;
+}
 
 export interface ConflictDetail {
   field: string;
@@ -48,6 +91,7 @@ export interface UserSettings {
   filter_instruments: string[];
   filter_lights: string[];
   min_subscribers: number;
+  ai?: AIProviderConfig;
 }
 
 export interface LatencyInfo {
@@ -171,7 +215,27 @@ export interface TileState {
   instrument: string;
   raw_contract: string | null;
   position_size: string;
-  positions?: Record<string, { direction: string; size: string; raw_contract?: string | null }>;
+  entry_price?: number | null;
+  entry_time_utc?: string | null;
+  stop_loss?: number | null;
+  take_profit?: number | null;
+  chart_timeframe?: string | null;
+  chart_clock?: string | null;
+  chart_visual_bias?: DirectionValue | null;
+  vlm_last_summary?: string | null;
+  vlm_updated_utc?: string | null;
+  positions?: Record<
+    string,
+    {
+      direction: string;
+      size: string;
+      raw_contract?: string | null;
+      entry_price?: number | null;
+      stop_loss?: number | null;
+      take_profit?: number | null;
+      entry_time_utc?: string | null;
+    }
+  >;
   evidence_source?: EvidenceSource | string;
   account_type?: AccountType;
   platform_detected?: string;
