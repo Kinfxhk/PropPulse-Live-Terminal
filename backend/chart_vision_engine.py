@@ -19,28 +19,31 @@ from typing import Any
 import cv2
 import numpy as np
 
-# Numeric price matcher: supports 21,480.25 | 6012.50 | 1.08425 | 2642.5 | 48,140
-_PX = r"(\d{1,3}(?:,\d{3})+(?:\.\d{1,5})?|\d{1,6}\.\d{1,5}|\d{4,6})"
+# Full numeric price matcher: supports 21,480.25 | 125 | 0.0065475 | 21480.256789 | 6012.50
+# Negative lookahead prevents truncating long decimals into integers or grabbing `5m`/`50K`.
+_PX = r"(?<![\d.$])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?!(?:\.\d|[\dA-Za-z]))"
 
 RE_ENTRY_LABELED = re.compile(
-    rf"(?:\b(?:AVG(?:\s+ENTRY|\s+PRICE|\s+PX)?|ENTRY(?:\s+PRICE)?|OPEN\s+PRICE|FILL(?:ED)?(?:\s+AT)?)\s*[:=@]?\s*{_PX}\b|"
-    rf"\b(?:[LS]\s*\d{{1,4}}|\d{{1,4}}\s*[LS])\s*@\s*{_PX}\b|"
-    rf"\b(?:BUY|SELL|LONG|SHORT)\s+\d{{1,4}}(?:\.\d{{1,2}})?\s+(?:LOTS?\s+)?/?[A-Z0-9/]{{2,10}}\s*(?:@|AT)?\s*{_PX}\b)",
+    rf"(?:\b(?:AVG(?:\s+ENTRY|\s+PRICE|\s+PX)?|ENTRY(?:\s+PRICE)?|OPEN\s+PRICE|FILL(?:ED)?(?:\s+AT)?)\s*[:=@]?\s*{_PX}|"
+    rf"\b(?:[LS]\s*\d{{1,4}}|\d{{1,4}}\s*[LS])\s*@\s*{_PX}|"
+    rf"\b(?:BUY|SELL|LONG|SHORT)\s+\d{{1,4}}(?:\.\d{{1,2}})?\s+(?:LOTS?\s+)?/?[A-Z0-9/]{{2,10}}\s*(?:@|AT)?\s*{_PX})",
     re.IGNORECASE,
 )
 RE_STOP_LOSS = re.compile(
-    rf"\b(?:S/?L|STOP(?:\s*LOSS)?|STP)\s*[:=@]?\s*{_PX}\b",
+    rf"\b(?:S/?L|STOP(?:\s*LOSS)?|STP)\s*[:=@]?\s*{_PX}",
     re.IGNORECASE,
 )
 RE_TAKE_PROFIT = re.compile(
-    rf"\b(?:T/?P|TAKE\s*PROFIT|TARGET|TGT|LMT)\s*[:=@]?\s*{_PX}\b",
+    rf"\b(?:T/?P|TAKE\s*PROFIT|TARGET|TGT|LMT)\s*[:=@]?\s*{_PX}",
     re.IGNORECASE,
 )
 RE_TIMEFRAME = re.compile(
     r"(?<![A-Za-z0-9])(15s|30s|1m|2m|3m|5m|10m|15m|30m|45m|1H|2H|4H|1D|1W|M1|M5|M15|M30|H1|H4|D1|\d{3,4}T)(?![A-Za-z0-9])"
 )
+# Full 24h clock (00:00..23:59 + optional :ss, AM/PM, timezone); refuses invalid hours (e.g. 24:15:30)
 RE_CHART_CLOCK = re.compile(
-    r"\b([01]?\d:[0-5]\d(?::[0-5]\d)?(?:\s*(?:AM|PM))?(?:\s*(?:ET|EST|EDT|CT|CST|CDT|UTC(?:[+-]\d+)?|GMT|NY))?)\b",
+    r"(?<![:\d])((?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\s*(?:AM|PM))?"
+    r"(?:\s*(?:ET|EST|EDT|CT|CST|CDT|UTC(?:[+-]\d{1,2}(?::\d{2})?)?|GMT(?:[+-]\d{1,2})?|NY))?)(?![:\d])",
     re.IGNORECASE,
 )
 
@@ -50,8 +53,8 @@ def _to_price(s: str | None) -> float | None:
         return None
     try:
         v = float(s.replace(",", "").strip())
-        if 0.0001 <= v <= 1_000_000.0:
-            return round(v, 5)
+        if 0.000001 <= v <= 1_000_000.0:
+            return round(v, 8)
     except Exception:
         return None
     return None

@@ -65,33 +65,40 @@ export const SpeechFeedPanel: React.FC<Props> = ({
   const [alertsOnly, setAlertsOnly] = useState(false);
   const [selectedTrader, setSelectedTrader] = useState<string>("ALL");
 
-  // AI Desk Copilot Chat state
+  // AI Desk Copilot Chat state (M06: strictly isolated per (channel scope, time window)!)
   const [chatScope, setChatScope] = useState<string>("ALL");
   const [chatWindowMin, setChatWindowMin] = useState<number>(15);
   const [chatInput, setChatInput] = useState("");
   const [chatLoading, setChatLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
-  const [chatMessages, setChatMessages] = useState<AIChatMessage[]>([]);
+  const [chatThreads, setChatThreads] = useState<Record<string, AIChatMessage[]>>({});
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const chatThreadKey = `${chatScope}::${chatWindowMin}`;
+  const chatMessages = chatThreads[chatThreadKey] || [];
 
   useEffect(() => {
     if (activeTab === "ai_chat") {
       chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [chatMessages.length, chatLoading, activeTab]);
+  }, [chatMessages.length, chatLoading, activeTab, chatThreadKey]);
 
   const sendAIChat = async (promptOverride?: string) => {
     const q = (promptOverride ?? chatInput).trim();
     if (!q || chatLoading) return;
     setChatError(null);
+    const activeKey = chatThreadKey;
+    const priorHistory = (chatThreads[activeKey] || []).slice(-6).map((m) => ({ role: m.role, content: m.content }));
     const userMsg: AIChatMessage = {
       id: `u_${Date.now()}`,
       role: "user",
       content: q,
       timestamp_utc: new Date().toISOString(),
     };
-    const nextHistory = [...chatMessages, userMsg].slice(-12);
-    setChatMessages(nextHistory);
+    setChatThreads((prev) => ({
+      ...prev,
+      [activeKey]: [...(prev[activeKey] || []), userMsg].slice(-12),
+    }));
     if (!promptOverride) setChatInput("");
     setChatLoading(true);
     try {
@@ -99,20 +106,23 @@ export const SpeechFeedPanel: React.FC<Props> = ({
         question: q,
         channel_id: chatScope === "ALL" ? null : chatScope,
         window_minutes: chatWindowMin,
-        history: chatMessages.slice(-6).map((m) => ({ role: m.role, content: m.content })),
+        history: priorHistory,
         lang,
       });
-      setChatMessages((prev) => [
+      setChatThreads((prev) => ({
         ...prev,
-        {
-          id: `a_${Date.now()}`,
-          role: "assistant",
-          content: res.answer,
-          timestamp_utc: new Date().toISOString(),
-          meta: res.meta,
-          offline_fallback: res.offline_fallback,
-        },
-      ]);
+        [activeKey]: [
+          ...(prev[activeKey] || []),
+          {
+            id: `a_${Date.now()}`,
+            role: "assistant" as const,
+            content: res.answer,
+            timestamp_utc: new Date().toISOString(),
+            meta: res.meta,
+            offline_fallback: res.offline_fallback,
+          },
+        ].slice(-12),
+      }));
     } catch (err: any) {
       setChatError(err?.message || bi(lang, "AI 回覆失敗", "AI request failed"));
     } finally {
@@ -466,7 +476,7 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setChatMessages([]);
+                        setChatThreads((prev) => ({ ...prev, [chatThreadKey]: [] }));
                         setChatError(null);
                       }}
                       className="pp-icon-btn"
@@ -492,7 +502,10 @@ export const SpeechFeedPanel: React.FC<Props> = ({
               <div className="flex items-center gap-1">
                 <select
                   value={chatScope}
-                  onChange={(e) => setChatScope(e.target.value)}
+                  onChange={(e) => {
+                    setChatScope(e.target.value);
+                    setChatError(null);
+                  }}
                   className="pp-input min-w-0 flex-1 px-1.5 py-0.5 text-[11px]"
                   aria-label={bi(lang, "提問範圍", "Chat scope")}
                 >
@@ -507,7 +520,10 @@ export const SpeechFeedPanel: React.FC<Props> = ({
                 </select>
                 <select
                   value={chatWindowMin}
-                  onChange={(e) => setChatWindowMin(Number(e.target.value))}
+                  onChange={(e) => {
+                    setChatWindowMin(Number(e.target.value));
+                    setChatError(null);
+                  }}
                   className="pp-input pp-mono shrink-0 px-1.5 py-0.5 text-[11px]"
                   aria-label={bi(lang, "回看時間窗口", "Context window")}
                 >

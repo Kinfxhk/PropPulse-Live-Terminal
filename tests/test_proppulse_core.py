@@ -26,9 +26,9 @@ from backend.discovery import CME_HOLIDAYS, compute_schedule_alignment, load_cat
 from backend.face_live_adapter import GazeClusterCalibrator, _measure_cheek_a_star, classify_cam_kind
 from backend.fusion_engine import FusionEngine, InstrumentNormalizer
 from backend.models_schema import SubHostState, TileState, UNCERTAIN_MARK, UserSettings
-from backend.orchestrator import AppState, ChannelFMP4Buffer, _validate_media_source_path, app
+from backend.orchestrator import ChannelFMP4Buffer, _validate_media_source_path, app
 from backend.platform_hw import hardware_profile
-from backend.prediction_oracle import PredictionOracle, grade_prediction_move
+from backend.prediction_oracle import PredictionOracle
 from backend.screen_ocr import (
     CrossPlatformScreenOCR,
     OCRTemporalDebouncer,
@@ -822,7 +822,6 @@ class TestPropPulseCore(unittest.TestCase):
                 st.close()
 
     def test_v3_chart_vision_entry_sl_tp_timeframe_and_rr_box_geometry(self):
-        import cv2
         import numpy as np
         from backend.chart_vision_engine import analyze_chart_geometry, parse_chart_trade_fields
 

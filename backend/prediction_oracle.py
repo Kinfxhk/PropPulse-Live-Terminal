@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from backend.storage import LocalStore, utc_now_iso
+from backend.storage import LocalStore
 
 # Canonical PropPulse instrument -> Yahoo Finance public chart ticker
 YAHOO_SYMBOL_MAP: dict[str, str] = {
@@ -134,7 +134,7 @@ class PredictionOracle:
         self.store = store
         self.offline = offline
         self.quotes = LiveMarketQuoteFetcher()
-        self._last_call_dedup: dict[tuple[str, str, str, str], float] = {}
+        self._last_call_dedup: dict[tuple[str, str, str, str, str], float] = {}
 
     async def record_pre_move_call(
         self,
@@ -148,8 +148,8 @@ class PredictionOracle:
         target_price: float | None = None,
         entry_price_override: float | None = None,
     ) -> dict[str, Any] | None:
-        # Deduplicate repeated identical directional calls by same host within 120s
-        key = (channel_id, trader_name, instrument, direction)
+        # M02: Include `source_kind` in dedup key so synthetic/replay NEVER blocks live predictions!
+        key = (channel_id, trader_name, instrument, direction, source_kind)
         now_m = time.monotonic()
         if (now_m - self._last_call_dedup.get(key, -999.0)) < 120.0:
             return None
@@ -185,18 +185,18 @@ class PredictionOracle:
         Fact-check a post-move 'I told you / called it / 我早講過' claim against the host's
         timestamped prediction history from the last 60 minutes.
         """
+        # H11: Filter by explicit instrument directly in SQL across the full 60m window;
+        # NEVER cross-match an ES brag to an NQ prediction!
+        eff_inst = instrument if (instrument and instrument not in ("—", "！", "")) else None
         recent = self.store.find_recent_predictions_for_host(
             channel_id=channel_id,
             trader_name=trader_name,
             source_kind=source_kind,
+            instrument=eff_inst,
             window_minutes=60,
+            limit=200,
         )
-        matched: dict[str, Any] | None = None
-        if recent:
-            if instrument:
-                matched = next((p for p in recent if p["instrument"] == instrument), None)
-            if matched is None:
-                matched = recent[0]
+        matched: dict[str, Any] | None = recent[0] if recent else None
 
         if matched is None:
             return self.store.record_i_told_you_event(

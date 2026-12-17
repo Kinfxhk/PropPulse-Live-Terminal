@@ -246,6 +246,159 @@ async def main():
             await asyncio.sleep(0.5)
             await cdp.shot(f"live6_theme_{key}")
 
+        # 5. V3.1 Frontend Regression Checks in REAL Chrome (H13, M09, M06)
+        # 5a. H13: Open Settings -> AI Engine -> change provider to lmstudio & model, wait 1.5s across ~6 real WS snapshots!
+        await cdp.eval("""(() => {
+          const btn = [...document.querySelectorAll('header button')].find(b => (b.getAttribute('aria-label') || '') === '設定');
+          if (btn) btn.click();
+        })()""")
+        await asyncio.sleep(0.3)
+        await cdp.eval("""(() => {
+          const tab = [...document.querySelectorAll('[role="dialog"] button')].find(b => (b.textContent || '').includes('AI'));
+          if (tab) tab.click();
+        })()""")
+        await asyncio.sleep(0.4)
+        await cdp.eval("""(() => {
+          const dlg = document.querySelector('[role="dialog"]');
+          const sel = [...dlg.querySelectorAll('select')].find(s => [...s.options].some(o => o.value === 'lmstudio'));
+          const setVal = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+          setVal.call(sel, 'lmstudio');
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        })()""")
+        await asyncio.sleep(0.2)
+        await cdp.eval("""(() => {
+          const dlg = document.querySelector('[role="dialog"]');
+          const inp = [...dlg.querySelectorAll('input')].find(i => (i.placeholder || '').includes('auto') || (i.placeholder || '').includes('qwen2.5'));
+          const setVal = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setVal.call(inp, 'qwen2.5-vl-persist-test');
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.dispatchEvent(new Event('change', { bubbles: true }));
+        })()""")
+        # Wait 1.5s while real 4 Hz WebSocket state_snapshots arrive continuously!
+        await asyncio.sleep(1.5)
+        h13_check = await cdp.eval("""(() => {
+          const dlg = document.querySelector('[role="dialog"]');
+          const sel = [...dlg.querySelectorAll('select')].find(s => [...s.options].some(o => o.value === 'lmstudio'));
+          const inp = [...dlg.querySelectorAll('input')].find(i => (i.placeholder || '').includes('auto') || (i.placeholder || '').includes('qwen2.5'));
+          return { provider: sel?.value, model: inp?.value };
+        })()""")
+        assert h13_check == {"provider": "lmstudio", "model": "qwen2.5-vl-persist-test"}, f"H13 FAILED (WS snapshot wiped AI draft): {h13_check}"
+        print("H13 REAL-WS AI DRAFT PERSISTENCE PASS:", h13_check)
+
+        # 5b. M09: Reject PUT /api/settings -> button MUST NOT show '已儲存' and draft stays intact; succeed -> shows '已儲存'!
+        await cdp.eval("""(() => {
+          window.__origFetch = window.fetch;
+          window.fetch = (url, init) => {
+            if (String(url).includes('/api/settings') && init && init.method === 'PUT') {
+              return Promise.reject(new Error('rejected by test'));
+            }
+            return window.__origFetch(url, init);
+          };
+          const dlg = document.querySelector('[role="dialog"]');
+          const saveBtn = [...dlg.querySelectorAll('button')].find(b => (b.textContent || '').includes('儲存'));
+          if (saveBtn) saveBtn.click();
+        })()""")
+        await asyncio.sleep(0.4)
+        m09_fail = await cdp.eval("""(() => {
+          const dlg = document.querySelector('[role="dialog"]');
+          const txt = dlg?.innerText || '';
+          const saveBtn = [...dlg.querySelectorAll('button')].find(b => (b.textContent || '').includes('儲存') || (b.textContent || '').includes('Saved'));
+          return { btnText: saveBtn?.textContent?.trim(), hasSaved: (saveBtn?.textContent || '').includes('已儲存'), hasErr: txt.includes('儲存失敗') };
+        })()""")
+        assert m09_fail["hasSaved"] is False and m09_fail["hasErr"] is True, f"M09 FAILED on rejected save: {m09_fail}"
+        # Restore fetch and verify real save DOES succeed cleanly!
+        await cdp.eval("""(() => {
+          window.fetch = window.__origFetch;
+          const dlg = document.querySelector('[role="dialog"]');
+          const saveBtn = [...dlg.querySelectorAll('button')].find(b => (b.textContent || '').includes('儲存'));
+          if (saveBtn) saveBtn.click();
+        })()""")
+        await asyncio.sleep(0.4)
+        m09_ok = await cdp.eval("""(() => {
+          const dlg = document.querySelector('[role="dialog"]');
+          const saveBtn = [...dlg.querySelectorAll('button')].find(b => (b.textContent || '').includes('已儲存'));
+          return Boolean(saveBtn);
+        })()""")
+        assert m09_ok is True, "M09 FAILED: confirmed save did not show '已儲存'"
+        # Revert AI provider back to disabled cleanly & close Settings drawer
+        await cdp.eval("""(() => {
+          const dlg = document.querySelector('[role="dialog"]');
+          const sel = [...dlg.querySelectorAll('select')].find(s => [...s.options].some(o => o.value === 'disabled'));
+          const setVal = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+          setVal.call(sel, 'disabled');
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          setTimeout(() => {
+            const sb = [...dlg.querySelectorAll('button')].find(b => (b.textContent || '').includes('儲存'));
+            if (sb) sb.click();
+          }, 50);
+        })()""")
+        await asyncio.sleep(0.4)
+        await cdp.eval("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
+        await asyncio.sleep(0.25)
+        print("M09 SAVE-ACK & FAILURE-GUARD PASS")
+
+        # 5c. M06: AI Chat switching channel/window sends EMPTY history (zero cross-channel quote bleed!)
+        await cdp.eval("""(() => {
+          window.__aiChatPayloads = [];
+          const prevFetch = window.fetch;
+          window.fetch = (url, init) => {
+            if (String(url).includes('/api/ai/chat') && init && init.body) {
+              try { window.__aiChatPayloads.push(JSON.parse(init.body)); } catch {}
+            }
+            return prevFetch(url, init);
+          };
+          const tab = [...document.querySelectorAll('aside button')].find(b => (b.textContent || '').includes('AI'));
+          if (tab) tab.click();
+        })()""")
+        await asyncio.sleep(0.3)
+        await cdp.eval("""(() => {
+          const aside = document.querySelector('aside');
+          const [scopeSel, winSel] = [...aside.querySelectorAll('select')];
+          const setVal = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+          if (scopeSel && scopeSel.options.length > 2) {
+            setVal.call(scopeSel, scopeSel.options[1].value);
+            scopeSel.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          if (winSel) {
+            setVal.call(winSel, '60');
+            winSel.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        })()""")
+        await asyncio.sleep(0.2)
+        await cdp.eval("""(() => {
+          const aside = document.querySelector('aside');
+          const qp = [...aside.querySelectorAll('button')].find(b => (b.textContent || '').includes('剛才') || (b.textContent || '').includes('What did'));
+          if (qp) qp.click();
+        })()""")
+        await asyncio.sleep(0.6)
+        # Switch to channel #2 and 5m window, ask again!
+        await cdp.eval("""(() => {
+          const aside = document.querySelector('aside');
+          const [scopeSel, winSel] = [...aside.querySelectorAll('select')];
+          const setVal = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+          if (scopeSel && scopeSel.options.length > 2) {
+            setVal.call(scopeSel, scopeSel.options[2].value);
+            scopeSel.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          if (winSel) {
+            setVal.call(winSel, '5');
+            winSel.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        })()""")
+        await asyncio.sleep(0.2)
+        await cdp.eval("""(() => {
+          const aside = document.querySelector('aside');
+          const qp = [...aside.querySelectorAll('button')].find(b => (b.textContent || '').includes('剛才') || (b.textContent || '').includes('What did'));
+          if (qp) qp.click();
+        })()""")
+        await asyncio.sleep(0.6)
+        m06_payloads = await cdp.eval("window.__aiChatPayloads")
+        assert len(m06_payloads) == 2, f"M06 expected 2 AI chat payloads, got {len(m06_payloads)}"
+        assert m06_payloads[0]["channel_id"] != m06_payloads[1]["channel_id"], f"M06 channels didn't switch: {m06_payloads}"
+        assert m06_payloads[1]["window_minutes"] == 5, f"M06 window didn't switch: {m06_payloads}"
+        assert m06_payloads[1]["history"] == [], f"M06 FAILED (leaked old channel history): {m06_payloads[1]['history']}"
+        print("M06 AI CHAT SCOPE/WINDOW HISTORY ISOLATION PASS")
+
         assert len(cdp.console_errors) == 0, f"Console/Page errors: {cdp.console_errors}"
         print("ZERO CONSOLE/PAGE ERRORS PASS! Screenshots saved to:", OUT)
     finally:

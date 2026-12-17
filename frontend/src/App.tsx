@@ -275,13 +275,19 @@ export default function App() {
   }, [loadBootstrap, applySnapshot, pushUtterance, pushJudgment, setWsConnected, bumpSyncSignal]);
 
   const handleUpdateSettings = useCallback(
-    async (patch: Partial<UserSettings>) => {
+    async (patch: Partial<UserSettings>): Promise<boolean> => {
+      const prevSettings = useTerminalStore.getState().snapshot?.settings || null;
       const merged = patchSettingsOptimistic(patch);
-      if (!merged) return;
+      if (!merged) return false;
       try {
-        await api.updateSettings(merged);
+        const saved = await api.updateSettings(merged);
+        if (saved) patchSettingsOptimistic(saved);
+        return true;
       } catch (e: any) {
+        // M09: Rollback optimistic store update on failure so UI reflects real server state!
+        if (prevSettings) patchSettingsOptimistic(prevSettings);
         notifyError(`更新設定失敗：${e?.message || "未知錯誤"}`);
+        return false;
       }
     },
     [patchSettingsOptimistic, notifyError]

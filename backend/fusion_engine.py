@@ -758,19 +758,21 @@ class FusionEngine:
         prev_dir = tile.direction
         prev_inst = tile.instrument
 
-        # Check OCR staleness FIRST before instrument / position / PnL resolution!
+        # Check OCR staleness AND 2-of-3 debouncer confirmation BEFORE instrument / position / PnL resolution!
         ocr_stale = bool(ocr_info.get("is_stale", False))
+        ocr_unconfirmed = ocr_info.get("ocr_debounced") is False
+        ocr_pos_valid = (not ocr_stale) and (not ocr_unconfirmed)
         ocr_captured_m = float(ocr_info.get("captured_mono_s") or 0.0)
-        scr_pos = None if ocr_stale else ocr_info.get("screen_position")
-        scr_dir = None if ocr_stale else ocr_info.get("screen_direction")
+        scr_pos = ocr_info.get("screen_position") if ocr_pos_valid else None
+        scr_dir = ocr_info.get("screen_direction") if ocr_pos_valid else None
         scr_pnl = None if ocr_stale else ocr_info.get("pnl_usd")
         scr_pnl_scope = (ocr_info.get("pnl_scope") or "unknown") if not ocr_stale else "unknown"
         scr_day_pnl = None if ocr_stale else ocr_info.get("day_pnl_usd")
         scr_day_pnl_text = None if ocr_stale else ocr_info.get("day_pnl_text")
         scr_unreal_pnl_text = None if ocr_stale else ocr_info.get("unrealized_pnl_text")
-        scr_entry_price = None if ocr_stale else ocr_info.get("entry_price")
-        scr_stop_loss = None if ocr_stale else ocr_info.get("stop_loss")
-        scr_take_profit = None if ocr_stale else ocr_info.get("take_profit")
+        scr_entry_price = ocr_info.get("entry_price") if ocr_pos_valid else None
+        scr_stop_loss = ocr_info.get("stop_loss") if ocr_pos_valid else None
+        scr_take_profit = ocr_info.get("take_profit") if ocr_pos_valid else None
         scr_chart_tf = None if ocr_stale else ocr_info.get("chart_timeframe")
         scr_chart_clock = None if ocr_stale else ocr_info.get("chart_clock")
         scr_visual_bias = None if ocr_stale else ocr_info.get("chart_visual_bias")
@@ -795,9 +797,12 @@ class FusionEngine:
             tile.is_sim_or_replay = True
             if tile.account_type == "unknown":
                 tile.account_type = "sim"
+        elif not ocr_stale and ocr_acct in ("funded", "live", "eval") and not ocr_info.get("is_sim_or_replay"):
+            # Explicit live/funded/eval badge on fresh OCR clears any prior sim/replay flag (H09)
+            tile.is_sim_or_replay = False
 
-        # 1. Resolve Instrument (only using FRESH OCR!)
-        ocr_text_for_inst = (ocr_info.get("ticker") or "") if not ocr_stale else ""
+        # 1. Resolve Instrument (only using FRESH OCR; unconfirmed cold-start OCR must not overwrite active instrument!)
+        ocr_text_for_inst = (ocr_info.get("ticker") or "") if (not ocr_stale and (ocr_pos_valid or not tile.positions)) else ""
         ocr_canon, ocr_raw, _ = self.normalizer.detect_from_text(ocr_text_for_inst)
         sp_canon = active_claim["instrument"] if active_claim else None
         sp_raw = active_claim["raw_contract"] if active_claim else None
@@ -822,6 +827,17 @@ class FusionEngine:
                 tile.direction_bias = "FLAT"
             tile.instrument = ocr_canon
             tile.raw_contract = ocr_raw
+
+        # Per-instrument lifecycle lookup (H02 & H04: decouples instrument identity AND conflict display from open trades!)
+        inst_key = tile.instrument if tile.instrument not in ("—", UNCERTAIN_MARK, "") else None
+        existing_pos = tile.positions.get(inst_key) if inst_key else None
+        inst_was_open = (existing_pos is not None) or (inst_key is None and prev_status == "IN_TRADE")
+        inst_prev_dir = (
+            existing_pos.get("direction")
+            if existing_pos
+            else (prev_dir if (prev_status == "IN_TRADE" and prev_inst == tile.instrument) else None)
+        )
+        inst_trade_id = existing_pos.get("trade_id") if existing_pos else None
 
         # 2. Scope-Separated PnL Updates (NEVER treat `unknown` scope as `day` RED_DAY!)
         if not ocr_stale:
@@ -923,6 +939,7 @@ class FusionEngine:
                     if not is_sim_trade:
                         transition = {
                             "event": "FLIP",
+                            "trade_id": inst_trade_id,
                             "close_outcome": "LOSS",
                             "close_pnl_usd": None if parsed["is_day_money"] else parsed["money_val"],
                             "direction": new_dir,
@@ -945,9 +962,10 @@ class FusionEngine:
                             tile.daily_pnl_text = pnl_str
                         else:
                             tile.trade_realized_pnl_text = pnl_str
-                    if prev_status == "IN_TRADE" and not is_sim_trade:
+                    if inst_was_open and not is_sim_trade:
                         transition = {
                             "event": "CLOSE",
+                            "trade_id": inst_trade_id,
                             "instrument": tile.instrument,
                             "outcome": "LOSS",
                             "pnl_usd": parsed["money_val"],
@@ -969,22 +987,23 @@ class FusionEngine:
                             tile.daily_pnl_text = pnl_str
                         else:
                             tile.trade_realized_pnl_text = pnl_str
-                    if prev_status == "IN_TRADE" and not is_sim_trade:
+                    if inst_was_open and not is_sim_trade:
                         transition = {
                             "event": "CLOSE",
+                            "trade_id": inst_trade_id,
                             "instrument": tile.instrument,
                             "outcome": "WIN",
                             "pnl_usd": parsed["money_val"],
                             "pnl_scope": "day" if parsed["is_day_money"] else "trade",
                             "evidence": speech_text[:100],
                         }
-                elif parsed["partial_exit"] and prev_status == "IN_TRADE":
+                elif parsed["partial_exit"] and inst_was_open:
                     # Partial TP / scaling out keeps the runner IN_TRADE!
                     if parsed["size_str"]:
                         tile.position_size = parsed["size_str"]
                     elif scr_pos:
                         tile.position_size = scr_pos
-                elif parsed["scale_in"] and prev_status == "IN_TRADE":
+                elif parsed["scale_in"] and inst_was_open:
                     if parsed["size_str"]:
                         tile.position_size = parsed["size_str"]
                     elif scr_pos:
@@ -995,9 +1014,10 @@ class FusionEngine:
                     tile.direction_bias = "FLAT"
                     tile.position_size = "FLAT"
                     tile.in_trade_while_red = False
-                    if prev_status == "IN_TRADE" and not is_sim_trade:
+                    if inst_was_open and not is_sim_trade:
                         transition = {
                             "event": "CLOSE",
+                            "trade_id": inst_trade_id,
                             "instrument": tile.instrument,
                             "outcome": UNCERTAIN_MARK,
                             "pnl_usd": None,
@@ -1013,9 +1033,9 @@ class FusionEngine:
                     tile.evidence_source = "matched" if scr_dir == "LONG" else "verbal"
                     tile.in_trade_while_red = is_red_day
                     if not is_sim_trade:
-                        if prev_status == "IN_TRADE" and prev_dir == "SHORT":
-                            transition = {"event": "FLIP", "close_outcome": UNCERTAIN_MARK, "direction": "LONG", "instrument": tile.instrument, "position_size": tile.position_size, "evidence": speech_text[:100]}
-                        elif prev_status != "IN_TRADE":
+                        if inst_was_open and inst_prev_dir == "SHORT":
+                            transition = {"event": "FLIP", "trade_id": inst_trade_id, "close_outcome": UNCERTAIN_MARK, "direction": "LONG", "instrument": tile.instrument, "position_size": tile.position_size, "evidence": speech_text[:100]}
+                        elif not inst_was_open:
                             transition = {"event": "OPEN", "direction": "LONG", "instrument": tile.instrument, "position_size": tile.position_size, "evidence": speech_text[:100]}
                 elif parsed["short_entry"]:
                     tile.status = "IN_TRADE"
@@ -1026,9 +1046,9 @@ class FusionEngine:
                     tile.evidence_source = "matched" if scr_dir == "SHORT" else "verbal"
                     tile.in_trade_while_red = is_red_day
                     if not is_sim_trade:
-                        if prev_status == "IN_TRADE" and prev_dir == "LONG":
-                            transition = {"event": "FLIP", "close_outcome": UNCERTAIN_MARK, "direction": "SHORT", "instrument": tile.instrument, "position_size": tile.position_size, "evidence": speech_text[:100]}
-                        elif prev_status != "IN_TRADE":
+                        if inst_was_open and inst_prev_dir == "LONG":
+                            transition = {"event": "FLIP", "trade_id": inst_trade_id, "close_outcome": UNCERTAIN_MARK, "direction": "SHORT", "instrument": tile.instrument, "position_size": tile.position_size, "evidence": speech_text[:100]}
+                        elif not inst_was_open:
                             transition = {"event": "OPEN", "direction": "SHORT", "instrument": tile.instrument, "position_size": tile.position_size, "evidence": speech_text[:100]}
                 elif parsed["generic_entry"]:
                     # Strict No-Guessing: NEVER borrow stale direction_bias! Require fresh OCR or emit `！`!
@@ -1041,7 +1061,7 @@ class FusionEngine:
                         tile.evidence_source = "conflict"
                         conflicts.append(ConflictDetail(field="direction", reason="口頭稱已進場但未說明多空方向且無畫面佐證", sources=["speech"]))
                     tile.position_size = parsed["size_str"] or scr_pos or "—"
-                    if prev_status != "IN_TRADE" and not conflicts and not is_sim_trade:
+                    if not inst_was_open and not conflicts and not is_sim_trade:
                         transition = {"event": "OPEN", "direction": tile.direction, "instrument": tile.instrument, "position_size": tile.position_size, "evidence": speech_text[:100]}
                 elif parsed["flat_wait"]:
                     tile.status = "RED_DAY" if is_red_day else "WATCHING"
@@ -1057,8 +1077,8 @@ class FusionEngine:
                         self._bias_updated_at[tile.channel_id] = now_m
                     else:
                         tile.direction_bias = "FLAT"
-                    if prev_status == "IN_TRADE" and not is_sim_trade:
-                        transition = {"event": "CLOSE", "instrument": tile.instrument, "outcome": UNCERTAIN_MARK, "pnl_usd": None, "evidence": f"口頭確認空倉: {speech_text[:80]}"}
+                    if inst_was_open and not is_sim_trade:
+                        transition = {"event": "CLOSE", "trade_id": inst_trade_id, "instrument": tile.instrument, "outcome": UNCERTAIN_MARK, "pnl_usd": None, "evidence": f"口頭確認空倉: {speech_text[:80]}"}
                 else:
                     if parsed["bull_bias"]:
                         tile.direction_bias = "LONG"
@@ -1070,8 +1090,8 @@ class FusionEngine:
                         self._bias_updated_at[tile.channel_id] = now_m
                         if tile.status == "OFFLINE":
                             tile.status = "WATCHING"
-        elif scr_dir in ("LONG", "SHORT") and not conflicts and not ocr_stale:
-            # Pure screen OCR position detection (including 1-click OCR flip!)
+        elif scr_dir in ("LONG", "SHORT") and not conflicts and ocr_pos_valid:
+            # Pure screen OCR position detection (per-instrument lifecycle: H02 + H04 safe!)
             tile.status = "IN_TRADE"
             tile.direction = scr_dir
             tile.direction_bias = scr_dir
@@ -1080,21 +1100,20 @@ class FusionEngine:
             tile.evidence_source = "ocr"
             tile.in_trade_while_red = is_red_day
             if not is_sim_trade:
-                if prev_status == "IN_TRADE" and prev_dir in ("LONG", "SHORT") and prev_dir != scr_dir:
-                    transition = {"event": "FLIP", "close_outcome": UNCERTAIN_MARK, "direction": scr_dir, "instrument": tile.instrument, "position_size": tile.position_size, "evidence": f"畫面OCR反手 {scr_pos}"}
-                elif prev_status != "IN_TRADE":
+                if inst_was_open and inst_prev_dir in ("LONG", "SHORT") and inst_prev_dir != scr_dir:
+                    transition = {"event": "FLIP", "trade_id": inst_trade_id, "close_outcome": UNCERTAIN_MARK, "direction": scr_dir, "instrument": tile.instrument, "position_size": tile.position_size, "evidence": f"畫面OCR反手 {scr_pos}"}
+                elif not inst_was_open:
                     transition = {"event": "OPEN", "direction": scr_dir, "instrument": tile.instrument, "position_size": tile.position_size, "evidence": f"畫面OCR偵測 {scr_pos}"}
-        elif scr_dir == "FLAT" and tile.status in ("IN_TRADE", "UNCERTAIN") and not conflicts and not ocr_stale:
-            # Recover cleanly from both IN_TRADE and expired UNCERTAIN deadlock when OCR confirms FLAT!
-            was_in_trade = tile.status == "IN_TRADE"
+        elif scr_dir == "FLAT" and (tile.status in ("IN_TRADE", "UNCERTAIN") or inst_was_open) and not conflicts and ocr_pos_valid:
+            # Recover cleanly from IN_TRADE, UNCERTAIN conflict, or per-instrument open position when OCR confirms FLAT!
             tile.status = "RED_DAY" if is_red_day else "WATCHING"
             tile.direction = "FLAT"
             tile.direction_bias = "FLAT"
             tile.position_size = "FLAT"
             tile.in_trade_while_red = False
             tile.evidence_source = "ocr"
-            if was_in_trade and not is_sim_trade:
-                transition = {"event": "CLOSE", "instrument": tile.instrument, "outcome": UNCERTAIN_MARK, "pnl_usd": None, "evidence": "畫面OCR轉為FLAT(盈虧待確認)"}
+            if inst_was_open and not is_sim_trade:
+                transition = {"event": "CLOSE", "trade_id": inst_trade_id, "instrument": tile.instrument, "outcome": UNCERTAIN_MARK, "pnl_usd": None, "evidence": "畫面OCR轉為FLAT(盈虧待確認)"}
         elif tile.status == "OFFLINE":
             tile.status = "WATCHING"
 
@@ -1125,33 +1144,39 @@ class FusionEngine:
             else:
                 tile.status_light = "grey"
 
-        # 5b. Keep entry price / SL / TP / entry timestamp & multi-instrument positions table synchronized
-        if tile.status == "IN_TRADE":
-            if prev_status != "IN_TRADE" or (prev_dir in ("LONG", "SHORT") and tile.direction in ("LONG", "SHORT") and prev_dir != tile.direction):
+        # 5b. Per-instrument synchronized Entry / SL / TP / Entry Timestamp & positions table (H02 + H04)
+        # Never carry prices or entry_time_utc across DIFFERENT instruments!
+        if not conflicts and tile.status == "IN_TRADE" and tile.direction in ("LONG", "SHORT"):
+            is_brand_new_or_flip = (
+                (not inst_was_open)
+                or (inst_prev_dir in ("LONG", "SHORT") and tile.direction != inst_prev_dir)
+                or transition.get("event") in ("OPEN", "FLIP")
+            )
+            if is_brand_new_or_flip:
                 tile.entry_time_utc = datetime.now(timezone.utc).isoformat()
-                if prev_dir in ("LONG", "SHORT") and tile.direction != prev_dir:
-                    tile.entry_price = scr_entry_price
-                    tile.stop_loss = scr_stop_loss
-                    tile.take_profit = scr_take_profit
-            if scr_entry_price is not None:
-                tile.entry_price = float(scr_entry_price)
-            if scr_stop_loss is not None:
-                tile.stop_loss = float(scr_stop_loss)
-            if scr_take_profit is not None:
-                tile.take_profit = float(scr_take_profit)
+                tile.entry_price = float(scr_entry_price) if scr_entry_price is not None else None
+                tile.stop_loss = float(scr_stop_loss) if scr_stop_loss is not None else None
+                tile.take_profit = float(scr_take_profit) if scr_take_profit is not None else None
+            else:
+                # Continuing an already-open position on THIS exact instrument: restore its own fields, update any fresh levels
+                base_entry = existing_pos.get("entry_price") if existing_pos else tile.entry_price
+                base_sl = existing_pos.get("stop_loss") if existing_pos else tile.stop_loss
+                base_tp = existing_pos.get("take_profit") if existing_pos else tile.take_profit
+                base_time = existing_pos.get("entry_time_utc") if existing_pos else tile.entry_time_utc
+                tile.entry_price = float(scr_entry_price) if scr_entry_price is not None else base_entry
+                tile.stop_loss = float(scr_stop_loss) if scr_stop_loss is not None else base_sl
+                tile.take_profit = float(scr_take_profit) if scr_take_profit is not None else base_tp
+                tile.entry_time_utc = base_time or datetime.now(timezone.utc).isoformat()
+
             if transition.get("event") in ("OPEN", "FLIP"):
                 transition["entry_price"] = tile.entry_price
                 transition["stop_loss"] = tile.stop_loss
                 transition["take_profit"] = tile.take_profit
-        elif tile.direction == "FLAT":
-            tile.entry_price = None
-            tile.entry_time_utc = None
-            tile.stop_loss = None
-            tile.take_profit = None
 
-        if not conflicts and tile.instrument not in ("—", UNCERTAIN_MARK, ""):
-            if tile.status == "IN_TRADE" and tile.direction in ("LONG", "SHORT"):
-                tile.positions[tile.instrument] = {
+            if inst_key:
+                kept_tid = None if is_brand_new_or_flip else (existing_pos.get("trade_id") if existing_pos else None)
+                tile.positions[inst_key] = {
+                    "trade_id": kept_tid,
                     "direction": tile.direction,
                     "size": tile.position_size,
                     "raw_contract": tile.raw_contract,
@@ -1160,8 +1185,13 @@ class FusionEngine:
                     "take_profit": tile.take_profit,
                     "entry_time_utc": tile.entry_time_utc,
                 }
-            elif tile.direction == "FLAT":
-                tile.positions.pop(tile.instrument, None)
+        elif not conflicts and tile.direction == "FLAT":
+            tile.entry_price = None
+            tile.entry_time_utc = None
+            tile.stop_loss = None
+            tile.take_profit = None
+            if inst_key:
+                tile.positions.pop(inst_key, None)
 
         # 6. Update 4-channel Congruence (pass `active_claim` so head_shake works with recent speech too!)
         tile.congruence = self.evaluate_congruence(face_info, action_info, voice_stress_pct, active_claim, conflicts)
@@ -1389,13 +1419,13 @@ class FusionEngine:
             elif eval_bull_w > eval_bear_w:
                 verdict = "LONG"
                 verdict_note = (
-                    f"單台樣本 (1/1)" if b["total_traders"] == 1
+                    "單台樣本 (1/1)" if b["total_traders"] == 1
                     else (f"實倉偏多 ({b['in_trade_bull']}:{b['in_trade_bear']})" if in_trade_dir_total > 0 else f"口頭偏多 ({b['bull_count']}/{b['total_traders']})")
                 )
             else:
                 verdict = "SHORT"
                 verdict_note = (
-                    f"單台樣本 (1/1)" if b["total_traders"] == 1
+                    "單台樣本 (1/1)" if b["total_traders"] == 1
                     else (f"實倉偏空 ({b['in_trade_bull']}:{b['in_trade_bear']})" if in_trade_dir_total > 0 else f"口頭偏空 ({b['bear_count']}/{b['total_traders']})")
                 )
 

@@ -29,7 +29,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import os
+import math
 import re
 import shutil
 import tempfile
@@ -64,6 +64,16 @@ DEFAULT_MODELS: dict[str, str] = {
 }
 
 ALLOWED_CLI_TOOLS: tuple[str, ...] = ("claude", "codex", "gemini", "ollama", "llama-cli", "grok")
+VISION_CAPABLE_CLIS: tuple[str, ...] = ("claude", "codex", "gemini", "ollama")
+
+
+def provider_supports_vision(cfg: AIProviderConfig) -> tuple[bool, str]:
+    """Single source of truth for whether the selected AI provider supports image input (M11)."""
+    if cfg.provider == "disabled":
+        return False, "AI provider is disabled"
+    if cfg.provider == "cli" and cfg.cli_tool not in VISION_CAPABLE_CLIS:
+        return False, f"CLI '{cfg.cli_tool}' only supports text prompts and cannot inspect chart images"
+    return True, "ok"
 
 _MASK_TOKEN = "••••"
 
@@ -164,7 +174,7 @@ def discover_local_clis() -> list[dict[str, Any]]:
             "tool": tool,
             "installed": bool(path),
             "binary_name": Path(path).name if path else tool,
-            "supports_vision": tool in ("claude", "codex", "gemini", "ollama"),
+            "supports_vision": tool in VISION_CAPABLE_CLIS,
         })
     return items
 
@@ -229,6 +239,8 @@ def build_safe_cli_argv(
     tool = (cli_tool or "").strip().lower()
     if tool not in ALLOWED_CLI_TOOLS:
         raise ValueError(f"CLI tool '{tool}' is not in the allowlist {ALLOWED_CLI_TOOLS}")
+    if image_path and tool not in VISION_CAPABLE_CLIS:
+        raise ValueError(f"CLI tool '{tool}' only supports text prompts and does not accept image input")
 
     exe = shutil.which(tool)
     if not exe:
@@ -306,6 +318,8 @@ async def _run_local_cli(
     image_bytes: bytes | None = None,
     timeout_s: float = 45.0,
 ) -> tuple[str, dict[str, Any]]:
+    if image_bytes and cfg.cli_tool not in VISION_CAPABLE_CLIS:
+        raise ValueError(f"CLI tool '{cfg.cli_tool}' only supports text prompts and does not support chart vision")
     t0 = time.monotonic()
     tmp_dir_ctx = tempfile.TemporaryDirectory(prefix="proppulse_cli_") if image_bytes else None
     image_path: str | None = None
@@ -341,10 +355,14 @@ async def _run_local_cli(
 
         out_text = (stdout_b or b"").decode("utf-8", errors="replace").strip()
         err_text = (stderr_b or b"").decode("utf-8", errors="replace").strip()
-        if proc.returncode != 0 and not out_text:
-            raise RuntimeError(f"CLI '{cfg.cli_tool}' exited {proc.returncode}: {err_text[:300]}")
+        # M10: ANY non-zero exit code is a failure regardless of stdout noise; empty stdout is also invalid!
+        if proc.returncode != 0:
+            diag = err_text or out_text or "no diagnostic output"
+            raise RuntimeError(f"CLI '{cfg.cli_tool}' exited {proc.returncode}: {diag[:300]}")
         # Strip ANSI escape codes cleanly
         clean_text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out_text).strip()
+        if not clean_text:
+            raise RuntimeError(f"CLI '{cfg.cli_tool}' exited 0 but returned empty output")
         return clean_text, {
             "provider": "cli",
             "cli_tool": cfg.cli_tool,
@@ -557,25 +575,33 @@ Return exact JSON schema:
 
 
 def parse_vlm_chart_json(raw_text: str) -> dict[str, Any]:
-    """Safely parse & validate Vision-LLM JSON output with strict sanity guards."""
+    """
+    Safely parse & validate Vision-LLM JSON output with strict contract guards (H08):
+    - Rejects empty / non-JSON responses (`valid=False`)
+    - Validates `confidence` strictly within [0.0, 1.0] without rounding up 0.699 -> 0.7 or clamping 35 -> 1.0
+    - Preserves explicit `0.0` confidence cleanly instead of defaulting to `0.5`
+    """
     text = (raw_text or "").strip()
-    # Extract JSON block from ```json ... ``` or outermost `{ ... }`
     fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
     if fenced:
         candidate = fenced.group(1)
     else:
         start = text.find("{")
         end = text.rfind("}")
-        candidate = text[start : end + 1] if (start >= 0 and end > start) else "{}"
+        candidate = text[start : end + 1] if (start >= 0 and end > start) else ""
 
-    try:
-        obj = json.loads(candidate)
-        if not isinstance(obj, dict):
-            obj = {}
-    except Exception:
-        obj = {}
+    json_ok = False
+    obj: dict[str, Any] = {}
+    if candidate:
+        try:
+            loaded = json.loads(candidate)
+            if isinstance(loaded, dict):
+                obj = loaded
+                json_ok = True
+        except Exception:
+            json_ok = False
 
-    def _clean_float(v: Any) -> float | None:
+    def _clean_price(v: Any) -> float | None:
         if v is None or isinstance(v, bool):
             return None
         try:
@@ -583,11 +609,28 @@ def parse_vlm_chart_json(raw_text: str) -> dict[str, Any]:
             if not s or s.lower() in ("null", "none", "n/a", "—"):
                 return None
             num = float(s)
-            if 0.0001 <= num <= 1_000_000.0:
-                return round(num, 5)
+            if math.isfinite(num) and 0.000001 <= num <= 1_000_000.0:
+                return round(num, 8)
         except Exception:
             return None
         return None
+
+    def _clean_confidence(v: Any) -> tuple[float | None, bool]:
+        """Returns (confidence_0_to_1, is_invalid). Preserves 0.0; rejects <0, >1, NaN/Inf!"""
+        if v is None:
+            return None, False
+        if isinstance(v, bool):
+            return None, True
+        try:
+            s = str(v).strip()
+            if not s or s.lower() in ("null", "none", "n/a"):
+                return None, False
+            num = float(s)
+        except Exception:
+            return None, True
+        if not math.isfinite(num) or num < 0.0 or num > 1.0:
+            return None, True
+        return num, False
 
     def _clean_str(v: Any, max_len: int = 40) -> str | None:
         if v is None:
@@ -609,26 +652,41 @@ def parse_vlm_chart_json(raw_text: str) -> dict[str, Any]:
     else:
         direction = None
 
-    entry_price = _clean_float(obj.get("entry_price"))
-    stop_loss = _clean_float(obj.get("stop_loss"))
-    take_profit = _clean_float(obj.get("take_profit"))
-    # Reject absurd outlier SL/TP > 25% from entry_price
+    entry_price = _clean_price(obj.get("entry_price"))
+    stop_loss = _clean_price(obj.get("stop_loss"))
+    take_profit = _clean_price(obj.get("take_profit"))
     if entry_price is not None:
         if stop_loss is not None and abs(stop_loss - entry_price) / entry_price > 0.25:
             stop_loss = None
         if take_profit is not None and abs(take_profit - entry_price) / entry_price > 0.35:
             take_profit = None
 
-    conf_raw = _clean_float(obj.get("confidence"))
-    confidence = round(max(0.0, min(1.0, conf_raw)), 2) if conf_raw is not None else 0.5
+    confidence, conf_invalid = _clean_confidence(obj.get("confidence"))
+    platform = _clean_str(obj.get("platform"), 32) or "unknown"
+    instrument = (_clean_str(obj.get("instrument"), 16) or "").upper() or None
 
     acct = str(obj.get("account_type") or "unknown").strip().lower()
     if acct not in ("live", "funded", "eval", "sim", "replay", "unknown"):
         acct = "unknown"
 
+    has_meaningful_signal = any(
+        x is not None
+        for x in (direction, instrument, entry_price, stop_loss, take_profit)
+    ) or (platform != "unknown")
+    valid = bool(json_ok and not conf_invalid and has_meaningful_signal)
+    error_reason: str | None = None
+    if not json_ok:
+        error_reason = "VLM returned empty or non-JSON response"
+    elif conf_invalid:
+        error_reason = f"VLM confidence out of contract range [0.0, 1.0]: {obj.get('confidence')!r}"
+    elif not has_meaningful_signal:
+        error_reason = "VLM returned no recognized chart fields"
+
     return {
-        "platform": _clean_str(obj.get("platform"), 32) or "unknown",
-        "instrument": (_clean_str(obj.get("instrument"), 16) or "").upper() or None,
+        "valid": valid,
+        "error": error_reason,
+        "platform": platform,
+        "instrument": instrument,
         "timeframe": _clean_str(obj.get("timeframe"), 16),
         "direction": direction,
         "position_size": _clean_str(obj.get("position_size"), 24),
@@ -650,6 +708,9 @@ async def ai_vision_inspect_chart(
     cfg: AIProviderConfig,
 ) -> dict[str, Any]:
     """Run deep Vision-LLM inspection on a single live chart JPEG frame."""
+    ok_vis, vis_err = provider_supports_vision(cfg)
+    if not ok_vis:
+        raise ValueError(vis_err)
     messages = [
         {"role": "system", "content": VLM_CHART_SYSTEM_PROMPT},
         {
@@ -754,10 +815,13 @@ def format_desk_context_for_llm(context_obj: dict[str, Any]) -> str:
     buckets = consensus.get("instruments") or []
     if buckets:
         c_lines = [
-            f"  - {b.get('instrument')}: verdict={b.get('verdict')} long={b.get('long_count')} short={b.get('short_count')} watch={b.get('watching_count')} conflict={b.get('uncertain_count')}"
+            f"  - {b['instrument']}: verdict={b['verdict']} "
+            f"bull={b['bull_count']} bear={b['bear_count']} flat={b['flat_count']} "
+            f"conflict={b['uncertain_count']} in_trade={b['in_trade_count']} "
+            f"(in_trade_long={b.get('in_trade_bull', 0)} in_trade_short={b.get('in_trade_bear', 0)})"
             for b in buckets[:8]
         ]
-        parts.append("LIVE TOP CONSENSUS:\n" + "\n".join(c_lines))
+        parts.append("LIVE TOP CONSENSUS (all visible channels):\n" + "\n".join(c_lines))
 
     tiles = context_obj.get("tiles") or []
     if tiles:

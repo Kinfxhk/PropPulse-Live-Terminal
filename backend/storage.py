@@ -62,31 +62,74 @@ class LocalStore:
         self.trading_day_et = current_cme_trading_day()
         self.session_id = self._start_session_run()
 
+    @staticmethod
+    def _is_verified_corruption(exc: BaseException) -> bool:
+        """
+        Strictly distinguish verified SQLite file corruption from transient locks,
+        permissions, or I/O errors (B02). NEVER classify SQLITE_BUSY/LOCKED as corruption!
+        """
+        code = getattr(exc, "sqlite_errorcode", None)
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_PERM, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_IOERR):
+            return False
+        if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            return True
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return False
+        return any(tok in msg for tok in ("quick_check failed", "malformed", "not a database"))
+
     def _open_persistent_conn(self) -> sqlite3.Connection:
         def _connect() -> sqlite3.Connection:
-            conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
+            # Set busy_timeout FIRST so journal_mode switch respects lock wait cleanly
+            conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("PRAGMA busy_timeout=10000;")
             return conn
 
-        try:
-            conn = _connect()
-            chk = conn.execute("PRAGMA quick_check;").fetchone()
-            if chk and str(chk[0]).lower() != "ok":
-                conn.close()
-                raise sqlite3.DatabaseError(f"quick_check failed: {chk[0]}")
-            return conn
-        except sqlite3.DatabaseError:
-            # Backup corrupted DB cleanly instead of crashing forever
-            if self.db_path.exists():
-                bak = self.db_path.with_suffix(f".corrupt.{int(time.time())}.db")
-                try:
-                    shutil.move(str(self.db_path), str(bak))
-                except Exception:
-                    pass
-            return _connect()
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = _connect()
+                chk = conn.execute("PRAGMA quick_check;").fetchone()
+                if chk and str(chk[0]).lower() != "ok":
+                    conn.close()
+                    conn = None
+                    raise sqlite3.DatabaseError(f"quick_check failed: {chk[0]}")
+                return conn
+            except sqlite3.DatabaseError as exc:
+                last_exc = exc
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                if self._is_verified_corruption(exc):
+                    # ONLY quarantine & recreate when SQLite explicitly confirms corruption!
+                    if self.db_path.exists():
+                        ts_tag = int(time.time())
+                        bak = self.db_path.with_suffix(f".corrupt.{ts_tag}.db")
+                        try:
+                            shutil.move(str(self.db_path), str(bak))
+                        except Exception:
+                            pass
+                        for suffix in ("-wal", "-shm"):
+                            sidecar = Path(f"{self.db_path}{suffix}")
+                            if sidecar.exists():
+                                try:
+                                    shutil.move(str(sidecar), f"{bak}{suffix}")
+                                except Exception:
+                                    pass
+                    return _connect()
+                # Transient lock/busy/permission/IO error: NEVER rename healthy DB!
+                if attempt == 0:
+                    time.sleep(0.15)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
     def _maybe_checkpoint(self) -> None:
         self._write_ops += 1
@@ -687,6 +730,54 @@ class LocalStore:
             "opened_utc": opened, "outcome": "OPEN", "source_kind": source_kind, "trading_day_et": tday,
         }
 
+    def update_open_trade_levels(
+        self,
+        trade_id: str,
+        *,
+        entry_price: float | None = None,
+        stop_loss: float | None = None,
+        take_profit: float | None = None,
+        position_size: str | None = None,
+    ) -> None:
+        if not trade_id:
+            return
+        with self._lock:
+            self._db.execute(
+                """
+                UPDATE observed_trades
+                SET entry_price = COALESCE(?, entry_price),
+                    stop_loss = COALESCE(?, stop_loss),
+                    take_profit = COALESCE(?, take_profit),
+                    position_size = COALESCE(?, position_size)
+                WHERE id = ? AND outcome = 'OPEN'
+                """,
+                (entry_price, stop_loss, take_profit, position_size, trade_id),
+            )
+            self._db.commit()
+            self._maybe_checkpoint()
+
+    def get_open_trades_for_channel(
+        self,
+        channel_id: str,
+        *,
+        trader_name: str | None = None,
+        instrument: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["session_id = ?", "channel_id = ?", "outcome = 'OPEN'"]
+        params: list[Any] = [self.session_id, channel_id]
+        if trader_name:
+            clauses.append("trader_name = ?")
+            params.append(trader_name)
+        if instrument and instrument not in ("—", "！", ""):
+            clauses.append("instrument = ?")
+            params.append(instrument)
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM observed_trades WHERE {' AND '.join(clauses)} ORDER BY opened_utc DESC",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def close_open_trade_for_channel(
         self,
         channel_id: str,
@@ -1031,19 +1122,94 @@ class LocalStore:
         channel_id: str,
         trader_name: str,
         source_kind: str,
+        instrument: str | None = None,
         window_minutes: int = 60,
+        limit: int = 200,
     ) -> list[dict[str, Any]]:
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=window_minutes)).isoformat()
+        clauses = ["channel_id = ?", "trader_name = ?", "source_kind = ?", "called_utc >= ?"]
+        params: list[Any] = [channel_id, trader_name, source_kind, cutoff]
+        if instrument and instrument not in ("—", "！", ""):
+            clauses.append("instrument = ?")
+            params.append(instrument)
         with self._lock:
             rows = self._db.execute(
-                """
+                f"""
                 SELECT * FROM observed_predictions
-                WHERE channel_id = ? AND trader_name = ? AND source_kind = ? AND called_utc >= ?
-                ORDER BY called_utc DESC LIMIT 12
+                WHERE {' AND '.join(clauses)}
+                ORDER BY called_utc DESC LIMIT ?
                 """,
-                (channel_id, trader_name, source_kind, cutoff),
+                [*params, max(1, int(limit))],
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def _query_scoped_rows(
+        self,
+        table: str,
+        ts_col: str,
+        allowed_pairs: list[tuple[str, str]],
+        since_utc: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """
+        Strict SQL-level filtering by exact (channel_id, source_kind) pairs & timestamp BEFORE LIMIT (H12 + M08).
+        Never mixes stopped Demo/replay into live queries, and other channels can never evict target channel rows!
+        """
+        if not allowed_pairs:
+            return []
+        pair_sql = " OR ".join("(channel_id = ? AND source_kind = ?)" for _ in allowed_pairs)
+        params: list[Any] = [self.session_id, since_utc]
+        for cid, sk in allowed_pairs:
+            params.extend([cid, sk])
+        params.append(max(1, min(500, int(limit))))
+        sql = (
+            f"SELECT * FROM {table} "
+            f"WHERE session_id = ? AND {ts_col} >= ? AND ({pair_sql}) "
+            f"ORDER BY {ts_col} DESC LIMIT ?"
+        )
+        with self._lock:
+            rows = self._db.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_utterances_for_scope(
+        self,
+        allowed_pairs: list[tuple[str, str]],
+        since_utc: str,
+        limit: int = 160,
+    ) -> list[dict[str, Any]]:
+        rows = self._query_scoped_rows("utterances", "timestamp_utc", allowed_pairs, since_utc, limit)
+        for r in rows:
+            r["is_trade_related"] = bool(r.get("is_trade_related"))
+        return rows
+
+    def get_judgments_for_scope(
+        self,
+        allowed_pairs: list[tuple[str, str]],
+        since_utc: str,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        rows = self._query_scoped_rows("tracking_judgments", "timestamp_utc", allowed_pairs, since_utc, limit)
+        for r in rows:
+            r["face_detected"] = bool(r.get("face_detected"))
+            r["is_alert"] = bool(r.get("is_alert"))
+            r["metrics"] = json.loads(r.pop("metrics_json", None) or "[]")
+        return rows
+
+    def get_predictions_for_scope(
+        self,
+        allowed_pairs: list[tuple[str, str]],
+        since_utc: str,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        return self._query_scoped_rows("observed_predictions", "called_utc", allowed_pairs, since_utc, limit)
+
+    def get_i_told_you_for_scope(
+        self,
+        allowed_pairs: list[tuple[str, str]],
+        since_utc: str,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        return self._query_scoped_rows("i_told_you_events", "timestamp_utc", allowed_pairs, since_utc, limit)
 
     def record_i_told_you_event(
         self,

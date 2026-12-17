@@ -13,14 +13,12 @@ ONE single PyAV demuxer inside each isolated worker:
 from __future__ import annotations
 
 import io
-import os
 import queue
 import threading
 import time
-from typing import Any, Callable
+from typing import Callable
 
 import av
-import cv2
 import httpx
 import numpy as np
 

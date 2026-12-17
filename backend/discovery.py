@@ -465,6 +465,7 @@ async def scan_channel(
             "size_tier": channel["size_tier"],
             "is_live": is_live,
             "is_upcoming": is_upcoming,
+            "probe_attempted": bool(probe_coros),
             "probe_errored": all_probes_errored,
             "active_platform": selected["platform"] if selected else (mirrors[0]["platform"] if mirrors else None),
             "active_stream_url": selected["url"] if selected else (mirrors[0]["url"] if mirrors else None),

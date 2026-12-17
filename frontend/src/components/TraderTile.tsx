@@ -1396,10 +1396,19 @@ const TraderTileInner: React.FC<Props> = ({
                 {isLive && (
                   <button
                     type="button"
-                    disabled={vlmBusy}
+                    disabled={
+                      vlmBusy ||
+                      (settings.ai?.provider === "cli" &&
+                        (settings.ai.cli_tool === "grok" || settings.ai.cli_tool === "llama-cli"))
+                    }
                     onClick={handleVlmInspect}
                     className="pp-btn h-[18px] px-1.5 text-[10px]"
-                    title="送出目前畫面給視覺 AI 模型深度識別進場價/SL/TP/手數"
+                    title={
+                      settings.ai?.provider === "cli" &&
+                      (settings.ai.cli_tool === "grok" || settings.ai.cli_tool === "llama-cli")
+                        ? `${settings.ai.cli_tool} 僅支援文字，不支援圖表識圖`
+                        : "送出目前畫面給視覺 AI 模型深度識別進場價/SL/TP/手數"
+                    }
                   >
                     <Sparkles className="h-2.5 w-2.5" />
                     {vlmBusy ? "識圖中…" : "AI識圖"}

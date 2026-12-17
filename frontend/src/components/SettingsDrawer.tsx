@@ -13,7 +13,7 @@ interface Props {
   allChannels: ChannelSummary[];
   demoActive?: boolean;
   onClose: () => void;
-  onUpdateSettings: (patch: Partial<UserSettings>) => void;
+  onUpdateSettings: (patch: Partial<UserSettings>) => Promise<boolean> | boolean | void;
   onNotifyError?: (msg: string) => void;
 }
 
@@ -76,16 +76,45 @@ export const SettingsDrawer: React.FC<Props> = ({
   onNotifyError,
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
-  const [aiDraft, setAiDraft] = useState<AIProviderConfig>(() => ({ ...DEFAULT_AI_CONFIG, ...(settings.ai || {}) }));
+  const serverAiMerged: AIProviderConfig = { ...DEFAULT_AI_CONFIG, ...(settings.ai || {}) };
+  const serverAiSig = JSON.stringify(serverAiMerged);
+  const [aiDraft, setAiDraft] = useState<AIProviderConfig>(() => serverAiMerged);
+  const [aiDirty, setAiDirty] = useState(false);
+  const lastServerAiSigRef = useRef<string>(serverAiSig);
+  const savedNoticeTimerRef = useRef<number>(0);
   const [aiDiscovery, setAiDiscovery] = useState<AIDiscoveryResult | null>(null);
   const [aiProbing, setAiProbing] = useState(false);
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiSaveError, setAiSaveError] = useState<string | null>(null);
   const [aiTesting, setAiTesting] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [aiSavedNotice, setAiSavedNotice] = useState(false);
 
+  // H13: Never wipe unsaved AI draft when 4 Hz WebSocket snapshots arrive with identical server config!
   useEffect(() => {
-    setAiDraft({ ...DEFAULT_AI_CONFIG, ...(settings.ai || {}) });
-  }, [settings.ai]);
+    if (!aiDirty && serverAiSig !== lastServerAiSigRef.current) {
+      lastServerAiSigRef.current = serverAiSig;
+      setAiDraft({ ...DEFAULT_AI_CONFIG, ...(settings.ai || {}) });
+    }
+  }, [serverAiSig, aiDirty, settings.ai]);
+
+  useEffect(() => () => window.clearTimeout(savedNoticeTimerRef.current), []);
+
+  const editAiDraft = (updater: (prev: AIProviderConfig) => AIProviderConfig) => {
+    setAiDirty(true);
+    setAiSavedNotice(false);
+    setAiSaveError(null);
+    setAiDraft(updater);
+  };
+
+  const handleRevertAI = () => {
+    const fresh = { ...DEFAULT_AI_CONFIG, ...(settings.ai || {}) };
+    lastServerAiSigRef.current = JSON.stringify(fresh);
+    setAiDraft(fresh);
+    setAiDirty(false);
+    setAiSavedNotice(false);
+    setAiSaveError(null);
+  };
 
   const handleDiscoverAI = async () => {
     setAiProbing(true);
@@ -105,10 +134,28 @@ export const SettingsDrawer: React.FC<Props> = ({
     }
   }, [tab]);
 
-  const handleSaveAI = () => {
-    onUpdateSettings({ ai: aiDraft });
-    setAiSavedNotice(true);
-    window.setTimeout(() => setAiSavedNotice(false), 2000);
+  // M09: Only display "Saved" AFTER server confirms; keep draft & show retry state on failure!
+  const handleSaveAI = async () => {
+    if (aiSaving) return;
+    setAiSaving(true);
+    setAiSavedNotice(false);
+    setAiSaveError(null);
+    window.clearTimeout(savedNoticeTimerRef.current);
+    try {
+      const result = await onUpdateSettings({ ai: aiDraft });
+      if (result === false) {
+        setAiSaveError(bi(lang, "儲存失敗，草稿已保留供重試", "Save failed — draft preserved for retry"));
+        return;
+      }
+      setAiDirty(false);
+      lastServerAiSigRef.current = JSON.stringify(aiDraft);
+      setAiSavedNotice(true);
+      savedNoticeTimerRef.current = window.setTimeout(() => setAiSavedNotice(false), 2500);
+    } catch (e: any) {
+      setAiSaveError(e?.message || bi(lang, "儲存失敗，草稿已保留供重試", "Save failed — draft preserved for retry"));
+    } finally {
+      setAiSaving(false);
+    }
   };
 
   const handleTestAI = async () => {
@@ -591,7 +638,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                             key={srvKey}
                             type="button"
                             onClick={() =>
-                              setAiDraft((prev) => ({
+                              editAiDraft((prev) => ({
                                 ...prev,
                                 provider: srvKey,
                                 base_url: srv?.base_url || AI_DEFAULT_URLS[srvKey],
@@ -631,10 +678,11 @@ export const SettingsDrawer: React.FC<Props> = ({
                             disabled={!c.installed}
                             aria-pressed={aiDraft.provider === "cli" && aiDraft.cli_tool === c.tool}
                             onClick={() =>
-                              setAiDraft((prev) => ({
+                              editAiDraft((prev) => ({
                                 ...prev,
                                 provider: "cli",
                                 cli_tool: c.tool,
+                                enable_vlm_chart_boost: c.supports_vision ? prev.enable_vlm_chart_boost : false,
                               }))
                             }
                             className="pp-btn pp-mono h-[22px] px-2 text-[10.5px]"
@@ -662,7 +710,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                   value={aiDraft.provider}
                   onChange={(e) => {
                     const nextP = e.target.value as AIProviderKind;
-                    setAiDraft((prev) => ({
+                    editAiDraft((prev) => ({
                       ...prev,
                       provider: nextP,
                       base_url: AI_DEFAULT_URLS[nextP] || "",
@@ -691,15 +739,23 @@ export const SettingsDrawer: React.FC<Props> = ({
                       <label className="font-semibold" style={{ color: "var(--ink)" }}>CLI 工具</label>
                       <select
                         value={aiDraft.cli_tool}
-                        onChange={(e) => setAiDraft((prev) => ({ ...prev, cli_tool: e.target.value as CLIToolKind }))}
+                        onChange={(e) => {
+                          const nextTool = e.target.value as CLIToolKind;
+                          editAiDraft((prev) => ({
+                            ...prev,
+                            cli_tool: nextTool,
+                            enable_vlm_chart_boost:
+                              nextTool === "grok" || nextTool === "llama-cli" ? false : prev.enable_vlm_chart_boost,
+                          }));
+                        }}
                         className="pp-input pp-mono w-full px-2 py-1"
                       >
                         <option value="claude">claude (Claude Code)</option>
                         <option value="codex">codex (OpenAI Codex)</option>
                         <option value="gemini">gemini (Gemini CLI)</option>
                         <option value="ollama">ollama (ollama run)</option>
-                        <option value="llama-cli">llama-cli (GGUF)</option>
-                        <option value="grok">grok (Grok CLI)</option>
+                        <option value="llama-cli">llama-cli (GGUF · text only)</option>
+                        <option value="grok">grok (Grok CLI · text only)</option>
                       </select>
                     </div>
                     <div className="space-y-1">
@@ -708,7 +764,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                       </label>
                       <input
                         value={aiDraft.model}
-                        onChange={(e) => setAiDraft((prev) => ({ ...prev, model: e.target.value }))}
+                        onChange={(e) => editAiDraft((prev) => ({ ...prev, model: e.target.value }))}
                         placeholder={aiDraft.cli_tool === "ollama" ? "qwen2.5:7b" : "default"}
                         className="pp-input pp-mono w-full px-2 py-1"
                       />
@@ -721,7 +777,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                       </label>
                       <input
                         value={aiDraft.cli_model_path}
-                        onChange={(e) => setAiDraft((prev) => ({ ...prev, cli_model_path: e.target.value }))}
+                        onChange={(e) => editAiDraft((prev) => ({ ...prev, cli_model_path: e.target.value }))}
                         placeholder="/path/to/model.gguf"
                         className="pp-input pp-mono w-full px-2 py-1"
                       />
@@ -741,7 +797,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                     <label className="font-semibold" style={{ color: "var(--ink)" }}>API Base URL</label>
                     <input
                       value={aiDraft.base_url}
-                      onChange={(e) => setAiDraft((prev) => ({ ...prev, base_url: e.target.value }))}
+                      onChange={(e) => editAiDraft((prev) => ({ ...prev, base_url: e.target.value }))}
                       placeholder={AI_DEFAULT_URLS[aiDraft.provider] || "http://127.0.0.1:1234/v1"}
                       className="pp-input pp-mono w-full px-2 py-1"
                     />
@@ -760,7 +816,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                       <input
                         type="password"
                         value={aiDraft.api_key}
-                        onChange={(e) => setAiDraft((prev) => ({ ...prev, api_key: e.target.value }))}
+                        onChange={(e) => editAiDraft((prev) => ({ ...prev, api_key: e.target.value }))}
                         placeholder={aiDraft.has_api_key ? "sk-•••• (留空保留原本金鑰)" : "sk-... / AIza..."}
                         className="pp-input pp-mono w-full px-2 py-1"
                       />
@@ -774,7 +830,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                       </label>
                       <input
                         value={aiDraft.model}
-                        onChange={(e) => setAiDraft((prev) => ({ ...prev, model: e.target.value }))}
+                        onChange={(e) => editAiDraft((prev) => ({ ...prev, model: e.target.value }))}
                         placeholder={aiDraft.provider === "lmstudio" ? "auto" : "gpt-4o-mini / qwen2.5"}
                         className="pp-input pp-mono w-full px-2 py-1"
                       />
@@ -785,7 +841,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                       </label>
                       <input
                         value={aiDraft.vision_model}
-                        onChange={(e) => setAiDraft((prev) => ({ ...prev, vision_model: e.target.value }))}
+                        onChange={(e) => editAiDraft((prev) => ({ ...prev, vision_model: e.target.value }))}
                         placeholder="qwen2.5-vl / gpt-4o"
                         className="pp-input pp-mono w-full px-2 py-1"
                       />
@@ -799,7 +855,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                         <button
                           key={m}
                           type="button"
-                          onClick={() => setAiDraft((prev) => ({ ...prev, model: m }))}
+                          onClick={() => editAiDraft((prev) => ({ ...prev, model: m }))}
                           className="pp-btn pp-mono h-[20px] px-1.5 text-[10px]"
                           aria-pressed={aiDraft.model === m}
                         >
@@ -817,8 +873,13 @@ export const SettingsDrawer: React.FC<Props> = ({
                   <label className="flex cursor-pointer items-start gap-2">
                     <input
                       type="checkbox"
-                      checked={aiDraft.enable_vlm_chart_boost}
-                      onChange={(e) => setAiDraft((prev) => ({ ...prev, enable_vlm_chart_boost: e.target.checked }))}
+                      disabled={aiDraft.provider === "cli" && (aiDraft.cli_tool === "grok" || aiDraft.cli_tool === "llama-cli")}
+                      checked={
+                        aiDraft.provider === "cli" && (aiDraft.cli_tool === "grok" || aiDraft.cli_tool === "llama-cli")
+                          ? false
+                          : aiDraft.enable_vlm_chart_boost
+                      }
+                      onChange={(e) => editAiDraft((prev) => ({ ...prev, enable_vlm_chart_boost: e.target.checked }))}
                       className="mt-0.5"
                     />
                     <div>
@@ -827,29 +888,53 @@ export const SettingsDrawer: React.FC<Props> = ({
                         <span>{bi(lang, "事件觸發 VLM 圖表深度補強（進場價 / SL / TP / 手數）", "Event-Driven VLM Chart Boost (Entry / SL / TP / Size)")}</span>
                       </div>
                       <p className="text-[10.5px]" style={{ color: "var(--muted)" }}>
-                        {bi(
-                          lang,
-                          "僅在偵測「下單點擊」或「！矛盾」時（受冷卻保護）才自動送單幀截圖給視覺模型深度複核，平時維持 0 額外開銷；直播格詳情內亦隨時支援一鍵「AI 識圖」。",
-                          "Triggers only on ORDER_CLICK or ！ conflict (with cooldown) so idle overhead stays zero; 1-click manual VLM Inspect is always available inside each tile."
-                        )}
+                        {aiDraft.provider === "cli" && (aiDraft.cli_tool === "grok" || aiDraft.cli_tool === "llama-cli")
+                          ? bi(
+                              lang,
+                              `${aiDraft.cli_tool} 僅支援純文字對話，無法進行圖表識圖（請改用 LM Studio / Ollama / OpenAI / Claude / Gemini 或支援圖像的 CLI）。`,
+                              `${aiDraft.cli_tool} is text-only and does not support chart image inspection.`
+                            )
+                          : bi(
+                              lang,
+                              "僅在偵測「下單點擊」或「！矛盾」時（受冷卻保護）才自動送單幀截圖給視覺模型深度複核，平時維持 0 額外開銷；直播格詳情內亦隨時支援一鍵「AI 識圖」。",
+                              "Triggers only on ORDER_CLICK or ！ conflict (with cooldown) so idle overhead stays zero; 1-click manual VLM Inspect is always available inside each tile."
+                            )}
                       </p>
                     </div>
                   </label>
                 </div>
               )}
 
-              {/* Save + Test Actions */}
+              {/* Save + Revert + Test Actions */}
               <div className="flex flex-wrap items-center gap-2">
-                <button type="button" onClick={handleSaveAI} className="pp-btn pp-btn-solid px-3">
+                <button type="button" disabled={aiSaving} onClick={handleSaveAI} className="pp-btn pp-btn-solid px-3">
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  {aiSavedNotice ? bi(lang, "已儲存", "Saved") : bi(lang, "儲存 AI 設定", "Save AI Settings")}
+                  {aiSaving
+                    ? bi(lang, "儲存中…", "Saving…")
+                    : aiSavedNotice
+                    ? bi(lang, "已儲存", "Saved")
+                    : bi(lang, "儲存 AI 設定", "Save AI Settings")}
                 </button>
+                {aiDirty && !aiSaving && (
+                  <button type="button" onClick={handleRevertAI} className="pp-btn px-2.5">
+                    {bi(lang, "還原", "Revert")}
+                  </button>
+                )}
                 {aiDraft.provider !== "disabled" && (
                   <button type="button" onClick={handleTestAI} disabled={aiTesting} className="pp-btn px-3">
                     {aiTesting ? bi(lang, "測試中…", "Testing…") : bi(lang, "測試連線", "Test Connection")}
                   </button>
                 )}
               </div>
+
+              {aiSaveError && (
+                <div
+                  className="rounded-md border px-2.5 py-1.5 text-[10.5px]"
+                  style={{ background: "var(--down-bg)", borderColor: "var(--down)", color: "var(--down)" }}
+                >
+                  {aiSaveError}
+                </div>
+              )}
 
               {aiTestResult && (
                 <div

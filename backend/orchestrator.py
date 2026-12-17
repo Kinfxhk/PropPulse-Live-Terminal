@@ -46,6 +46,7 @@ from backend.llm_provider import (
     ai_vision_inspect_chart,
     is_masked_api_key,
     probe_local_ai_backends,
+    provider_supports_vision,
     sanitize_ai_config_dict,
 )
 from backend.models_schema import (
@@ -53,7 +54,6 @@ from backend.models_schema import (
     ActionInfo,
     CongruenceInfo,
     CustomChannelCreate,
-    LatencyInfo,
     ManualLiveOverride,
     ManualTradeResolution,
     OverlayTelemetry,
@@ -244,7 +244,9 @@ class ChannelFMP4Buffer:
     def __init__(self) -> None:
         self.init_segment: bytes = b""
         self.init_version: int = 0
+        self.stream_epoch: int = 0
         self.latest_snapshot_jpg: bytes = b""
+        self.snapshot_seq: int = 0
         self._buf = bytearray()
         self._pending_moof: bytes = b""
         self._subscribers: set[asyncio.Queue[tuple[int, bytes]]] = set()
@@ -256,6 +258,9 @@ class ChannelFMP4Buffer:
 
     def reset(self) -> None:
         self.init_segment = b""
+        self.stream_epoch += 1
+        self.latest_snapshot_jpg = b""
+        self.snapshot_seq += 1
         self._buf.clear()
         self._pending_moof = b""
         self._init_boxes.clear()
@@ -378,6 +383,9 @@ class AppState:
         self._active_screen_conflict: dict[str, bool] = {}
         self._vlm_last_ts: dict[str, float] = {}
         self._vlm_inflight: set[str] = set()
+        self._tile_revision: dict[str, int] = {}
+        self._manual_ocr_watermark: dict[str, float | None] = {}
+        self._demo_stashed_tiles: dict[str, dict[str, Any]] = {}
         self._bg_tasks: list[asyncio.Task] = []
 
         self.supervisor = StreamSupervisor(
@@ -570,12 +578,31 @@ class AppState:
                 ordered.append(t)
         return ordered[:cap]
 
+    def _bump_tile_revision(self, channel_id: str) -> int:
+        rev = self._tile_revision.get(channel_id, 0) + 1
+        self._tile_revision[channel_id] = rev
+        return rev
+
+    @staticmethod
+    def _clear_active_position_fields(tile: TileState, *, clear_all_positions: bool = True, instrument: str | None = None) -> None:
+        tile.entry_price = None
+        tile.entry_time_utc = None
+        tile.stop_loss = None
+        tile.take_profit = None
+        tile.chart_visual_bias = None
+        if clear_all_positions:
+            tile.positions.clear()
+        elif instrument and instrument not in ("—", "！", ""):
+            tile.positions.pop(instrument, None)
+
     async def _handle_host_handoff(self, tile: TileState, prev_host: str) -> None:
         cid = tile.channel_id
+        self._bump_tile_revision(cid)
         self.store.close_all_open_for_host_handoff(cid, prev_host)
         self.fusion.clear_channel_context(cid)
         self._latest_ocr.pop(cid, None)
         self._last_worker_ocr_ts.pop(cid, None)
+        self._manual_ocr_watermark.pop(cid, None)
         self._latest_face.pop(cid, None)
         self._latest_action.pop(cid, None)
         self._pts_ring.pop(cid, None)
@@ -585,13 +612,15 @@ class AppState:
         tile.direction = "FLAT"
         tile.direction_bias = "FLAT"
         tile.position_size = "FLAT"
-        tile.entry_price = None
-        tile.entry_time_utc = None
-        tile.stop_loss = None
-        tile.take_profit = None
+        self._clear_active_position_fields(tile, clear_all_positions=True)
+        # H09: Reset account type, SIM/replay flags, and chart metadata on host handoff!
+        tile.account_type = "unknown"
+        tile.is_sim_or_replay = False
+        tile.platform_detected = "unknown"
+        tile.chart_timeframe = None
+        tile.chart_clock = None
         tile.vlm_last_summary = None
         tile.vlm_updated_utc = None
-        tile.positions.clear()
         tile.raw_contract = None
         tile.evidence_source = "none"
         tile.in_trade_while_red = False
@@ -636,7 +665,16 @@ class AppState:
                     continue
 
                 probe_live = bool(r["is_live"])
+                probe_attempted = bool(r.get("probe_attempted", True))
                 probe_errored = bool(r.get("probe_errored", False))
+
+                # H10: Custom direct URLs without YouTube/Kick/Twitch probes (`probe_attempted=False`)
+                # MUST NOT accumulate offline strikes or be torn down by discovery scans!
+                if not probe_attempted:
+                    self._set_schedule(tile, (r.get("schedule") or {}).get("next_scheduled"))
+                    if tile.is_live:
+                        live_count += 1
+                    continue
 
                 # 2-consecutive-clean-offline hysteresis prevents transient HTTP glitches from tearing down live tiles!
                 if probe_live:
@@ -678,9 +716,12 @@ class AppState:
                         tile.status_light = "yellow"
                 else:
                     if was_live:
+                        self._bump_tile_revision(cid)
                         self.fusion.clear_channel_context(cid)
                         self._latest_ocr.pop(cid, None)
                         self._last_worker_ocr_ts.pop(cid, None)
+                        self._manual_ocr_watermark.pop(cid, None)
+                        self.ocr.debouncer.clear(cid)
                         self._last_tick_ts.pop(cid, None)
                         self._active_screen_conflict.pop(cid, None)
                     if tile.is_upcoming:
@@ -690,6 +731,9 @@ class AppState:
                     tile.direction = "FLAT"
                     tile.direction_bias = "FLAT"
                     tile.position_size = "FLAT"
+                    self._clear_active_position_fields(tile, clear_all_positions=True)
+                    tile.vlm_last_summary = None
+                    tile.vlm_updated_utc = None
                     tile.in_trade_while_red = False
                     tile.conflicts = []
 
@@ -802,25 +846,36 @@ class AppState:
             self._latest_face[channel_id] = face
             self._latest_action[channel_id] = act
 
-            # Preserve REAL OCR freshness! Only bump orchestrator capture timestamp when worker reports a new OCR capture.
+            # Preserve REAL OCR freshness AND respect manual-override OCR watermarks (H03)!
             worker_ocr_ts = ev.get("ocr_captured_mono_s")
             ocr_for_fusion: dict[str, Any] = {}
             if ocr_raw:
-                prev_w_ts = self._last_worker_ocr_ts.get(channel_id)
-                if worker_ocr_ts is not None and worker_ocr_ts != prev_w_ts:
-                    self._last_worker_ocr_ts[channel_id] = float(worker_ocr_ts)
-                    orch_ocr_ts = now_m
-                    tile.ocr_updated_utc = now_iso
-                elif channel_id in self._latest_ocr:
-                    orch_ocr_ts = self._latest_ocr[channel_id][0]
-                else:
-                    orch_ocr_ts = now_m
-                    tile.ocr_updated_utc = now_iso
-                ocr_for_fusion = dict(ocr_raw)
-                ocr_for_fusion["captured_mono_s"] = orch_ocr_ts
-                if (now_m - orch_ocr_ts) > 15.0:
-                    ocr_for_fusion["is_stale"] = True
-                self._latest_ocr[channel_id] = (orch_ocr_ts, ocr_for_fusion)
+                w_ts_float = float(worker_ocr_ts) if worker_ocr_ts is not None else None
+                suppressed_by_manual = False
+                if channel_id in self._manual_ocr_watermark:
+                    wm = self._manual_ocr_watermark[channel_id]
+                    if w_ts_float is None or (wm is not None and w_ts_float == wm):
+                        suppressed_by_manual = True
+                    else:
+                        # Genuinely new OCR capture arrived AFTER manual override -> lift watermark!
+                        self._manual_ocr_watermark.pop(channel_id, None)
+
+                if not suppressed_by_manual:
+                    prev_w_ts = self._last_worker_ocr_ts.get(channel_id)
+                    if w_ts_float is not None and w_ts_float != prev_w_ts:
+                        self._last_worker_ocr_ts[channel_id] = w_ts_float
+                        orch_ocr_ts = now_m
+                        tile.ocr_updated_utc = now_iso
+                    elif channel_id in self._latest_ocr:
+                        orch_ocr_ts = self._latest_ocr[channel_id][0]
+                    else:
+                        orch_ocr_ts = now_m
+                        tile.ocr_updated_utc = now_iso
+                    ocr_for_fusion = dict(ocr_raw)
+                    ocr_for_fusion["captured_mono_s"] = orch_ocr_ts
+                    if (now_m - orch_ocr_ts) > 15.0:
+                        ocr_for_fusion["is_stale"] = True
+                    self._latest_ocr[channel_id] = (orch_ocr_ts, ocr_for_fusion)
 
             # Store frame snapshot in 5-second PTS-aligned multimodal ring buffer (Phase 2)
             ev_pts = int(ev.get("pts_ms", 0))
@@ -945,26 +1000,10 @@ class AppState:
             )
             self._record_transition(tile, tr)
 
-            # Count screen-contradiction episodes ONCE when entering conflict state (avoids 0 count OR 8/s spam!)
-            has_screen_conflict = any("screen_ocr" in c.sources for c in tile.conflicts)
-            prev_screen_conflict = self._active_screen_conflict.get(channel_id, False)
-            self._active_screen_conflict[channel_id] = has_screen_conflict
-            contradiction_inc = 1 if (has_screen_conflict and not prev_screen_conflict) else 0
-
             await self._maybe_emit_judgment(tile, face, act, ocr_for_fusion, prev_action_state, prev_cong_level)
 
             click_inc = 1 if (tile.action.state == "ORDER_CLICK" and prev_action_state != "ORDER_CLICK") else 0
-            # Event-driven background VLM boost on ORDER_CLICK or `！` conflict (strict cooldown, non-blocking)
-            if (
-                self.settings.ai.provider != "disabled"
-                and self.settings.ai.enable_vlm_chart_boost
-                and (click_inc > 0 or contradiction_inc > 0)
-                and channel_id not in self._vlm_inflight
-                and (now_m - self._vlm_last_ts.get(channel_id, 0.0)) >= self.settings.ai.vlm_cooldown_s
-            ):
-                buf_vlm = self.streams.get(channel_id)
-                if buf_vlm and buf_vlm.latest_snapshot_jpg:
-                    asyncio.create_task(self._safe_bg_vlm_inspect(channel_id))
+            contradiction_inc = self._handle_conflict_and_vlm_trigger(tile, click_inc=click_inc)
             if channel_id not in self._last_tick_ts:
                 self._last_tick_ts[channel_id] = now_m
                 if click_inc > 0 or contradiction_inc > 0:
@@ -1252,9 +1291,9 @@ class AppState:
         else:
             display_text = cleaned
         conflict_reason = tile.conflicts[0].reason if tile.conflicts else tile.congruence.conflict_reason
-        has_conflict = bool(tile.conflicts)
-        self._active_screen_conflict[channel_id] = any("screen_ocr" in c.sources for c in tile.conflicts)
-        if has_conflict and not prev_screen_conflict:
+        # M05: Unified conflict episode counting & event-driven VLM trigger across BOTH speech & OCR paths!
+        contradiction_inc = self._handle_conflict_and_vlm_trigger(tile, click_inc=0)
+        if contradiction_inc > 0 or (bool(tile.conflicts) and not any("screen_ocr" in c.sources for c in tile.conflicts) and not prev_screen_conflict):
             self.store.record_observed_tick(
                 channel_id, attributed_host, 0.0, contradiction_inc=1, source_kind=tile.source_kind
             )
@@ -1280,13 +1319,39 @@ class AppState:
         await self.broadcast_payload({"type": "utterance", "data": rec})
         return rec
 
+    def _handle_conflict_and_vlm_trigger(self, tile: TileState, *, click_inc: int = 0) -> int:
+        """
+        Single unified handler for screen-conflict edge transitions and background VLM scheduling (M05 + M11).
+        Guarantees identical behavior regardless of whether speech arrives before OCR or OCR before speech!
+        """
+        cid = tile.channel_id
+        has_screen_conflict = any("screen_ocr" in c.sources for c in tile.conflicts)
+        prev_screen_conflict = self._active_screen_conflict.get(cid, False)
+        self._active_screen_conflict[cid] = has_screen_conflict
+        contradiction_inc = 1 if (has_screen_conflict and not prev_screen_conflict) else 0
+
+        now_m = time.monotonic()
+        ok_vis, _ = provider_supports_vision(self.settings.ai)
+        if (
+            ok_vis
+            and self.settings.ai.enable_vlm_chart_boost
+            and (click_inc > 0 or contradiction_inc > 0)
+            and cid not in self._vlm_inflight
+            and (now_m - self._vlm_last_ts.get(cid, 0.0)) >= self.settings.ai.vlm_cooldown_s
+        ):
+            buf_vlm = self.streams.get(cid)
+            if buf_vlm and buf_vlm.latest_snapshot_jpg:
+                asyncio.create_task(self._safe_bg_vlm_inspect(cid))
+        return contradiction_inc
+
     def _record_transition(self, tile: TileState, tr: dict[str, Any]) -> None:
         ev = tr.get("event")
+        inst = tr.get("instrument") or tile.instrument
         if ev == "OPEN":
-            self.store.open_observed_trade(
+            rec = self.store.open_observed_trade(
                 channel_id=tile.channel_id,
                 trader_name=tile.active_host_name,
-                instrument=tr.get("instrument") or tile.instrument,
+                instrument=inst,
                 direction=tr.get("direction") or tile.direction,
                 position_size=tr.get("position_size"),
                 congruence_at_entry=tile.congruence.score,
@@ -1296,14 +1361,17 @@ class AppState:
                 stop_loss=tr.get("stop_loss") if tr.get("stop_loss") is not None else tile.stop_loss,
                 take_profit=tr.get("take_profit") if tr.get("take_profit") is not None else tile.take_profit,
             )
+            if inst in tile.positions:
+                tile.positions[inst]["trade_id"] = rec["id"]
         elif ev == "CLOSE":
             self.store.close_open_trade_for_channel(
                 channel_id=tile.channel_id,
                 outcome=tr.get("outcome", "！"),
                 pnl_usd=tr.get("pnl_usd"),
                 evidence_append=tr.get("evidence", ""),
-                instrument=tr.get("instrument") or tile.instrument,
+                instrument=inst,
                 trader_name=tile.active_host_name,
+                trade_id=tr.get("trade_id"),
                 pnl_scope=tr.get("pnl_scope", "trade"),
             )
         elif ev == "FLIP":
@@ -1313,14 +1381,15 @@ class AppState:
                 outcome=tr.get("close_outcome", "！"),
                 pnl_usd=tr.get("close_pnl_usd"),
                 evidence_append=f"反手平倉: {tr.get('evidence', '')}",
-                instrument=tr.get("instrument") or tile.instrument,
+                instrument=inst,
                 trader_name=tile.active_host_name,
+                trade_id=tr.get("trade_id"),
                 pnl_scope="trade",
             )
-            self.store.open_observed_trade(
+            rec = self.store.open_observed_trade(
                 channel_id=tile.channel_id,
                 trader_name=tile.active_host_name,
-                instrument=tr.get("instrument") or tile.instrument,
+                instrument=inst,
                 direction=tr.get("direction") or tile.direction,
                 position_size=tr.get("position_size"),
                 congruence_at_entry=tile.congruence.score,
@@ -1330,6 +1399,8 @@ class AppState:
                 stop_loss=tr.get("stop_loss") if tr.get("stop_loss") is not None else tile.stop_loss,
                 take_profit=tr.get("take_profit") if tr.get("take_profit") is not None else tile.take_profit,
             )
+            if inst in tile.positions:
+                tile.positions[inst]["trade_id"] = rec["id"]
 
     def sanitized_settings_dict(self) -> dict[str, Any]:
         d = self.settings.model_dump()
@@ -1346,8 +1417,9 @@ class AppState:
         tile = self.tiles.get(channel_id)
         if not tile:
             raise HTTPException(404, "Channel not found")
-        if self.settings.ai.provider == "disabled":
-            raise HTTPException(400, "AI provider is disabled — configure LM Studio / Ollama / llama.cpp / API / CLI in Settings first")
+        ok_vis, vis_err = provider_supports_vision(self.settings.ai)
+        if not ok_vis:
+            raise HTTPException(400, vis_err)
         buf = self.streams.get(channel_id)
         jpeg = buf.latest_snapshot_jpg if buf else b""
         if not jpeg:
@@ -1359,54 +1431,127 @@ class AppState:
         if not force and (now_m - self._vlm_last_ts.get(channel_id, 0.0)) < self.settings.ai.vlm_cooldown_s:
             return {"skipped": "cooldown"}
 
+        # H07: Snapshot exact channel/host/source/revision/stream epoch BEFORE awaiting slow VLM call!
+        req_host = tile.active_host_name
+        req_source = tile.source_kind
+        req_rev = self._tile_revision.get(channel_id, 0)
+        req_epoch = buf.stream_epoch
+        req_init_ver = buf.init_version
+
         self._vlm_inflight.add(channel_id)
         self._vlm_last_ts[channel_id] = now_m
         try:
             hint = (
-                f"Channel={tile.channel_name}, Host={tile.active_host_name}, "
+                f"Channel={tile.channel_name}, Host={req_host}, "
                 f"Current OCR inst={tile.instrument}, dir={tile.direction}, size={tile.position_size}, "
                 f"entry={tile.entry_price}, sl={tile.stop_loss}, tp={tile.take_profit}, "
                 f"last_quote={(tile.last_utterance or '')[:140]}"
             )
             res = await ai_vision_inspect_chart(jpeg, hint, self.settings.ai)
 
-            if res.get("platform") and res["platform"] != "unknown":
-                tile.platform_detected = str(res["platform"])
-            if res.get("timeframe"):
-                tile.chart_timeframe = str(res["timeframe"])
-            if res.get("chart_time"):
-                tile.chart_clock = str(res["chart_time"])
-            if res.get("entry_price") is not None:
-                tile.entry_price = float(res["entry_price"])
-            if res.get("stop_loss") is not None:
-                tile.stop_loss = float(res["stop_loss"])
-            if res.get("take_profit") is not None:
-                tile.take_profit = float(res["take_profit"])
-            if res.get("unrealized_pnl"):
-                tile.unrealized_pnl_text = str(res["unrealized_pnl"])
-            if res.get("account_type") and res["account_type"] != "unknown":
-                tile.account_type = res["account_type"]
-                if res["account_type"] in ("sim", "replay"):
-                    tile.is_sim_or_replay = True
-            if res.get("instrument") and tile.instrument in ("—", "！", ""):
-                canon, raw_c, _ = self.fusion.normalizer.detect_from_text(str(res["instrument"]), is_speech=False)
-                tile.instrument = canon or str(res["instrument"])
-                tile.raw_contract = raw_c or str(res["instrument"])
-            if res.get("direction") in ("LONG", "SHORT"):
-                tile.chart_visual_bias = res["direction"]
-                if res.get("confidence", 0.0) >= 0.7 and res.get("position_size") and str(res["position_size"]).upper() != "FLAT" and not tile.conflicts:
-                    if tile.status == "WATCHING":
-                        tile.status = "IN_TRADE"
-                        tile.status_light = "green"
-                        tile.direction = res["direction"]
-                        tile.direction_bias = res["direction"]
-                        tile.position_size = str(res["position_size"])
-                        tile.entry_time_utc = tile.entry_time_utc or utc_now_iso()
-                        tile.evidence_source = "ocr"
+            # H07: Verify state wasn't handed off, manually overridden, or stream-reset while VLM ran!
+            cur_tile = self.tiles.get(channel_id)
+            cur_buf = self.streams.get(channel_id)
+            if (
+                cur_tile is None
+                or cur_buf is None
+                or cur_tile.active_host_name != req_host
+                or cur_tile.source_kind != req_source
+                or self._tile_revision.get(channel_id, 0) != req_rev
+                or cur_buf.stream_epoch != req_epoch
+                or cur_buf.init_version != req_init_ver
+            ):
+                return {
+                    "ok": False,
+                    "stale": True,
+                    "channel_id": channel_id,
+                    "reason": "Channel host, revision, or stream changed while VLM inspection was in flight",
+                }
+
+            # H08: Reject malformed / empty / out-of-range confidence VLM responses without mutating state or logging!
+            if not res.get("valid", False):
+                return {
+                    "ok": False,
+                    "channel_id": channel_id,
+                    "error": res.get("error") or "Invalid or empty VLM response",
+                    "vlm": res,
+                }
+
+            # H05: Normalize VLM instrument FIRST & verify against active tile instrument/direction BEFORE writing prices!
+            vlm_inst_canon: str | None = None
+            vlm_inst_raw: str | None = None
+            if res.get("instrument"):
+                c_sym, r_sym, _ = self.fusion.normalizer.detect_from_text(str(res["instrument"]), is_speech=False)
+                vlm_inst_canon = c_sym or str(res["instrument"]).strip().upper()
+                vlm_inst_raw = r_sym or vlm_inst_canon
+
+            vlm_dir = res.get("direction")
+            conf = res.get("confidence")
+            # Strict unrounded >= 0.7 threshold (H08: 0.699 MUST NOT pass; None/0.0 MUST NOT pass!)
+            high_conf = isinstance(conf, (int, float)) and (conf >= 0.7)
+
+            active_inst = cur_tile.instrument if cur_tile.instrument not in ("—", "！", "") else None
+            has_confirmed_pos = (cur_tile.status == "IN_TRADE") or bool(cur_tile.positions)
+            inst_mismatch = bool(vlm_inst_canon and active_inst and vlm_inst_canon != active_inst)
+            dir_mismatch = bool(
+                cur_tile.status == "IN_TRADE"
+                and vlm_dir in ("LONG", "SHORT")
+                and cur_tile.direction in ("LONG", "SHORT")
+                and vlm_dir != cur_tile.direction
+            )
+            has_vlm_mismatch = has_confirmed_pos and (inst_mismatch or dir_mismatch)
+
+            if not has_vlm_mismatch:
+                if res.get("platform") and res["platform"] != "unknown":
+                    cur_tile.platform_detected = str(res["platform"])
+                if res.get("timeframe"):
+                    cur_tile.chart_timeframe = str(res["timeframe"])
+                if res.get("chart_time"):
+                    cur_tile.chart_clock = str(res["chart_time"])
+                if res.get("account_type") and res["account_type"] != "unknown":
+                    cur_tile.account_type = res["account_type"]
+                    if res["account_type"] in ("sim", "replay"):
+                        cur_tile.is_sim_or_replay = True
+                if vlm_inst_canon and not active_inst:
+                    cur_tile.instrument = vlm_inst_canon
+                    cur_tile.raw_contract = vlm_inst_raw
+                if vlm_dir in ("LONG", "SHORT"):
+                    cur_tile.chart_visual_bias = vlm_dir
+
+                # H05 + H06 + H08: VLM is strictly advisory/enrichment!
+                # NEVER silently flip WATCHING -> IN_TRADE without ledger confirmation (H06),
+                # and ONLY enrich entry/SL/TP on an ALREADY confirmed same-instrument/same-direction trade at >= 0.7!
+                if (
+                    high_conf
+                    and cur_tile.status == "IN_TRADE"
+                    and not cur_tile.conflicts
+                    and (not vlm_inst_canon or vlm_inst_canon == cur_tile.instrument)
+                    and (not vlm_dir or vlm_dir == cur_tile.direction)
+                ):
+                    if res.get("entry_price") is not None:
+                        cur_tile.entry_price = float(res["entry_price"])
+                    if res.get("stop_loss") is not None:
+                        cur_tile.stop_loss = float(res["stop_loss"])
+                    if res.get("take_profit") is not None:
+                        cur_tile.take_profit = float(res["take_profit"])
+                    if res.get("unrealized_pnl"):
+                        cur_tile.unrealized_pnl_text = str(res["unrealized_pnl"])
+                    if cur_tile.instrument in cur_tile.positions:
+                        pos_entry = cur_tile.positions[cur_tile.instrument]
+                        pos_entry["entry_price"] = cur_tile.entry_price
+                        pos_entry["stop_loss"] = cur_tile.stop_loss
+                        pos_entry["take_profit"] = cur_tile.take_profit
+                        if pos_entry.get("trade_id"):
+                            self.store.update_open_trade_levels(
+                                pos_entry["trade_id"],
+                                entry_price=cur_tile.entry_price,
+                                stop_loss=cur_tile.stop_loss,
+                                take_profit=cur_tile.take_profit,
+                            )
 
             summary_bits = [
-                f"{res.get('instrument') or tile.instrument}",
-                f"{res.get('direction') or '—'} {res.get('position_size') or ''}".strip(),
+                f"{vlm_inst_canon or cur_tile.instrument}",
+                f"{vlm_dir or '—'} {res.get('position_size') or ''}".strip(),
             ]
             if res.get("entry_price") is not None:
                 summary_bits.append(f"@{res['entry_price']}")
@@ -1416,33 +1561,47 @@ class AppState:
                 summary_bits.append(f"TP {res['take_profit']}")
             if res.get("timeframe"):
                 summary_bits.append(f"[{res['timeframe']}]")
-            tile.vlm_last_summary = (res.get("reasoning") or " · ".join(summary_bits))[:220]
-            tile.vlm_updated_utc = utc_now_iso()
+
+            if has_vlm_mismatch:
+                prefix = f"！VLM候選與現有倉位({cur_tile.instrument} {cur_tile.direction})不符: "
+                cur_tile.vlm_last_summary = (prefix + " · ".join(summary_bits))[:220]
+            else:
+                cur_tile.vlm_last_summary = (res.get("reasoning") or " · ".join(summary_bits))[:220]
+            cur_tile.vlm_updated_utc = utc_now_iso()
 
             j_rec = self.store.add_judgment({
                 "channel_id": channel_id,
-                "trader_name": tile.active_host_name,
-                "stream_wall_utc": tile.latency.stream_wall_utc or utc_now_iso(),
-                "instrument": res.get("instrument") or tile.instrument,
-                "status_light": tile.status_light,
-                "face_detected": tile.overlay.face_detected,
-                "action_state": tile.action.state,
-                "congruence_score": tile.congruence.score,
-                "congruence_level": tile.congruence.level,
-                "headline": f"VLM 深度識圖 · {' '.join(summary_bits[:3])}",
-                "commentary": f"{' · '.join(summary_bits)} — {res.get('reasoning') or '視覺掃描完成'}",
+                "trader_name": req_host,
+                "stream_wall_utc": cur_tile.latency.stream_wall_utc or utc_now_iso(),
+                "instrument": vlm_inst_canon or cur_tile.instrument,
+                "status_light": "conflict" if (has_vlm_mismatch or vlm_dir == "！") else cur_tile.status_light,
+                "face_detected": cur_tile.overlay.face_detected,
+                "action_state": cur_tile.action.state,
+                "congruence_score": cur_tile.congruence.score,
+                "congruence_level": "！" if has_vlm_mismatch else cur_tile.congruence.level,
+                "headline": (
+                    f"！ VLM 識圖差異候選 · {' '.join(summary_bits[:3])}"
+                    if has_vlm_mismatch
+                    else f"VLM 深度識圖 · {' '.join(summary_bits[:3])}"
+                ),
+                "commentary": (
+                    f"VLM 讀到 {' · '.join(summary_bits)}，與目前確認倉位 {cur_tile.instrument} {cur_tile.direction} 不符（僅作候選提示，未覆寫現有價格）。"
+                    if has_vlm_mismatch
+                    else f"{' · '.join(summary_bits)} — {res.get('reasoning') or '視覺掃描完成'}"
+                ),
                 "metrics": [
                     f"VLM:{res.get('platform', 'chart')}",
+                    *( [f"conf={conf:.2f}"] if isinstance(conf, (int, float)) else [] ),
                     *( [f"@{res['entry_price']}"] if res.get("entry_price") is not None else [] ),
                     *( [f"SL {res['stop_loss']}"] if res.get("stop_loss") is not None else [] ),
                     *( [f"TP {res['take_profit']}"] if res.get("take_profit") is not None else [] ),
                 ][:5],
-                "is_alert": res.get("direction") == "！",
-                "source_kind": tile.source_kind,
+                "is_alert": bool(has_vlm_mismatch or vlm_dir == "！"),
+                "source_kind": req_source,
             })
             await self.broadcast_payload({"type": "judgment", "data": j_rec})
             await self.broadcast_state()
-            return {"ok": True, "channel_id": channel_id, "vlm": res, "tile": tile.model_dump()}
+            return {"ok": True, "channel_id": channel_id, "mismatch": has_vlm_mismatch, "vlm": res, "tile": cur_tile.model_dump()}
         finally:
             self._vlm_inflight.discard(channel_id)
 
@@ -1451,7 +1610,11 @@ class AppState:
         channel_id: str | None = None,
         window_minutes: int = 15,
     ) -> dict[str, Any]:
-        """Collect grounded real-time wall state, chart levels, transcripts, judgments & predictions for AI Chat."""
+        """
+        Collect grounded real-time wall state, chart levels, transcripts, judgments & predictions for AI Chat.
+        H12 + M08: Strictly filters ALL tables in SQL by the exact visible/target (channel_id, source_kind) pairs
+        BEFORE LIMIT so stopped Demo, replay, or filtered-out channels NEVER bleed in or evict target records!
+        """
         win = max(1, min(180, int(window_minutes)))
         cutoff_iso = (datetime.now(timezone.utc) - timedelta(minutes=win)).isoformat()
         visible = self.get_visible_tiles()
@@ -1463,23 +1626,14 @@ class AppState:
             scoped_tiles = visible
             scope_label = f"All Live Channels ({len(visible)})"
 
-        utts = [
-            u for u in self.store.get_utterances(limit=160, channel_id=channel_id, current_session_only=True)
-            if str(u.get("timestamp_utc") or "") >= cutoff_iso
+        allowed_pairs: list[tuple[str, str]] = [
+            (t.channel_id, t.source_kind) for t in scoped_tiles if t is not None
         ]
-        jdgs = [
-            j for j in self.store.get_judgments(limit=80, channel_id=channel_id, current_session_only=True)
-            if str(j.get("timestamp_utc") or "") >= cutoff_iso
-        ]
-        oracle = self.store.get_oracle_leaderboard(scope="session", source_filter="all", limit=30)
-        preds = [
-            p for p in oracle.get("recent_predictions", [])
-            if (not channel_id or p.get("channel_id") == channel_id) and str(p.get("called_utc") or "") >= cutoff_iso
-        ]
-        ity = [
-            e for e in oracle.get("recent_i_told_you", [])
-            if (not channel_id or e.get("channel_id") == channel_id) and str(e.get("timestamp_utc") or "") >= cutoff_iso
-        ]
+
+        utts = self.store.get_utterances_for_scope(allowed_pairs, cutoff_iso, limit=160)
+        jdgs = self.store.get_judgments_for_scope(allowed_pairs, cutoff_iso, limit=80)
+        preds = self.store.get_predictions_for_scope(allowed_pairs, cutoff_iso, limit=50)
+        ity = self.store.get_i_told_you_for_scope(allowed_pairs, cutoff_iso, limit=40)
         consensus = self.fusion.compute_top_consensus(visible, self.settings, include_non_live=self.demo_active)
 
         tile_summaries = [
@@ -1628,6 +1782,18 @@ class AppState:
             self.demo_active = True
             for idx, t in enumerate(top_tiles):
                 sc = scenarios[idx % len(scenarios)]
+                # M01: Stash real channel URL/metadata before switching to synthetic Demo so stop_demo_mode
+                # restores original URL even when offline=True, and NEVER leaks live positions into Demo!
+                if not t.channel_id.startswith("demo_slot_") and t.channel_id not in self._demo_stashed_tiles:
+                    self._demo_stashed_tiles[t.channel_id] = {
+                        "active_stream_url": t.active_stream_url,
+                        "active_platform": t.active_platform,
+                        "live_title": t.live_title,
+                        "is_live": t.is_live,
+                        "source_kind": t.source_kind,
+                        "stream_start_utc": t.stream_start_utc,
+                    }
+                self._bump_tile_revision(t.channel_id)
                 t.is_replay_test = True
                 t.is_live = True
                 t.source_kind = "synthetic"
@@ -1637,13 +1803,26 @@ class AppState:
                 t.direction = "FLAT"
                 t.direction_bias = "FLAT"
                 t.position_size = "FLAT"
+                self._clear_active_position_fields(t, clear_all_positions=True)
+                t.account_type = "unknown"
+                t.is_sim_or_replay = False
+                t.chart_timeframe = None
+                t.chart_clock = None
+                t.vlm_last_summary = None
+                t.vlm_updated_utc = None
+                t.in_trade_while_red = False
                 t.conflicts = []
                 t.live_title = f"[模擬測試 · {sc}] {t.active_host_name}"
                 t.stream_start_utc = utc_now_iso()
                 self.fusion.clear_channel_context(t.channel_id)
                 self._latest_ocr.pop(t.channel_id, None)
                 self._last_worker_ocr_ts.pop(t.channel_id, None)
+                self._manual_ocr_watermark.pop(t.channel_id, None)
+                self.ocr.debouncer.clear(t.channel_id)
                 self._last_tick_ts.pop(t.channel_id, None)
+                self._active_screen_conflict.pop(t.channel_id, None)
+                if t.channel_id in self.streams:
+                    self.streams[t.channel_id].reset()
             await self._sync_workers_locked()
             await self.broadcast_state()
             return {"demo_active": True, "slots_started": len(top_tiles)}
@@ -1746,22 +1925,54 @@ class AppState:
             for t in self.tiles.values():
                 # Only stop synthetic/replay tiles — NEVER kill user's real custom live streams!
                 if t.source_kind in ("synthetic", "replay") or t.is_replay_test:
+                    self._bump_tile_revision(t.channel_id)
+                    stashed = self._demo_stashed_tiles.pop(t.channel_id, None)
                     t.is_replay_test = False
-                    t.is_live = False
-                    t.source_kind = "unknown"
-                    t.status = "OFFLINE"
-                    t.status_light = "grey"
                     t.direction = "FLAT"
                     t.direction_bias = "FLAT"
                     t.position_size = "FLAT"
+                    self._clear_active_position_fields(t, clear_all_positions=True)
+                    t.account_type = "unknown"
+                    t.is_sim_or_replay = False
+                    t.chart_timeframe = None
+                    t.chart_clock = None
+                    t.vlm_last_summary = None
+                    t.vlm_updated_utc = None
                     t.in_trade_while_red = False
                     t.conflicts = []
                     self.fusion.clear_channel_context(t.channel_id)
                     self._latest_ocr.pop(t.channel_id, None)
                     self._last_worker_ocr_ts.pop(t.channel_id, None)
+                    self._manual_ocr_watermark.pop(t.channel_id, None)
+                    self.ocr.debouncer.clear(t.channel_id)
                     self._last_tick_ts.pop(t.channel_id, None)
+                    self._active_screen_conflict.pop(t.channel_id, None)
                     await self.supervisor.stop_slot(t.channel_id)
                     t.worker = WorkerHealth()
+                    if t.channel_id in self.streams:
+                        self.streams[t.channel_id].reset()
+                    if stashed:
+                        # M01: Restore original channel URL/platform cleanly even in offline mode (never leave `demo://`!)
+                        t.active_stream_url = stashed["active_stream_url"]
+                        t.active_platform = stashed["active_platform"]
+                        t.live_title = stashed["live_title"]
+                        t.stream_start_utc = stashed["stream_start_utc"]
+                        if stashed["active_platform"] == "custom" and stashed["is_live"]:
+                            t.is_live = True
+                            t.source_kind = "live"
+                            t.status = "WATCHING"
+                            t.status_light = "yellow"
+                        else:
+                            t.is_live = False
+                            t.source_kind = "unknown"
+                            t.status = "OFFLINE"
+                            t.status_light = "grey"
+                    else:
+                        t.is_live = False
+                        t.source_kind = "unknown"
+                        t.active_stream_url = None
+                        t.status = "OFFLINE"
+                        t.status_light = "grey"
             for cid in [k for k in list(self.tiles.keys()) if k.startswith("demo_slot_")]:
                 self.tiles.pop(cid, None)
                 self.streams.pop(cid, None)
@@ -1936,6 +2147,16 @@ async def api_ai_test(request: Request):
             candidate,
             timeout_s=20.0,
         )
+        # M10: Verify non-empty AND expected test token so broken/unauthenticated CLIs cannot pass!
+        if not reply or not reply.strip():
+            return {"ok": False, "error": "Backend returned empty reply", "meta": meta}
+        if "proppulse ai ok" not in reply.lower():
+            return {
+                "ok": False,
+                "error": f"Unexpected test reply (expected 'PropPulse AI OK'): {reply[:140]}",
+                "reply": reply[:160],
+                "meta": meta,
+            }
         return {"ok": True, "reply": reply[:160], "meta": meta}
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:300]}
@@ -2068,13 +2289,17 @@ async def api_report_client_lag(channel_id: str, buffer_lag_s: float = Query(...
 async def api_restart_slot(channel_id: str):
     if channel_id not in state.tiles:
         raise HTTPException(404, "Channel not found")
+    state._bump_tile_revision(channel_id)
     state.fusion.clear_channel_context(channel_id)
     state._latest_ocr.pop(channel_id, None)
     state._last_worker_ocr_ts.pop(channel_id, None)
+    state._manual_ocr_watermark.pop(channel_id, None)
     state._pts_ring.pop(channel_id, None)
     state.ocr.debouncer.clear(channel_id)
     state._last_tick_ts.pop(channel_id, None)
     state._active_screen_conflict.pop(channel_id, None)
+    if channel_id in state.streams:
+        state.streams[channel_id].reset()
     ok = await state.supervisor.reset_circuit_and_restart(channel_id)
     await state.broadcast_state()
     return {"channel_id": channel_id, "restarted": ok}
@@ -2098,10 +2323,16 @@ async def api_update_roi(channel_id: str, roi: ROIConfig):
 
 @app.post("/api/slots/{channel_id}/manual_override")
 async def api_manual_override_slot(channel_id: str, req: ManualLiveOverride):
-    """Operator 1-click live manual override for misread direction, instrument, or conflict resolution."""
+    """Operator 1-click live manual override for misread direction, instrument, or conflict resolution (H03 + H04 + H07)."""
     tile = state.tiles.get(channel_id)
     if not tile:
         raise HTTPException(404, "Channel not found")
+
+    # H03 + H07: Bump state revision & watermark last seen OCR sample so cached worker OCR / in-flight VLM cannot undo override!
+    state._bump_tile_revision(channel_id)
+    state._manual_ocr_watermark[channel_id] = state._last_worker_ocr_ts.get(channel_id)
+    state.ocr.debouncer.clear(channel_id)
+    state._latest_ocr.pop(channel_id, None)
 
     prev_status = tile.status
     prev_dir = tile.direction
@@ -2115,16 +2346,32 @@ async def api_manual_override_slot(channel_id: str, req: ManualLiveOverride):
         state._active_screen_conflict[channel_id] = False
         state.fusion.clear_channel_context(channel_id)
 
+    inst_key = tile.instrument if tile.instrument not in ("—", "！", "") else None
+    existing_pos = tile.positions.get(inst_key) if inst_key else None
+    open_tid = existing_pos.get("trade_id") if existing_pos else None
+    open_db_rows = state.store.get_open_trades_for_channel(
+        channel_id, trader_name=tile.active_host_name, instrument=inst_key
+    )
+    if open_tid is None and len(open_db_rows) == 1:
+        open_tid = open_db_rows[0]["id"]
+    prev_open_dir = (
+        existing_pos.get("direction")
+        if existing_pos
+        else (open_db_rows[0]["direction"] if len(open_db_rows) == 1 else (prev_dir if prev_status == "IN_TRADE" else None))
+    )
+    has_existing_open = bool(existing_pos is not None or open_db_rows or prev_status == "IN_TRADE")
+
     note = f"[手動覆核] {req.note}" if req.note else "[手動覆核]"
     if req.direction == "FLAT":
-        if prev_status == "IN_TRADE":
+        if has_existing_open:
             state.store.close_open_trade_for_channel(
                 channel_id=channel_id,
                 outcome="！",
                 pnl_usd=None,
                 evidence_append=note,
-                instrument=tile.instrument,
+                instrument=inst_key or tile.instrument,
                 trader_name=tile.active_host_name,
+                trade_id=open_tid,
             )
         tile.status = "WATCHING" if (tile.is_live or tile.is_replay_test) else "OFFLINE"
         tile.status_light = "yellow" if (tile.is_live or tile.is_replay_test) else "grey"
@@ -2133,24 +2380,40 @@ async def api_manual_override_slot(channel_id: str, req: ManualLiveOverride):
         tile.position_size = "FLAT"
         tile.in_trade_while_red = False
         tile.evidence_source = "manual"
+        # H03: Shared clear path removes position entry, prices, and entry timestamp cleanly!
+        state._clear_active_position_fields(tile, clear_all_positions=(inst_key is None), instrument=inst_key)
     else:
-        if prev_status == "IN_TRADE" and prev_dir in ("LONG", "SHORT") and prev_dir != req.direction:
+        same_open_dir = has_existing_open and prev_open_dir == req.direction
+        if has_existing_open and prev_open_dir in ("LONG", "SHORT") and prev_open_dir != req.direction:
             state.store.close_open_trade_for_channel(
                 channel_id=channel_id,
                 outcome="！",
                 pnl_usd=None,
                 evidence_append=f"{note} 反手",
-                instrument=tile.instrument,
+                instrument=inst_key or tile.instrument,
                 trader_name=tile.active_host_name,
+                trade_id=open_tid,
             )
+            state._clear_active_position_fields(tile, clear_all_positions=False, instrument=inst_key)
+            existing_pos = None
+            open_tid = None
+
         tile.status = "IN_TRADE"
         tile.status_light = "green"
         tile.direction = req.direction
         tile.direction_bias = req.direction
-        tile.position_size = req.position_size or (tile.position_size if tile.position_size != "FLAT" else "—")
+        tile.position_size = req.position_size or (
+            existing_pos.get("size") if existing_pos and existing_pos.get("size") not in (None, "FLAT", "！") else (tile.position_size if tile.position_size not in ("FLAT", "！") else "—")
+        )
         tile.evidence_source = "manual"
-        if prev_status != "IN_TRADE" or prev_dir != req.direction:
-            state.store.open_observed_trade(
+
+        # H04: Confirming existing open direction resolves conflict WITHOUT creating a duplicate OPEN trade!
+        if not same_open_dir:
+            tile.entry_time_utc = utc_now_iso()
+            tile.entry_price = None
+            tile.stop_loss = None
+            tile.take_profit = None
+            rec = state.store.open_observed_trade(
                 channel_id=channel_id,
                 trader_name=tile.active_host_name,
                 instrument=tile.instrument,
@@ -2160,6 +2423,27 @@ async def api_manual_override_slot(channel_id: str, req: ManualLiveOverride):
                 evidence=note,
                 source_kind=tile.source_kind,
             )
+            open_tid = rec["id"]
+        else:
+            if existing_pos:
+                tile.entry_price = existing_pos.get("entry_price")
+                tile.stop_loss = existing_pos.get("stop_loss")
+                tile.take_profit = existing_pos.get("take_profit")
+                tile.entry_time_utc = existing_pos.get("entry_time_utc") or tile.entry_time_utc
+            if open_tid:
+                state.store.update_open_trade_levels(open_tid, position_size=tile.position_size)
+
+        if inst_key:
+            tile.positions[inst_key] = {
+                "trade_id": open_tid,
+                "direction": tile.direction,
+                "size": tile.position_size,
+                "raw_contract": tile.raw_contract,
+                "entry_price": tile.entry_price,
+                "stop_loss": tile.stop_loss,
+                "take_profit": tile.take_profit,
+                "entry_time_utc": tile.entry_time_utc,
+            }
 
     tile.last_updated_utc = utc_now_iso()
     await state.broadcast_state()
@@ -2429,6 +2713,7 @@ async def internal_push_snapshot(channel_id: str, request: Request):
     raw = await _read_bounded_body(request, MAX_SNAPSHOT_BYTES)
     buf = state.streams.setdefault(channel_id, ChannelFMP4Buffer())
     buf.latest_snapshot_jpg = raw
+    buf.snapshot_seq += 1
     return {"ok": True}
 
 

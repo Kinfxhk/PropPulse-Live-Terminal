@@ -279,9 +279,22 @@ def _classify_box_bg(bgr: np.ndarray, box_pts: Any) -> str:
 
 class OCRTemporalDebouncer:
     """
-    Per-channel 2-of-3 frame temporal debouncer (Phase 2).
-    Prevents a single blurry OCR glitch frame from falsely flipping position direction or ticker.
+    Per-channel 2-of-3 frame temporal debouncer (Phase 2 / V3.1 hardened).
+    Confirms a coherent (ticker, direction) frame bundle together so a single outlier frame
+    on another instrument can NEVER splice mismatched ticker/prices onto an active position,
+    and cold-start single frames emit `ocr_debounced=False` until 2-of-3 frames agree!
     """
+
+    _BUNDLE_KEYS = (
+        "ticker",
+        "screen_direction",
+        "screen_position",
+        "entry_price",
+        "stop_loss",
+        "take_profit",
+        "price_geometry_direction",
+        "chart_visual_bias",
+    )
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -293,34 +306,47 @@ class OCRTemporalDebouncer:
             self._windows.pop(channel_id, None)
             self._confirmed.pop(channel_id, None)
 
+    @classmethod
+    def _extract_bundle(cls, parsed: dict[str, Any]) -> dict[str, Any]:
+        return {k: parsed.get(k) for k in cls._BUNDLE_KEYS}
+
     def push(self, channel_id: str, parsed: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             win = self._windows.setdefault(channel_id, deque(maxlen=3))
-            win.append({
-                "dir": parsed.get("screen_direction"),
-                "pos": parsed.get("screen_position"),
-                "ticker": parsed.get("ticker"),
-            })
+            bundle = self._extract_bundle(parsed)
+            win.append(bundle)
             out = dict(parsed)
             conf = self._confirmed.get(channel_id)
 
-            # Count direction votes across last 3 frames
-            dirs = [w["dir"] for w in win if w["dir"] is not None]
-            if dirs:
-                best_dir = max(set(dirs), key=dirs.count)
-                if dirs.count(best_dir) >= 2:
-                    # Confirmed 2-of-3! Find latest matching position string
-                    best_pos = next((w["pos"] for w in reversed(win) if w["dir"] == best_dir and w["pos"]), parsed.get("screen_position"))
-                    out["screen_direction"] = best_dir
-                    out["screen_position"] = best_pos
+            # Vote atomically on (ticker, screen_direction) pairs so instrument + direction + prices stay coherent!
+            votes: list[tuple[str | None, str]] = [
+                (w["ticker"], w["screen_direction"])
+                for w in win
+                if w["screen_direction"] is not None
+            ]
+            if votes:
+                # Pick highest vote count; tie-break by most recent appearance
+                counts: dict[tuple[str | None, str], int] = {}
+                for k in votes:
+                    counts[k] = counts.get(k, 0) + 1
+                best_key = max(counts.keys(), key=lambda k: (counts[k], max(i for i, v in enumerate(votes) if v == k)))
+                if counts[best_key] >= 2:
+                    # Confirmed 2-of-3! Take ALL trade fields coherently from the latest matching frame
+                    best_frame = next(
+                        w for w in reversed(win)
+                        if (w["ticker"], w["screen_direction"]) == best_key
+                    )
+                    for k in self._BUNDLE_KEYS:
+                        out[k] = best_frame.get(k)
                     out["ocr_debounced"] = True
-                    self._confirmed[channel_id] = {"dir": best_dir, "pos": best_pos, "ticker": parsed.get("ticker")}
+                    self._confirmed[channel_id] = dict(best_frame)
                 elif conf is not None:
-                    # Single outlier frame disagrees with confirmed state -> hold confirmed state cleanly!
-                    out["screen_direction"] = conf["dir"]
-                    out["screen_position"] = conf["pos"]
+                    # Single outlier frame disagrees with confirmed bundle -> hold the entire confirmed bundle cleanly!
+                    for k in self._BUNDLE_KEYS:
+                        out[k] = conf.get(k)
                     out["ocr_debounced"] = True
                 else:
+                    # Cold start (only 1 frame seen, or 1 LONG + 1 FLAT) -> candidate only, never confirmed!
                     out["ocr_debounced"] = False
             else:
                 out["ocr_debounced"] = False
@@ -637,9 +663,25 @@ class CrossPlatformScreenOCR:
         else:
             pnl_usd, pnl_text, pnl_scope = None, None, "unknown"
 
-        chart_fields = parse_chart_trade_fields(t_dom=t_dom, t_top=t_top, t_bottom=t_bottom)
-        if screen_direction is None and chart_fields["price_geometry_direction"] and screen_position != "FLAT":
-            screen_direction = chart_fields["price_geometry_direction"]
+        # B01 guard: never treat non-trading pages or unexecuted trade plans (no explicit position size)
+        # as active `screen_direction` positions! Price geometry belongs strictly to `chart_visual_bias`,
+        # and only disambiguates an already-parsed unsigned non-zero position badge.
+        if is_non_trading_page:
+            chart_fields = {
+                "entry_price": None,
+                "stop_loss": None,
+                "take_profit": None,
+                "chart_timeframe": None,
+                "chart_clock": None,
+                "price_geometry_direction": None,
+            }
+        else:
+            chart_fields = parse_chart_trade_fields(t_dom=t_dom, t_top=t_top, t_bottom=t_bottom)
+            has_explicit_open_qty = bool(
+                screen_position and str(screen_position).strip().upper() not in ("FLAT", "0", "+0", "-0", "—")
+            )
+            if screen_direction is None and has_explicit_open_qty and chart_fields["price_geometry_direction"]:
+                screen_direction = chart_fields["price_geometry_direction"]
 
         return {
             "raw_text": raw_text or None,
@@ -707,10 +749,11 @@ class CrossPlatformScreenOCR:
             dom_boxes=dom_boxes,
         )
         geom = analyze_chart_geometry(bgr)
+        visual_bias = geom["rr_box_direction"] or parsed.get("price_geometry_direction")
+        parsed["chart_visual_bias"] = visual_bias
         if channel_id:
             parsed = self.debouncer.push(channel_id, parsed)
         confs = [c for c in (c_dom, c_top, c_bot) if c > 0]
-        visual_bias = geom["rr_box_direction"] or parsed.get("price_geometry_direction")
         parsed.update({
             "ocr_backend": self.backend,
             "ocr_confidence": round(float(np.mean(confs)), 2) if confs else 0.0,
@@ -721,6 +764,6 @@ class CrossPlatformScreenOCR:
             "rr_entry_y_norm": geom["rr_entry_y_norm"],
             "axis_pills": geom["axis_pills"],
             "has_position_line": geom["has_position_line"],
-            "chart_visual_bias": visual_bias,
+            "chart_visual_bias": parsed.get("chart_visual_bias") or visual_bias,
         })
         return parsed
