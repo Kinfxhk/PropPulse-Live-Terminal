@@ -339,6 +339,10 @@ class StreamWorker:
                                 self._last_ocr_mono = 0.0
                     if "size_tier" in cmd and cmd["size_tier"]:
                         self.size_tier = str(cmd["size_tier"])
+                elif action == "SET_LANGUAGE":
+                    next_lang = str(cmd.get("language") or "en").strip().lower()
+                    if next_lang:
+                        self.language = next_lang
                 elif action == "SET_ANALYSIS_MODE":
                     self.analysis_mode = str(cmd.get("analysis_mode", self.analysis_mode))
                     if "cv_fps" in cmd:

@@ -69,6 +69,7 @@ from backend.models_schema import (
     TileState,
     UserSettings,
     WorkerHealth,
+    normalize_channel_language,
 )
 from backend.platform_hw import hardware_profile
 from backend.prediction_oracle import PredictionOracle
@@ -521,6 +522,8 @@ class AppState:
                 c["enabled"] = ov["enabled"]
                 if ov["subscribers_override"] is not None:
                     c["subscribers"] = ov["subscribers_override"]
+                if ov.get("language_override"):
+                    c["language"] = normalize_channel_language(ov["language_override"])
                 c["custom_roi"] = {"webcam_roi": ov["webcam_roi"], "dom_roi": ov["dom_roi"]}
             merged.append(c)
         return merged
@@ -535,6 +538,8 @@ class AppState:
                 self.tiles[cid].pinned = bool(ch.get("pinned", False))
                 self.tiles[cid].subscribers = int(ch.get("subscribers", 0))
                 self.tiles[cid].platforms = platforms
+                if ch.get("language"):
+                    self.tiles[cid].language = normalize_channel_language(ch.get("language"))
                 continue
             host_ids = ch.get("host_trader_ids") or []
             host_name = (
@@ -574,8 +579,18 @@ class AppState:
                 tile_plats.add(t.active_platform)
             if tile_plats and not (tile_plats & set(s.filter_platforms)):
                 return False
-        if s.filter_languages and t.language not in s.filter_languages:
-            return False
+        if s.filter_languages:
+            fl_set = set(s.filter_languages)
+            t_lang = normalize_channel_language(t.language)
+            legacy_all = fl_set == {"en", "zh"}
+            if t_lang == "auto":
+                if "auto" not in fl_set and not legacy_all:
+                    return False
+            elif t_lang == "yue":
+                if "yue" not in fl_set and not legacy_all:
+                    return False
+            elif t_lang not in fl_set:
+                return False
         if s.filter_firms and not any(f in t.prop_firms for f in s.filter_firms):
             return False
         if include_transient:
@@ -2554,6 +2569,7 @@ async def api_update_settings(new_settings: UserSettings):
             new_settings.ai.api_key = state.settings.ai.api_key
         else:
             new_settings.ai.api_key = ""
+    new_settings.locale_initialized = True
     state.settings = state.store.save_settings(new_settings)
     if new_settings.whisper_model != old_model:
         state.asr.set_model(new_settings.whisper_model)
@@ -2748,6 +2764,24 @@ async def api_set_slot_modules(channel_id: str, request: Request):
         "asr_active": asr_on,
         "ocr_active": ocr_on,
     }
+
+
+@app.post("/api/slots/{channel_id}/language")
+async def api_set_slot_language(channel_id: str, request: Request):
+    """Hot-switch a channel's Whisper ASR + Screen OCR language (`en` / `auto` / `zh` / `yue` / `es` / `pt`)."""
+    if channel_id not in state.tiles:
+        raise HTTPException(404, "Channel not found")
+    body = await request.json()
+    if not isinstance(body, dict) or "language" not in body:
+        raise HTTPException(400, "Missing 'language' field")
+    norm_lang = normalize_channel_language(body.get("language"))
+    state._upsert_override(channel_id, language_override=norm_lang)
+    tile = state.tiles[channel_id]
+    tile.language = norm_lang
+    state._latest_ocr.pop(channel_id, None)
+    await state.supervisor.set_slot_language(channel_id, norm_lang)
+    await state.broadcast_state()
+    return {"channel_id": channel_id, "language": norm_lang}
 
 
 @app.post("/api/slots/{channel_id}/resync")
@@ -3050,18 +3084,23 @@ def parse_channels_text(raw_text: str) -> list[dict[str, Any]]:
         plat, inferred = _infer_platform_and_name(url)
         name = (parts[0] if url_idx > 0 and parts[0] else inferred)[:48]
         inst = "NQ"
+        inst_set = False
         lang = "en"
         for extra in parts[url_idx + 1 :]:
             tok = extra.strip()
             if not tok:
                 continue
             low = tok.lower()
-            if low in ("en", "zh", "zh-tw", "zh-hk"):
-                lang = "zh" if low.startswith("zh") else "en"
+            # Never confuse uppercase futures ticker `ES` (S&P 500) with Spanish language code `es`!
+            if low in ("en", "auto", "zh", "zh-tw", "zh-hk", "zh-cn", "yue"):
+                lang = normalize_channel_language(low)
+            elif low in ("es", "pt") and (tok == low or inst_set):
+                lang = normalize_channel_language(low)
             elif low in ("youtube", "twitch", "kick", "custom"):
                 plat = low
             elif len(tok) <= 10 and tok.replace("/", "").isalnum():
                 inst = tok.upper()
+                inst_set = True
         out.append({
             "name": name,
             "url": url,
@@ -3079,12 +3118,14 @@ async def api_export_channels():
     for ch in state.store.list_custom_channels():
         mirrors = ch.get("mirrors") or []
         m0 = mirrors[0] if mirrors else {}
+        cid = str(ch.get("id") or "")
+        tile = state.tiles.get(cid)
         items.append({
             "name": ch.get("name", ""),
             "url": m0.get("url") or m0.get("channel_url") or "",
             "platform": m0.get("platform") or "youtube",
             "subscribers": int(ch.get("subscribers") or 0),
-            "language": ch.get("language") or "en",
+            "language": (tile.language if tile else ch.get("language")) or "en",
             "prop_firms": ch.get("prop_firms") or [],
             "default_instruments": ch.get("default_instruments") or ["NQ"],
         })
@@ -3106,7 +3147,8 @@ async def api_export_channels_txt():
             continue
         name = str(ch.get("name") or "").replace("|", " ").strip()
         inst = ((ch.get("default_instruments") or ["NQ"])[0] or "NQ").strip()
-        lang = str(ch.get("language") or "en").strip()
+        tile = state.tiles.get(str(ch.get("id") or ""))
+        lang = str((tile.language if tile else ch.get("language")) or "en").strip()
         lines.append(f"{name} | {url} | {inst} | {lang}")
     return Response(
         content="\n".join(lines) + "\n",
@@ -3207,6 +3249,8 @@ async def api_restore_full_backup(request: Request):
                 ocr_enabled=ov.get("ocr_enabled"),
                 clear_asr_override=("asr_enabled" in ov and ov.get("asr_enabled") is None),
                 clear_ocr_override=("ocr_enabled" in ov and ov.get("ocr_enabled") is None),
+                language_override=normalize_channel_language(ov.get("language_override")) if ov.get("language_override") else None,
+                clear_language_override=("language_override" in ov and ov.get("language_override") is None),
             )
             restored_overrides += 1
 
@@ -3214,6 +3258,7 @@ async def api_restore_full_backup(request: Request):
     raw_settings = body.get("settings")
     if isinstance(raw_settings, dict):
         merged = {**state.settings.model_dump(), **raw_settings}
+        merged["locale_initialized"] = True
         if isinstance(raw_settings.get("ai"), dict):
             ai_merged = {**state.settings.ai.model_dump(), **raw_settings["ai"]}
             # Always keep local secret key if backup had blank/masked key
@@ -3221,10 +3266,15 @@ async def api_restore_full_backup(request: Request):
                 ai_merged["api_key"] = state.settings.ai.api_key if ai_merged.get("provider") == state.settings.ai.provider else ""
             merged["ai"] = ai_merged
         new_s = UserSettings(**merged)
+        old_model = state.settings.whisper_model
         state.settings = state.store.save_settings(new_s)
+        if new_s.whisper_model != old_model:
+            state.asr.set_model(new_s.whisper_model)
         state.sync_ai_warmup_state(auto_start=True)
         restored_settings = True
 
+    if restored_overrides:
+        state._init_tiles_from_catalog()
     await state.sync_workers_to_visible()
     await state.broadcast_state()
     return {
@@ -3489,7 +3539,8 @@ async def internal_ocr_inspect(
         dom_roi = json.loads(dom_roi_json) if dom_roi_json else None
     except Exception:
         dom_roi = None
-    return await asyncio.to_thread(state.ocr.inspect_screen, bgr, dom_roi, channel_id)
+    channel_lang = (state.tiles[channel_id].language if channel_id and channel_id in state.tiles else "en") or "en"
+    return await asyncio.to_thread(state.ocr.inspect_screen, bgr, dom_roi, channel_id, channel_lang)
 
 
 @app.post("/internal/asr/chunk")

@@ -173,6 +173,7 @@ class LocalStore:
                     dom_roi_json TEXT,
                     asr_enabled INTEGER,
                     ocr_enabled INTEGER,
+                    language_override TEXT,
                     updated_utc TEXT NOT NULL
                 );
 
@@ -341,6 +342,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE channel_overrides ADD COLUMN asr_enabled INTEGER")
             if "ocr_enabled" not in ov_cols:
                 conn.execute("ALTER TABLE channel_overrides ADD COLUMN ocr_enabled INTEGER")
+            if "language_override" not in ov_cols:
+                conn.execute("ALTER TABLE channel_overrides ADD COLUMN language_override TEXT")
             conn.commit()
 
     def _start_session_run(self) -> str:
@@ -366,6 +369,9 @@ class LocalStore:
         if self.settings_path.exists():
             try:
                 data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                # Preserve existing users' saved UI language & timezone without re-triggering first-visit locale sync!
+                if isinstance(data, dict) and "locale_initialized" not in data:
+                    data["locale_initialized"] = True
                 return UserSettings(**data)
             except Exception:
                 # Back up corrupt settings file before falling back to defaults!
@@ -374,7 +380,7 @@ class LocalStore:
                     shutil.copy2(str(self.settings_path), str(bak))
                 except Exception:
                     pass
-        default = UserSettings()
+        default = UserSettings(locale_initialized=False)
         self.save_settings(default)
         return default
 
@@ -403,6 +409,7 @@ class LocalStore:
             keys = set(r.keys())
             raw_asr = r["asr_enabled"] if "asr_enabled" in keys else None
             raw_ocr = r["ocr_enabled"] if "ocr_enabled" in keys else None
+            raw_lang = r["language_override"] if "language_override" in keys else None
             out[r["channel_id"]] = {
                 "pinned": bool(r["pinned"]),
                 "enabled": bool(r["enabled"]),
@@ -411,6 +418,7 @@ class LocalStore:
                 "dom_roi": json.loads(r["dom_roi_json"]) if r["dom_roi_json"] else None,
                 "asr_enabled": None if raw_asr is None else bool(raw_asr),
                 "ocr_enabled": None if raw_ocr is None else bool(raw_ocr),
+                "language_override": str(raw_lang) if raw_lang else None,
             }
         return out
 
@@ -430,6 +438,8 @@ class LocalStore:
         ocr_enabled: bool | None = None,
         clear_asr_override: bool = False,
         clear_ocr_override: bool = False,
+        language_override: str | None = None,
+        clear_language_override: bool = False,
     ) -> dict[str, Any]:
         # Atomic read-modify-write strictly inside lock (no concurrent lost update!)
         with self._lock:
@@ -438,6 +448,7 @@ class LocalStore:
                 keys = set(row.keys())
                 raw_asr = row["asr_enabled"] if "asr_enabled" in keys else None
                 raw_ocr = row["ocr_enabled"] if "ocr_enabled" in keys else None
+                raw_lang = row["language_override"] if "language_override" in keys else None
                 existing = {
                     "pinned": bool(row["pinned"]),
                     "enabled": bool(row["enabled"]),
@@ -446,6 +457,7 @@ class LocalStore:
                     "dom_roi": json.loads(row["dom_roi_json"]) if row["dom_roi_json"] else None,
                     "asr_enabled": None if raw_asr is None else bool(raw_asr),
                     "ocr_enabled": None if raw_ocr is None else bool(raw_ocr),
+                    "language_override": str(raw_lang) if raw_lang else None,
                 }
             else:
                 existing = {
@@ -456,6 +468,7 @@ class LocalStore:
                     "dom_roi": None,
                     "asr_enabled": None,
                     "ocr_enabled": None,
+                    "language_override": None,
                 }
             if pinned is not None:
                 existing["pinned"] = pinned
@@ -479,12 +492,16 @@ class LocalStore:
                 existing["ocr_enabled"] = None
             elif ocr_enabled is not None:
                 existing["ocr_enabled"] = bool(ocr_enabled)
+            if clear_language_override:
+                existing["language_override"] = None
+            elif language_override is not None:
+                existing["language_override"] = str(language_override)
 
             self._db.execute(
                 """
                 INSERT INTO channel_overrides
-                    (channel_id, pinned, enabled, subscribers_override, webcam_roi_json, dom_roi_json, asr_enabled, ocr_enabled, updated_utc)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (channel_id, pinned, enabled, subscribers_override, webcam_roi_json, dom_roi_json, asr_enabled, ocr_enabled, language_override, updated_utc)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(channel_id) DO UPDATE SET
                     pinned=excluded.pinned,
                     enabled=excluded.enabled,
@@ -493,6 +510,7 @@ class LocalStore:
                     dom_roi_json=excluded.dom_roi_json,
                     asr_enabled=excluded.asr_enabled,
                     ocr_enabled=excluded.ocr_enabled,
+                    language_override=excluded.language_override,
                     updated_utc=excluded.updated_utc
                 """,
                 (
@@ -504,6 +522,7 @@ class LocalStore:
                     json.dumps(existing["dom_roi"]) if existing["dom_roi"] else None,
                     None if existing["asr_enabled"] is None else int(existing["asr_enabled"]),
                     None if existing["ocr_enabled"] is None else int(existing["ocr_enabled"]),
+                    existing["language_override"],
                     utc_now_iso(),
                 ),
             )

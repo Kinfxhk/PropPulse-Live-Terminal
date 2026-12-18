@@ -20,7 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
-import { bi, tInstrumentName, tServerText, type UILang } from "../i18n";
+import { bi, detectBrowserTimezone, tInstrumentName, tServerText, type UILang } from "../i18n";
 import { Appearance } from "./Appearance";
 import type { DockTab } from "./SpeechFeedPanel";
 import type { AIWarmupState, ConsensusPayload, InstrumentConsensus, MemoryInfo, TileState, UserSettings } from "../types";
@@ -125,7 +125,7 @@ export const TopConsensusBar: React.FC<Props> = ({
     const tick = () => {
       const anchor = replayAnchorRef.current;
       const refDate = anchor ? new Date(anchor.epochMs + (Date.now() - anchor.localMs)) : new Date();
-      const tz = settings.target_timezone || "Asia/Hong_Kong";
+      const tz = settings.target_timezone || detectBrowserTimezone() || "America/New_York";
       try {
         const localDate = new Intl.DateTimeFormat("sv-SE", {
           timeZone: tz,
@@ -145,7 +145,11 @@ export const TopConsensusBar: React.FC<Props> = ({
           hour12: false,
         }).format(refDate);
         const prefix = anchor ? (lang === "en" ? "SYNC " : "同步 ") : "";
-        setClockText(`${prefix}${localDate} · NY ${etStr} ET`);
+        setClockText(
+          tz === "America/New_York"
+            ? `${prefix}${localDate} ${tzAbbr}`
+            : `${prefix}${localDate} · NY ${etStr} ET`
+        );
       } catch {
         setClockText(refDate.toISOString().slice(0, 19).replace("T", " ") + " UTC");
       }

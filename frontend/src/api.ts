@@ -54,6 +54,12 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+  setSlotLanguage: (cid: string, language: string) =>
+    req<{ channel_id: string; language: string }>(`/api/slots/${enc(cid)}/language`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ language }),
+    }),
   resyncSlot: (cid: string) => req<any>(`/api/slots/${enc(cid)}/resync`, { method: "POST" }),
   syncAllLatency: () => req<any>("/api/latency/sync_all", { method: "POST" }),
   restartSlot: (cid: string) => req<any>(`/api/slots/${enc(cid)}/restart`, { method: "POST" }),

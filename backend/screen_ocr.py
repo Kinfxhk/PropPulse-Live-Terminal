@@ -32,6 +32,41 @@ from backend.chart_vision_engine import analyze_chart_geometry, parse_chart_trad
 ROOT = Path(__file__).resolve().parent.parent
 INSTRUMENTS_JSON = ROOT / "data" / "instruments_dict.json"
 
+# Strip stray CJK / Kana / Hangul / fullwidth glyph hallucinations on Latin/English trading charts
+# while keeping ASCII alphanumerics, punctuation, and currency symbols ($ € £ ¥ R$ ±).
+_RE_NON_LATIN_OCR_NOISE = re.compile(
+    r"[\u3000-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF\uFF01-\uFF5E]+"
+)
+_LATIN_ONLY_OCR_LANGS = {"en", "es", "pt"}
+
+
+def sanitize_ocr_text_for_language(text: str, language: str | None) -> str:
+    """Remove spurious CJK/fullwidth glyphs produced by multilingual RapidOCR on blurry English/Latin charts."""
+    if not text:
+        return ""
+    lang = str(language or "").strip().lower()
+    if lang not in _LATIN_ONLY_OCR_LANGS:
+        return text
+    cleaned = _RE_NON_LATIN_OCR_NOISE.sub(" ", text)
+    return " ".join(cleaned.split())
+
+
+def _sanitize_ocr_boxes_for_language(
+    boxes: list[dict[str, Any]],
+    language: str | None,
+) -> list[dict[str, Any]]:
+    lang = str(language or "").strip().lower()
+    if lang not in _LATIN_ONLY_OCR_LANGS or not boxes:
+        return boxes
+    out: list[dict[str, Any]] = []
+    for bx in boxes:
+        cleaned = sanitize_ocr_text_for_language(str(bx.get("text", "")), lang)
+        if cleaned:
+            nb = dict(bx)
+            nb["text"] = cleaned
+            out.append(nb)
+    return out
+
 
 def _build_ticker_pattern() -> re.Pattern[str]:
     """Dynamically build an UPPERCASE-only ticker regex from `instruments_dict.json`."""
@@ -1061,6 +1096,7 @@ class CrossPlatformScreenOCR:
         bgr: np.ndarray,
         dom_roi: list[float] | None = None,
         channel_id: str | None = None,
+        language: str | None = None,
     ) -> dict[str, Any]:
         """Extract chart ticker, position size, day/unrealized PnL, platform layout, and sim/replay watermarks."""
         with self._pending_lock:
@@ -1069,7 +1105,7 @@ class CrossPlatformScreenOCR:
                 return {"skipped": "ocr_busy"}
             self._pending_ocr += 1
         try:
-            return self._inspect_screen_impl(bgr, dom_roi=dom_roi, channel_id=channel_id)
+            return self._inspect_screen_impl(bgr, dom_roi=dom_roi, channel_id=channel_id, language=language)
         finally:
             with self._pending_lock:
                 self._pending_ocr = max(0, self._pending_ocr - 1)
@@ -1079,6 +1115,7 @@ class CrossPlatformScreenOCR:
         bgr: np.ndarray,
         dom_roi: list[float] | None = None,
         channel_id: str | None = None,
+        language: str | None = None,
     ) -> dict[str, Any]:
         h, w = bgr.shape[:2]
         top_strip = bgr[0 : max(28, int(h * 0.14)), :]
@@ -1104,9 +1141,14 @@ class CrossPlatformScreenOCR:
         if self.backend != "opencv_heuristic":
             t_top, c_top, top_boxes = self._run_ocr_structured(top_strip)
             t_dom, c_dom, dom_boxes = self._run_ocr_structured(dom_crop)
+            t_top = sanitize_ocr_text_for_language(t_top, language)
+            t_dom = sanitize_ocr_text_for_language(t_dom, language)
+            top_boxes = _sanitize_ocr_boxes_for_language(top_boxes, language)
+            dom_boxes = _sanitize_ocr_boxes_for_language(dom_boxes, language)
             # Skip redundant bottom-strip OCR when top multi-host scoreboard already yielded active hosts
             if not parse_multi_host_banner(t_top, top_boxes=top_boxes):
                 t_bot, c_bot = self._run_ocr(bottom_strip)
+                t_bot = sanitize_ocr_text_for_language(t_bot, language)
 
         parsed = self.parse_text_fields(
             t_dom=t_dom,

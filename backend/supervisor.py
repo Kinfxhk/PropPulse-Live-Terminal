@@ -265,14 +265,18 @@ class StreamSupervisor:
                 if existing.stream_url == stream_url:
                     tier_changed = existing.size_tier != size_tier
                     mod_changed = (existing.enable_asr != bool(enable_asr)) or (existing.enable_ocr != bool(enable_ocr))
+                    lang_changed = existing.language != language
                     existing.size_tier = size_tier
                     existing.enable_asr = bool(enable_asr)
                     existing.enable_ocr = bool(enable_ocr)
+                    existing.language = language
                     if tier_changed:
                         fps = self._compute_target_cv_fps(size_tier, self.global_shed_level)
                         asyncio.create_task(self.send_command(channel_id, {"cmd": "SET_CV_FPS", "cv_fps": fps, "degraded_level": self.global_shed_level, "size_tier": size_tier}))
                     if mod_changed or tier_changed:
                         asyncio.create_task(self.send_command(channel_id, {"cmd": "SET_MODULES", "enable_asr": existing.enable_asr, "enable_ocr": existing.enable_ocr, "size_tier": size_tier}))
+                    if lang_changed:
+                        asyncio.create_task(self.send_command(channel_id, {"cmd": "SET_LANGUAGE", "language": language}))
                     return True
             if existing:
                 await self._terminate_slot_locked(existing)
@@ -346,6 +350,12 @@ class StreamSupervisor:
         if size_tier:
             payload["size_tier"] = size_tier
         return await self.send_command(channel_id, payload)
+
+    async def set_slot_language(self, channel_id: str, language: str) -> bool:
+        slot = self.slots.get(channel_id)
+        if slot:
+            slot.language = language
+        return await self.send_command(channel_id, {"cmd": "SET_LANGUAGE", "language": language})
 
     async def broadcast_analysis_mode(self, mode: str) -> None:
         for cid, slot in list(self.slots.items()):

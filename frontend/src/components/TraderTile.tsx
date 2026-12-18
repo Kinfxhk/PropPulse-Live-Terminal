@@ -16,7 +16,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, fmtCountdown, fmtSubs } from "../api";
-import { bi, tServerText, type UILang } from "../i18n";
+import { bi, detectBrowserTimezone, tServerText, type UILang } from "../i18n";
 import type { PlaybackMetrics, TileState, UserSettings } from "../types";
 import {
   advanceStallState,
@@ -861,7 +861,7 @@ const TraderTileInner: React.FC<Props> = ({
     if (!Number.isFinite(baseMs)) return bi(lang, "對時中", "Syncing");
     try {
       return new Intl.DateTimeFormat("sv-SE", {
-        timeZone: settings.target_timezone || "Asia/Hong_Kong",
+        timeZone: settings.target_timezone || detectBrowserTimezone() || "America/New_York",
         year: "numeric",
         month: "2-digit",
         day: "2-digit",

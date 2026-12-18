@@ -1,7 +1,16 @@
 import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, FlaskConical, Pin, Plus, RefreshCw, Search, Upload, WifiOff } from "lucide-react";
 import { api, fmtCountdown, fmtSubs } from "./api";
-import { bi, readStoredLang, saveStoredLang, tServerText, type UILang } from "./i18n";
+import {
+  bi,
+  detectBrowserLocaleTag,
+  detectBrowserTimezone,
+  hasStoredLang,
+  readStoredLang,
+  saveStoredLang,
+  tServerText,
+  type UILang,
+} from "./i18n";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ScorecardPanel } from "./components/ScorecardPanel";
 import { SettingsDrawer, type SettingsTab } from "./components/SettingsDrawer";
@@ -76,7 +85,7 @@ const ConnectedTile = memo(function ConnectedTile({
 function getTargetDateKey(ms: number, tz: string): string {
   try {
     return new Intl.DateTimeFormat("sv-SE", {
-      timeZone: tz || "Asia/Hong_Kong",
+      timeZone: tz || detectBrowserTimezone() || "America/New_York",
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
@@ -97,7 +106,7 @@ function fmtLocalTimeShort(ms: number, tz: string, todayKey: string, tomorrowKey
   try {
     const dk = getTargetDateKey(ms, tz);
     const hm = new Intl.DateTimeFormat("sv-SE", {
-      timeZone: tz || "Asia/Hong_Kong",
+      timeZone: tz || detectBrowserTimezone() || "America/New_York",
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
@@ -137,7 +146,7 @@ export default function App() {
   const setToastMsg = useTerminalStore((s) => s.setToastMsg);
 
   const [bootError, setBootError] = useState<string | null>(null);
-  const [lang, setLang] = useState<UILang>(() => readStoredLang("zh"));
+  const [lang, setLang] = useState<UILang>(() => readStoredLang());
 
   useEffect(() => {
     document.documentElement.lang = lang === "en" ? "en" : "zh-Hant-HK";
@@ -153,7 +162,7 @@ export default function App() {
   const [quickName, setQuickName] = useState("");
   const [quickUrl, setQuickUrl] = useState("");
   const [quickPlatform, setQuickPlatform] = useState<"youtube" | "twitch" | "kick" | "custom">("youtube");
-  const [quickLang, setQuickLang] = useState<"en" | "zh">("en");
+  const [quickLang, setQuickLang] = useState<"en" | "auto" | "zh" | "yue">("en");
   const [quickInst, setQuickInst] = useState("NQ");
   const [quickBusy, setQuickBusy] = useState(false);
   const [quickPasteOpen, setQuickPasteOpen] = useState(false);
@@ -173,6 +182,7 @@ export default function App() {
   const lastWsMsgRef = useRef<number>(Date.now());
   const toastTimerRef = useRef<number>(0);
   const tileElMap = useRef<Record<string, HTMLDivElement | null>>({});
+  const localeSyncDoneRef = useRef(false);
 
   const notifyError = useCallback(
     (msg: string) => {
@@ -303,6 +313,32 @@ export default function App() {
     },
     [patchSettingsOptimistic, notifyError]
   );
+
+  // First-visit auto-locale & timezone bootstrap (never overwrites existing saved user settings!)
+  useEffect(() => {
+    const sInit = snapshot?.settings;
+    if (!sInit || localeSyncDoneRef.current) return;
+    localeSyncDoneRef.current = true;
+    if (sInit.locale_initialized === false) {
+      const detectedLang = readStoredLang();
+      const detectedTz = detectBrowserTimezone();
+      const isEnglishBrowser = /^en\b/i.test(detectBrowserLocaleTag());
+      setLang(detectedLang);
+      saveStoredLang(detectedLang);
+      const patch: Partial<UserSettings> = {
+        locale_initialized: true,
+        ui_language: detectedLang,
+      };
+      if (detectedTz) patch.target_timezone = detectedTz;
+      if (isEnglishBrowser && sInit.whisper_model === "base") {
+        patch.whisper_model = "base.en";
+      }
+      handleUpdateSettings(patch);
+    } else if (!hasStoredLang() && (sInit.ui_language === "en" || sInit.ui_language === "zh")) {
+      setLang(sInit.ui_language);
+      saveStoredLang(sInit.ui_language);
+    }
+  }, [snapshot?.settings, handleUpdateSettings]);
 
   const handleReportClientLag = useCallback(
     (
@@ -505,7 +541,7 @@ export default function App() {
     }
   };
 
-  const tz = snapshot?.settings.target_timezone || "Asia/Hong_Kong";
+  const tz = snapshot?.settings.target_timezone || detectBrowserTimezone() || "America/New_York";
   const todayKey = useMemo(() => getTargetDateKey(nowMs, tz), [nowMs, tz]);
   const tomorrowKey = useMemo(() => getNextCalendarDateKey(todayKey), [todayKey]);
 
@@ -617,6 +653,10 @@ export default function App() {
   }
 
   const s = snapshot.settings;
+  const legacyAllLangs =
+    s.filter_languages.length === 2 &&
+    s.filter_languages.includes("en") &&
+    s.filter_languages.includes("zh");
   const activeFilterCount =
     (s.min_subscribers > 0 ? 1 : 0) +
     (s.cam_only ? 1 : 0) +
@@ -624,7 +664,7 @@ export default function App() {
     (s.filter_instruments.length > 0 ? 1 : 0) +
     (s.filter_lights.length > 0 ? 1 : 0) +
     (s.filter_platforms.length < 4 ? 1 : 0) +
-    (s.filter_languages.length < 2 ? 1 : 0);
+    (s.filter_languages.length > 0 && !legacyAllLangs ? 1 : 0);
 
   const totalCatalog = snapshot.all_channels_summary.length;
   const liveInCatalog = snapshot.all_channels_summary.filter((c) => c.is_live).length;
@@ -729,11 +769,13 @@ export default function App() {
                       <div className="grid grid-cols-2 gap-1.5">
                         <select
                           value={quickLang}
-                          onChange={(e) => setQuickLang(e.target.value as "en" | "zh")}
+                          onChange={(e) => setQuickLang(e.target.value as "en" | "auto" | "zh" | "yue")}
                           className="pp-input px-2 py-1.5"
                         >
                           <option value="en">English</option>
+                          <option value="auto">{bi(lang, "自動偵測 (Auto)", "Auto-Detect")}</option>
                           <option value="zh">{bi(lang, "中文", "Chinese")}</option>
+                          <option value="yue">{bi(lang, "粵語", "Cantonese")}</option>
                         </select>
                         <input
                           value={quickInst}
@@ -876,7 +918,9 @@ export default function App() {
                   >
                     <option value="all">{bi(lang, "全部語言", "All Languages")}</option>
                     <option value="en">English</option>
+                    <option value="auto">{bi(lang, "自動偵測", "Auto")}</option>
                     <option value="zh">{bi(lang, "中文", "Chinese")}</option>
+                    <option value="yue">{bi(lang, "粵語", "Cantonese")}</option>
                   </select>
                 </div>
 
@@ -1137,7 +1181,7 @@ export default function App() {
               {bi(lang, "上次掃描：", "Last scan: ")}
               {snapshot.last_discovery_utc
                 ? new Intl.DateTimeFormat("sv-SE", {
-                    timeZone: s.target_timezone || "Asia/Hong_Kong",
+                    timeZone: s.target_timezone || tz,
                     hour: "2-digit",
                     minute: "2-digit",
                     second: "2-digit",

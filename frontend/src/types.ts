@@ -86,6 +86,7 @@ export interface UserSettings {
   cam_only: boolean;
   cam_filter_mode?: CamFilterMode;
   consensus_granularity?: ConsensusGranularity;
+  locale_initialized?: boolean;
   ui_language?: UILanguage;
   target_timezone: string;
   whisper_model: string;

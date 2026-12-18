@@ -23,16 +23,22 @@ const FIRMS = ["Topstep", "Apex", "Tradeify", "Lucid", "Take Profit Trader", "My
 const PLATFORMS = ["youtube", "kick", "twitch", "custom"];
 const LANGS = [
   { id: "en", zh: "English", en: "English" },
+  { id: "auto", zh: "自動 (Auto)", en: "Auto" },
   { id: "zh", zh: "中文", en: "Chinese" },
+  { id: "yue", zh: "粵語", en: "Cantonese" },
 ];
+const CHANNEL_LANG_CYCLE = ["en", "auto", "zh", "yue"] as const;
 const INSTRUMENTS = ["NQ", "ES", "GC", "CL", "YM", "RTY", "SI", "EURUSD", "USDJPY", "GBPUSD", "XAUUSD", "BTC"];
 const TIMEZONES = [
-  { id: "Asia/Hong_Kong", zh: "香港 / 台北 (UTC+8)", en: "Hong Kong / Taipei (UTC+8)" },
   { id: "America/New_York", zh: "紐約 (ET)", en: "New York (ET)" },
   { id: "America/Chicago", zh: "芝加哥 (CT / CME)", en: "Chicago (CT / CME)" },
+  { id: "America/Los_Angeles", zh: "洛杉磯 (PT)", en: "Los Angeles (PT)" },
   { id: "Europe/London", zh: "倫敦 (GMT/BST)", en: "London (GMT/BST)" },
-  { id: "Asia/Tokyo", zh: "東京 (JST)", en: "Tokyo (JST)" },
+  { id: "Europe/Berlin", zh: "法蘭克福 / 柏林 (CET)", en: "Frankfurt / Berlin (CET)" },
+  { id: "Asia/Hong_Kong", zh: "香港 / 台北 (UTC+8)", en: "Hong Kong / Taipei (UTC+8)" },
   { id: "Asia/Singapore", zh: "新加坡 (SGT)", en: "Singapore (SGT)" },
+  { id: "Asia/Tokyo", zh: "東京 (JST)", en: "Tokyo (JST)" },
+  { id: "Australia/Sydney", zh: "雪梨 (AEST)", en: "Sydney (AEST)" },
   { id: "UTC", zh: "UTC", en: "UTC" },
 ];
 const LIGHTS = [
@@ -205,7 +211,7 @@ export const SettingsDrawer: React.FC<Props> = ({
   const [newName, setNewName] = useState("");
   const [newUrl, setNewUrl] = useState("");
   const [newPlatform, setNewPlatform] = useState("youtube");
-  const [newLang, setNewLang] = useState<"en" | "zh">("en");
+  const [newLang, setNewLang] = useState<"en" | "auto" | "zh" | "yue">("en");
   const [newSubs, setNewSubs] = useState<string>("0");
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
@@ -399,7 +405,7 @@ export const SettingsDrawer: React.FC<Props> = ({
     onUpdateSettings({
       min_subscribers: 0,
       filter_platforms: ["youtube", "kick", "twitch", "custom"],
-      filter_languages: ["en", "zh"],
+      filter_languages: [],
       filter_firms: [],
       filter_instruments: [],
       filter_lights: [],
@@ -548,10 +554,22 @@ export const SettingsDrawer: React.FC<Props> = ({
                     onChange={(e) => onUpdateSettings({ whisper_model: e.target.value })}
                     className="pp-input w-full px-2 py-1"
                   >
-                    <option value="tiny">{bi(lang, "tiny (極速 ~150MB)", "tiny (Fastest ~150MB)")}</option>
-                    <option value="base">{bi(lang, "base (推薦·穩定多語 ~350MB)", "base (Recommended ~350MB)")}</option>
-                    <option value="small">{bi(lang, "small (較準多語 ~650MB)", "small (Higher Accuracy ~650MB)")}</option>
+                    <option value="tiny.en">{bi(lang, "tiny.en (純英文極速 ~150MB)", "tiny.en (English-only · Fastest ~150MB)")}</option>
+                    <option value="base.en">{bi(lang, "base.en (純英文推薦·更準 ~300MB)", "base.en (English-only · Recommended ~300MB)")}</option>
+                    <option value="small.en">{bi(lang, "small.en (純英文高準 ~600MB)", "small.en (English-only · High Accuracy ~600MB)")}</option>
+                    <option value="tiny">{bi(lang, "tiny (多語極速 ~150MB)", "tiny (Multilingual · Fastest ~150MB)")}</option>
+                    <option value="base">{bi(lang, "base (多語推薦·英/中/粵 ~350MB)", "base (Multilingual · EN/ZH/YUE ~350MB)")}</option>
+                    <option value="small">{bi(lang, "small (多語高準 ~650MB)", "small (Multilingual · Higher Accuracy ~650MB)")}</option>
                   </select>
+                  {settings.whisper_model.endsWith(".en") && (
+                    <div className="text-[10px]" style={{ color: "var(--muted)" }}>
+                      {bi(
+                        lang,
+                        "純英文模型專攻美盤英文台（更快更準）；如需聽寫中文／粵語台請選 base 或 small。",
+                        "English-only model maximizes speed & accuracy on US desks; switch to base/small for multilingual streams."
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -622,6 +640,11 @@ export const SettingsDrawer: React.FC<Props> = ({
                   onChange={(e) => onUpdateSettings({ target_timezone: e.target.value })}
                   className="pp-input w-full px-2 py-1"
                 >
+                  {!TIMEZONES.some((t) => t.id === settings.target_timezone) && settings.target_timezone && (
+                    <option value={settings.target_timezone}>
+                      {settings.target_timezone} ({bi(lang, "本機時區", "Local")})
+                    </option>
+                  )}
                   {TIMEZONES.map((tz) => (
                     <option key={tz.id} value={tz.id}>
                       {bi(lang, tz.zh, tz.en)}
@@ -1272,7 +1295,7 @@ export const SettingsDrawer: React.FC<Props> = ({
 
               <div className="space-y-1.5">
                 <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                  {bi(lang, "語言篩選", "Languages")}
+                  {bi(lang, "語言篩選（不選＝全部）", "Languages (empty = all)")}
                 </label>
                 <div className="flex flex-wrap gap-1">
                   {LANGS.map((l) => (
@@ -1466,11 +1489,13 @@ export const SettingsDrawer: React.FC<Props> = ({
                   </select>
                   <select
                     value={newLang}
-                    onChange={(e) => setNewLang(e.target.value as "en" | "zh")}
+                    onChange={(e) => setNewLang(e.target.value as "en" | "auto" | "zh" | "yue")}
                     className="pp-input px-2 py-1"
                   >
                     <option value="en">English</option>
+                    <option value="auto">{bi(lang, "自動偵測 (Auto)", "Auto-Detect")}</option>
                     <option value="zh">{bi(lang, "中文", "Chinese")}</option>
+                    <option value="yue">{bi(lang, "粵語", "Cantonese")}</option>
                   </select>
                 </div>
                 <input
@@ -1538,6 +1563,30 @@ export const SettingsDrawer: React.FC<Props> = ({
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cur = (ch.language || "en").toLowerCase();
+                            const idx = CHANNEL_LANG_CYCLE.indexOf(cur as (typeof CHANNEL_LANG_CYCLE)[number]);
+                            const nextLang = CHANNEL_LANG_CYCLE[(idx + 1) % CHANNEL_LANG_CYCLE.length];
+                            api
+                              .setSlotLanguage(ch.channel_id, nextLang)
+                              .catch((err) => onNotifyError?.(err?.message || bi(lang, "切換語言失敗", "Switch channel language failed")));
+                          }}
+                          className="pp-mono rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase transition-colors"
+                          style={{
+                            borderColor: "var(--line)",
+                            color: "var(--soft)",
+                            background: "var(--bg)",
+                          }}
+                          title={bi(
+                            lang,
+                            `該台語音與 OCR 語言：${(ch.language || "en").toUpperCase()}（EN 模式會自動過濾雜訊中文字）· 點擊切換 EN → AUTO → ZH → YUE`,
+                            `Stream Whisper & OCR language: ${(ch.language || "en").toUpperCase()} (EN strips CJK OCR noise) · Click to cycle EN → AUTO → ZH → YUE`
+                          )}
+                        >
+                          {(ch.language || "en").toUpperCase()}
+                        </button>
                         <button
                           type="button"
                           onClick={(e) => {

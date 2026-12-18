@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Flame, Headphones, Loader2, Search, Send, Settings, Sparkles, Trash2, X } from "lucide-react";
 import { api } from "../api";
-import { bi, tServerText, type UILang } from "../i18n";
+import { bi, detectBrowserTimezone, tServerText, type UILang } from "../i18n";
 import type { AIChatMessage, AIProviderConfig, AIWarmupState, JudgmentItem, TileState, UtteranceItem } from "../types";
 
 export type DockTab = "judgments" | "speech" | "all" | "ai_chat";
@@ -35,7 +35,7 @@ function fmtFullDateTime(iso: string | null | undefined, tz: string): string {
   if (!iso) return "";
   try {
     return new Intl.DateTimeFormat("sv-SE", {
-      timeZone: tz || "Asia/Hong_Kong",
+      timeZone: tz || detectBrowserTimezone() || "America/New_York",
       month: "2-digit",
       day: "2-digit",
       hour: "2-digit",

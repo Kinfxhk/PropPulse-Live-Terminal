@@ -1473,6 +1473,78 @@ class TestPropPulseCore(unittest.TestCase):
         finally:
             ocr._pending_ocr = 0
 
+    def test_34_international_locale_en_ocr_and_channel_language(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from backend.models_schema import CustomChannelCreate, UserSettings, normalize_channel_language
+        from backend.orchestrator import parse_channels_text
+        from backend.screen_ocr import sanitize_ocr_text_for_language
+        from backend.storage import LocalStore
+
+        # 1. EN OCR sanitization strips spurious CJK hallucinations while preserving tickers & currency symbols
+        dirty_en = "LONG 2 MNQ 倉位 +$1,250.00 €340.50 £-120 【測試】"
+        clean_en = sanitize_ocr_text_for_language(dirty_en, "en")
+        self.assertEqual(clean_en, "LONG 2 MNQ +$1,250.00 €340.50 £-120")
+        # Chinese / Cantonese / Auto streams retain CJK characters untouched
+        self.assertIn("倉位", sanitize_ocr_text_for_language(dirty_en, "zh"))
+        self.assertIn("倉位", sanitize_ocr_text_for_language(dirty_en, "yue"))
+        self.assertIn("倉位", sanitize_ocr_text_for_language(dirty_en, "auto"))
+
+        # 2. Whisper English-only models accepted & normalized cleanly
+        for m in ("tiny.en", "base.en", "small.en", "tiny", "base", "small"):
+            self.assertEqual(UserSettings(whisper_model=m).whisper_model, m)
+        self.assertEqual(UserSettings(whisper_model="invalid_model").whisper_model, "base")
+
+        # 3. Fresh install leaves locale_initialized=False & empty filter_languages (all),
+        #    while pre-existing user_settings.json preserves saved language/timezone & marks locale_initialized=True!
+        with tempfile.TemporaryDirectory(prefix="pp_locale_test_") as td:
+            sp = Path(td) / "user_settings.json"
+            dbp = Path(td) / "test.db"
+            st_fresh = LocalStore(db_path=dbp, settings_path=sp)
+            try:
+                s_fresh = st_fresh.load_settings()
+                self.assertFalse(s_fresh.locale_initialized)
+                self.assertEqual(s_fresh.filter_languages, [])
+            finally:
+                st_fresh.close()
+
+            # Simulate legacy user settings saved before locale_initialized existed
+            sp.write_text(
+                json.dumps({"ui_language": "zh", "target_timezone": "Asia/Hong_Kong", "whisper_model": "base"}),
+                encoding="utf-8",
+            )
+            st_existing = LocalStore(db_path=dbp, settings_path=sp)
+            try:
+                s_old = st_existing.load_settings()
+                self.assertTrue(s_old.locale_initialized)
+                self.assertEqual(s_old.ui_language, "zh")
+                self.assertEqual(s_old.target_timezone, "Asia/Hong_Kong")
+                # Channel language override persists in SQLite channel_overrides
+                ov = st_existing.upsert_channel_override("ch_demo", language_override="yue")
+                self.assertEqual(ov["language_override"], "yue")
+                self.assertEqual(st_existing.get_channel_overrides()["ch_demo"]["language_override"], "yue")
+                ov_clr = st_existing.upsert_channel_override("ch_demo", clear_language_override=True)
+                self.assertIsNone(ov_clr["language_override"])
+            finally:
+                st_existing.close()
+
+        # 4. Channel language normalization & plain-text import support en / auto / zh / yue
+        self.assertEqual(normalize_channel_language("auto"), "auto")
+        self.assertEqual(normalize_channel_language("yue"), "yue")
+        self.assertEqual(normalize_channel_language("zh-HK"), "zh")
+        self.assertEqual(normalize_channel_language("unknown_lang"), "en")
+        self.assertEqual(
+            CustomChannelCreate(name="Desk HK", url="https://youtube.com/@hk/live", language="yue").language,
+            "yue",
+        )
+        parsed_lines = parse_channels_text(
+            "US Desk | https://youtube.com/@us/live | NQ | en\n"
+            "Auto Desk | https://twitch.tv/auto_desk | ES | auto\n"
+            "HK Desk | https://youtube.com/@hk/live | HSI | yue\n"
+        )
+        self.assertEqual([x["language"] for x in parsed_lines], ["en", "auto", "yue"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -151,7 +151,7 @@ Workload: **1× Hero `1080p60`** + **10× Medium/Compact `720p30`** + **1× Visi
 ### 4. Pluggable AI Engine Hub, Bulk Import & Native 3-Theme WebUI
 - **Local & Cloud AI Desk Copilot (`AI 助手 / AI Chat`)**: 1-click auto-discovery + background warmup for **LM Studio**, **Ollama**, and **llama.cpp**; supports **OpenAI**, **Anthropic Claude**, **Google Gemini**, **OpenRouter**, Custom OpenAI-compatible APIs, and safe allowlisted local CLIs (`claude`, `codex`, `gemini`, `ollama`, `llama-cli`, `grok`), plus a zero-LLM Offline Digest fallback. API keys stay strictly local (`chmod 0600`) and masked in all responses.
 - **Effortless Import & Portable Backup**: Paste multi-line URLs, import `.txt` / `.csv` / `.json`, or export/restore full workspace backups (channels + pin/ROI/ASR/OCR overrides + non-secret settings).
-- **Bilingual (`EN / 繁體中文`) & 3 Native Themes**: Switch between `macOS Light`, `macOS Dark`, and `Proton Gray` or toggle full English/Chinese mid-stream with zero video reconnect.
+- **Auto-Detected Locale, English-Only Whisper (`.en`) & 3 Native Themes**: Automatically detects your browser language (`EN` / `繁體中文`) and local timezone on first launch, offers faster/higher-accuracy English-only Whisper models (`tiny.en` / `base.en` / `small.en`) alongside multilingual (`tiny` / `base` / `small`), strips stray CJK OCR hallucinations on English desks, and lets you hot-switch per-channel `EN / AUTO / ZH / YUE` or toggle `macOS Light`, `macOS Dark`, and `Proton Gray` mid-stream with zero video reconnect.
 
 ---
 

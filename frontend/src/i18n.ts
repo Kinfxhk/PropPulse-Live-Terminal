@@ -2,14 +2,54 @@ export type UILang = "zh" | "en";
 
 const STORAGE_KEY = "proppulse.lang";
 
-export function readStoredLang(fallback: UILang = "zh"): UILang {
+export function detectBrowserLocaleTag(): string {
+  try {
+    if (typeof navigator !== "undefined") {
+      const list = Array.isArray(navigator.languages) && navigator.languages.length > 0
+        ? navigator.languages
+        : [navigator.language];
+      const first = list.find((x) => typeof x === "string" && x.trim().length > 0);
+      if (first) return first.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return "en-US";
+}
+
+export function detectBrowserLang(): UILang {
+  const tag = detectBrowserLocaleTag().toLowerCase();
+  return tag.startsWith("zh") ? "zh" : "en";
+}
+
+export function detectBrowserTimezone(): string | null {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (typeof tz === "string" && tz.includes("/")) return tz;
+    if (tz === "UTC") return "UTC";
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function hasStoredLang(): boolean {
+  try {
+    const v = localStorage.getItem(STORAGE_KEY);
+    return v === "en" || v === "zh";
+  } catch {
+    return false;
+  }
+}
+
+export function readStoredLang(fallback?: UILang): UILang {
   try {
     const v = localStorage.getItem(STORAGE_KEY);
     if (v === "en" || v === "zh") return v;
   } catch {
     // ignore
   }
-  return fallback;
+  return fallback ?? detectBrowserLang();
 }
 
 export function saveStoredLang(lang: UILang): void {
@@ -150,6 +190,7 @@ const SERVER_ZH_TO_EN: [string, string][] = [
   ["！ 未偵測人臉(不猜測)", "! No Face (No Guess)"],
   ["！ 側臉/低頭角度過大", "! Side Profile / Steep Angle"],
   ["！ 個人基準線校準中", "! Calibrating Baseline"],
+  ["！ 校準中", "! Calibrating"],
   ["畫面語音相符", "Audio-Visual Aligned"],
   ["表情緊繃偏移", "Tension Shift"],
   ["多訊號明顯偏移", "High Signal Shift"],

@@ -5,12 +5,68 @@ with an explicit `conflict_reason` rather than guessing.
 """
 from __future__ import annotations
 
+from datetime import datetime
+import os
+from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 UNCERTAIN_MARK = "！"
+ALLOWED_CHANNEL_LANGUAGES = {"en", "auto", "zh", "yue", "es", "pt"}
+
+
+def normalize_channel_language(raw: str | None) -> str:
+    s = str(raw or "en").strip().lower()
+    if s in ("zh-tw", "zh-hk", "zh-hant", "zh-cn", "zh-hans", "chinese", "cmn"):
+        return "zh"
+    if s in ("cantonese", "zh-yue", "hk"):
+        return "yue"
+    if s in ("english", "en-us", "en-gb"):
+        return "en"
+    if s in ALLOWED_CHANNEL_LANGUAGES:
+        return s
+    return "en"
+
+
+def detect_system_timezone() -> str:
+    """Detect local host IANA timezone cleanly across macOS/Linux/Windows (fallback: America/New_York)."""
+    candidates: list[str] = []
+    env_tz = (os.environ.get("TZ") or "").strip().lstrip(":")
+    if env_tz:
+        candidates.append(env_tz)
+    try:
+        lt = Path("/etc/localtime")
+        if lt.exists():
+            resolved = str(lt.resolve())
+            if "zoneinfo/" in resolved:
+                candidates.append(resolved.split("zoneinfo/", 1)[1])
+    except Exception:
+        pass
+    try:
+        tzinfo = datetime.now().astimezone().tzinfo
+        key = getattr(tzinfo, "key", None)
+        if isinstance(key, str) and key:
+            candidates.append(key)
+    except Exception:
+        pass
+    for c in candidates:
+        try:
+            ZoneInfo(c)
+            return c
+        except Exception:
+            continue
+    return "America/New_York"
+
+
+def detect_system_ui_language() -> Literal["zh", "en"]:
+    """Default to English on international hosts and Traditional Chinese on Chinese hosts."""
+    for env_key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        val = (os.environ.get(env_key) or "").strip().lower()
+        if val:
+            return "zh" if val.startswith("zh") else "en"
+    return "en"
 
 StatusLight = Literal["green", "yellow", "red", "grey", "conflict"]
 TradeStatus = Literal["IN_TRADE", "WATCHING", "RED_DAY", "OFFLINE", "UNCERTAIN"]
@@ -87,12 +143,13 @@ class UserSettings(BaseModel):
     cam_only: bool = False
     cam_filter_mode: CamFilterMode = "all"
     consensus_granularity: ConsensusGranularity = "host"
-    ui_language: UILanguage = "zh"
-    target_timezone: str = "Asia/Hong_Kong"
+    locale_initialized: bool = False
+    ui_language: UILanguage = Field(default_factory=detect_system_ui_language)
+    target_timezone: str = Field(default_factory=detect_system_timezone)
     whisper_model: str = "base"
     cookies_from_browser: str | None = None
     filter_platforms: list[str] = Field(default_factory=lambda: ["youtube", "kick", "twitch", "custom"])
-    filter_languages: list[str] = Field(default_factory=lambda: ["en", "zh"])
+    filter_languages: list[str] = Field(default_factory=list)
     filter_firms: list[str] = Field(default_factory=list)
     filter_instruments: list[str] = Field(default_factory=list)
     filter_lights: list[str] = Field(default_factory=list)
@@ -106,7 +163,7 @@ class UserSettings(BaseModel):
             ZoneInfo(v)
             return v
         except Exception:
-            return "Asia/Hong_Kong"
+            return detect_system_timezone()
 
     @field_validator("whisper_model")
     @classmethod
@@ -329,6 +386,11 @@ class CustomChannelCreate(BaseModel):
     language: str = "en"
     prop_firms: list[str] = Field(default_factory=list)
     default_instruments: list[str] = Field(default_factory=lambda: ["NQ"])
+
+    @field_validator("language")
+    @classmethod
+    def _validate_language(cls, v: str) -> str:
+        return normalize_channel_language(v)
 
     @field_validator("url")
     @classmethod
