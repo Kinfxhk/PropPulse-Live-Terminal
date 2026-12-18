@@ -2479,7 +2479,7 @@ async def lifespan(_app: FastAPI):
     state.store.close()
 
 
-app = FastAPI(title="PropPulse Live Terminal", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="PropPulse Live Terminal", version="3.5.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_cors_origins(),
