@@ -1152,6 +1152,61 @@ const TraderTileInner: React.FC<Props> = ({
             <Headphones className="h-3.5 w-3.5" />
           </button>
 
+          {isLive && (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  const nextVal = e.altKey || e.shiftKey ? null : !(tile.asr_active ?? true);
+                  api
+                    .setSlotModules(tile.channel_id, { asr_enabled: nextVal })
+                    .catch((err) => onNotifyError?.(err?.message || bi(lang, "切換語音失敗", "Toggle ASR failed")));
+                }}
+                aria-pressed={tile.asr_active ?? true}
+                className="rounded border px-1 py-0.5 text-[9.5px] font-semibold leading-none transition-colors"
+                style={{
+                  borderColor: (tile.asr_active ?? true) ? "var(--up)" : "var(--line)",
+                  color: (tile.asr_active ?? true) ? "var(--up)" : "var(--muted)",
+                  background: (tile.asr_active ?? true) ? "var(--up-bg)" : "transparent",
+                  opacity: (tile.asr_active ?? true) ? 1 : 0.55,
+                  textDecoration: (tile.asr_active ?? true) ? "none" : "line-through",
+                }}
+                title={bi(
+                  lang,
+                  `此台 Whisper 語音轉錄：${(tile.asr_active ?? true) ? "開啟中" : "已暫停"}${tile.asr_override !== null && tile.asr_override !== undefined ? "（單台覆寫）" : "（跟隨全局）"} · 點擊開關，Shift+點擊恢復全局`,
+                  `Tile Whisper ASR: ${(tile.asr_active ?? true) ? "ON" : "PAUSED"}${tile.asr_override !== null && tile.asr_override !== undefined ? " (override)" : " (global)"} · Click to toggle, Shift+click to follow global`
+                )}
+              >
+                ASR
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  const nextVal = e.altKey || e.shiftKey ? null : !(tile.ocr_active ?? true);
+                  api
+                    .setSlotModules(tile.channel_id, { ocr_enabled: nextVal })
+                    .catch((err) => onNotifyError?.(err?.message || bi(lang, "切換 OCR 失敗", "Toggle OCR failed")));
+                }}
+                aria-pressed={tile.ocr_active ?? true}
+                className="rounded border px-1 py-0.5 text-[9.5px] font-semibold leading-none transition-colors"
+                style={{
+                  borderColor: (tile.ocr_active ?? true) ? "var(--accent)" : "var(--line)",
+                  color: (tile.ocr_active ?? true) ? "var(--accent)" : "var(--muted)",
+                  background: (tile.ocr_active ?? true) ? "var(--accent-bg)" : "transparent",
+                  opacity: (tile.ocr_active ?? true) ? 1 : 0.55,
+                  textDecoration: (tile.ocr_active ?? true) ? "none" : "line-through",
+                }}
+                title={bi(
+                  lang,
+                  `此台畫面倉位/PnL OCR：${(tile.ocr_active ?? true) ? "開啟中" : "已暫停"}${tile.ocr_override !== null && tile.ocr_override !== undefined ? "（單台覆寫）" : "（跟隨全局）"} · 點擊開關，Shift+點擊恢復全局`,
+                  `Tile Screen OCR: ${(tile.ocr_active ?? true) ? "ON" : "PAUSED"}${tile.ocr_override !== null && tile.ocr_override !== undefined ? " (override)" : " (global)"} · Click to toggle, Shift+click to follow global`
+                )}
+              >
+                OCR
+              </button>
+            </>
+          )}
+
           <button
             type="button"
             onClick={() => api.toggleTileOverlay(tile.channel_id, !tile.overlay_enabled).catch((e) => onNotifyError?.(e.message))}

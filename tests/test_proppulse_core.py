@@ -1392,6 +1392,87 @@ class TestPropPulseCore(unittest.TestCase):
         self.assertEqual(lvl_e, 0)
         self.assertEqual(dist_e, set())
 
+    def test_v35_asr_ocr_module_controls_persistence_and_poll_dxy_ocr_guards(self):
+        import tempfile
+        from pathlib import Path
+        import numpy as np
+        from backend.models_schema import UserSettings
+        from backend.orchestrator import compute_effective_module_state
+        from backend.screen_ocr import CrossPlatformScreenOCR, parse_multi_host_banner
+        from backend.storage import LocalStore
+
+        # 1. Global + Scope + Per-Channel override decision matrix for Whisper ASR & Screen OCR
+        s_all = UserSettings(enable_asr=True, enable_ocr=True, asr_scope="all", ocr_scope="hero_medium")
+        self.assertTrue(compute_effective_module_state(s_all, "compact", None, "asr"))
+        self.assertFalse(compute_effective_module_state(s_all, "compact", False, "asr"))
+        self.assertTrue(compute_effective_module_state(s_all, "hero", None, "ocr"))
+        self.assertTrue(compute_effective_module_state(s_all, "medium", None, "ocr"))
+        self.assertFalse(compute_effective_module_state(s_all, "compact", None, "ocr"))
+        # Per-channel opt-in on compact overrides hero_medium / off scope!
+        self.assertTrue(compute_effective_module_state(s_all, "compact", True, "ocr"))
+
+        s_off_scope = UserSettings(enable_asr=True, asr_scope="off")
+        self.assertFalse(compute_effective_module_state(s_off_scope, "hero", None, "asr"))
+        self.assertTrue(compute_effective_module_state(s_off_scope, "hero", True, "asr"))
+
+        # Master OFF pauses all channels even with per-channel opt-in
+        s_master_off = UserSettings(enable_asr=False, enable_ocr=False)
+        self.assertFalse(compute_effective_module_state(s_master_off, "hero", True, "asr"))
+        self.assertFalse(compute_effective_module_state(s_master_off, "hero", True, "ocr"))
+
+        # 2. SQLite channel_overrides persistence for asr_enabled & ocr_enabled
+        with tempfile.TemporaryDirectory(prefix="pp_mod_test_") as td:
+            st = LocalStore(db_path=Path(td) / "test.db", settings_path=Path(td) / "settings.json")
+            try:
+                ov1 = st.upsert_channel_override("ch_demo", asr_enabled=False, ocr_enabled=True)
+                self.assertIs(ov1["asr_enabled"], False)
+                self.assertIs(ov1["ocr_enabled"], True)
+                loaded = st.get_channel_overrides()["ch_demo"]
+                self.assertIs(loaded["asr_enabled"], False)
+                self.assertIs(loaded["ocr_enabled"], True)
+                ov2 = st.upsert_channel_override("ch_demo", clear_asr_override=True)
+                self.assertIsNone(ov2["asr_enabled"])
+                self.assertIs(ov2["ocr_enabled"], True)
+            finally:
+                st.close()
+
+        # 3. OCR noise guards: Tradeify "POLL LONG 44% SHORT 29% FLAT 27%" & "BUY 106.6 DXY" MUST NOT create fake hosts/trades!
+        ocr = CrossPlatformScreenOCR()
+        poll_boxes = [
+            {"text": "POLL", "cx": 0.62, "cy": 0.45, "conf": 0.95, "bg_color": "neutral"},
+            {"text": "LONG 44%", "cx": 0.70, "cy": 0.45, "conf": 0.95, "bg_color": "green"},
+            {"text": "SHORT 29%", "cx": 0.82, "cy": 0.45, "conf": 0.95, "bg_color": "red"},
+            {"text": "FLAT 27%", "cx": 0.92, "cy": 0.45, "conf": 0.95, "bg_color": "neutral"},
+        ]
+        self.assertEqual(parse_multi_host_banner("Asia Session POLL LONG 44% SHORT 29% FLAT 27%", top_boxes=poll_boxes), [])
+        parsed_poll = ocr.parse_text_fields(
+            t_dom="",
+            t_top="Asia Session POLL LONG 44% SHORT 29% FLAT 27%",
+            t_bottom="",
+            top_boxes=poll_boxes,
+        )
+        self.assertEqual(parsed_poll["multi_host_positions"], [])
+        self.assertNotEqual(parsed_poll["screen_direction"], "LONG")
+
+        parsed_dxy = ocr.parse_text_fields(t_dom="BUY 106.6 DXY", t_top="", t_bottom="")
+        self.assertIsNone(parsed_dxy["screen_direction"])
+        self.assertIsNone(parsed_dxy["screen_position"])
+
+        # Legitimate trading positions still parse cleanly!
+        parsed_ok = ocr.parse_text_fields(t_dom="LONG 2 NQ", t_top="Alice Short 4 /ES 6986", t_bottom="")
+        self.assertEqual(parsed_ok["screen_direction"], "LONG")
+        self.assertEqual(parsed_ok["screen_position"], "+2")
+        self.assertEqual(len(parsed_ok["multi_host_positions"]), 1)
+        self.assertEqual(parsed_ok["multi_host_positions"][0]["name"], "Alice")
+
+        # 4. Bounded OCR concurrency gate rejects excess load cleanly without stacking threads
+        ocr._pending_ocr = ocr.MAX_PENDING_OCR
+        try:
+            busy_res = ocr.inspect_screen(np.zeros((180, 320, 3), dtype=np.uint8), channel_id="ch_busy")
+            self.assertEqual(busy_res.get("skipped"), "ocr_busy")
+        finally:
+            ocr._pending_ocr = 0
+
 
 if __name__ == "__main__":
     unittest.main()

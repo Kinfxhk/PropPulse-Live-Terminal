@@ -52,6 +52,8 @@ class ManagedSlot:
     cookies_from_browser: str | None = None
     webcam_roi: list[float] | None = None
     dom_roi: list[float] | None = None
+    enable_asr: bool = True
+    enable_ocr: bool = True
     proc: asyncio.subprocess.Process | None = None
     reader_task: asyncio.Task | None = None
     stderr_task: asyncio.Task | None = None
@@ -253,16 +255,24 @@ class StreamSupervisor:
         cookies_from_browser: str | None = None,
         webcam_roi: list[float] | None = None,
         dom_roi: list[float] | None = None,
+        enable_asr: bool = True,
+        enable_ocr: bool = True,
         force_restart: bool = False,
     ) -> bool:
         async with self._lock:
             existing = self.slots.get(channel_id)
             if existing and existing.proc and existing.proc.returncode is None and not force_restart:
                 if existing.stream_url == stream_url:
-                    if existing.size_tier != size_tier:
-                        existing.size_tier = size_tier
+                    tier_changed = existing.size_tier != size_tier
+                    mod_changed = (existing.enable_asr != bool(enable_asr)) or (existing.enable_ocr != bool(enable_ocr))
+                    existing.size_tier = size_tier
+                    existing.enable_asr = bool(enable_asr)
+                    existing.enable_ocr = bool(enable_ocr)
+                    if tier_changed:
                         fps = self._compute_target_cv_fps(size_tier, self.global_shed_level)
-                        asyncio.create_task(self.send_command(channel_id, {"cmd": "SET_CV_FPS", "cv_fps": fps, "degraded_level": self.global_shed_level}))
+                        asyncio.create_task(self.send_command(channel_id, {"cmd": "SET_CV_FPS", "cv_fps": fps, "degraded_level": self.global_shed_level, "size_tier": size_tier}))
+                    if mod_changed or tier_changed:
+                        asyncio.create_task(self.send_command(channel_id, {"cmd": "SET_MODULES", "enable_asr": existing.enable_asr, "enable_ocr": existing.enable_ocr, "size_tier": size_tier}))
                     return True
             if existing:
                 await self._terminate_slot_locked(existing)
@@ -282,6 +292,8 @@ class StreamSupervisor:
                 cookies_from_browser=cookies_from_browser,
                 webcam_roi=webcam_roi,
                 dom_roi=dom_roi,
+                enable_asr=bool(enable_asr),
+                enable_ocr=bool(enable_ocr),
             )
             self.slots[channel_id] = slot
             return await self._spawn_locked(slot)
@@ -323,6 +335,18 @@ class StreamSupervisor:
     async def set_cam_kind(self, channel_id: str, cam_kind: str | None) -> bool:
         return await self.send_command(channel_id, {"cmd": "SET_CAM_KIND", "cam_kind": cam_kind or "auto"})
 
+    async def set_slot_modules(self, channel_id: str, *, enable_asr: bool, enable_ocr: bool, size_tier: str | None = None) -> bool:
+        slot = self.slots.get(channel_id)
+        if slot:
+            slot.enable_asr = bool(enable_asr)
+            slot.enable_ocr = bool(enable_ocr)
+            if size_tier:
+                slot.size_tier = size_tier
+        payload: dict[str, Any] = {"cmd": "SET_MODULES", "enable_asr": bool(enable_asr), "enable_ocr": bool(enable_ocr)}
+        if size_tier:
+            payload["size_tier"] = size_tier
+        return await self.send_command(channel_id, payload)
+
     async def broadcast_analysis_mode(self, mode: str) -> None:
         for cid, slot in list(self.slots.items()):
             eff_mode = "watch_only" if self.global_shed_level >= 3 else mode
@@ -347,6 +371,8 @@ class StreamSupervisor:
             cookies_from_browser=slot.cookies_from_browser,
             webcam_roi=slot.webcam_roi,
             dom_roi=slot.dom_roi,
+            enable_asr=slot.enable_asr,
+            enable_ocr=slot.enable_ocr,
             force_restart=True,
         )
 
@@ -380,6 +406,8 @@ class StreamSupervisor:
             "cookies_from_browser": slot.cookies_from_browser,
             "webcam_roi": slot.webcam_roi,
             "dom_roi": slot.dom_roi,
+            "enable_asr": slot.enable_asr,
+            "enable_ocr": slot.enable_ocr,
             "cv_fps": self._compute_target_cv_fps(slot.size_tier, self.global_shed_level),
             "analysis_mode": eff_mode,
             "orchestrator_url": f"http://127.0.0.1:{self.orchestrator_port}",

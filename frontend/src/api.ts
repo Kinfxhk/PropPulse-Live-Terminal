@@ -45,6 +45,15 @@ export const api = {
   muteAll: () => req<any>("/api/slots/mute_all", { method: "POST" }),
   toggleTileOverlay: (cid: string, enabled: boolean) =>
     req<any>(`/api/slots/${enc(cid)}/overlay?enabled=${enabled}`, { method: "POST" }),
+  setSlotModules: (cid: string, payload: { asr_enabled?: boolean | null; ocr_enabled?: boolean | null }) =>
+    req<{ channel_id: string; asr_override: boolean | null; ocr_override: boolean | null; asr_active: boolean; ocr_active: boolean }>(
+      `/api/slots/${enc(cid)}/modules`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    ),
   resyncSlot: (cid: string) => req<any>(`/api/slots/${enc(cid)}/resync`, { method: "POST" }),
   syncAllLatency: () => req<any>("/api/latency/sync_all", { method: "POST" }),
   restartSlot: (cid: string) => req<any>(`/api/slots/${enc(cid)}/restart`, { method: "POST" }),

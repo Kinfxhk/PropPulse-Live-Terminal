@@ -555,6 +555,64 @@ export const SettingsDrawer: React.FC<Props> = ({
                 </div>
               </div>
 
+              <div
+                className="space-y-2 rounded-md border p-2.5"
+                style={{ background: "var(--bg)", borderColor: "var(--line)" }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-semibold" style={{ color: "var(--ink)" }}>
+                    {bi(lang, "Whisper 語音 & OCR 模組控制（即時省 CPU）", "Whisper ASR & Screen OCR Controls (CPU Saver)")}
+                  </div>
+                  <span className="text-[10.5px]" style={{ color: "var(--muted)" }}>
+                    {bi(lang, "每台直播格亦可單獨開關", "Per-tile overrides supported")}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="space-y-1.5">
+                    <label className="flex items-center gap-2 font-medium" style={{ color: "var(--ink)" }}>
+                      <input
+                        type="checkbox"
+                        checked={settings.enable_asr ?? true}
+                        onChange={(e) => onUpdateSettings({ enable_asr: e.target.checked })}
+                      />
+                      <span>{bi(lang, "啟用 Whisper 語音轉錄", "Enable Whisper ASR")}</span>
+                    </label>
+                    <select
+                      value={settings.asr_scope ?? "all"}
+                      disabled={settings.enable_asr === false}
+                      onChange={(e) => onUpdateSettings({ asr_scope: e.target.value as UserSettings["asr_scope"] })}
+                      className="pp-input w-full px-2 py-1 disabled:opacity-50"
+                    >
+                      <option value="all">{bi(lang, "範圍：全部開播台", "Scope: All Live Tiles")}</option>
+                      <option value="hero_medium">{bi(lang, "範圍：僅主格＋中格（推薦省 CPU）", "Scope: Hero + Medium Only")}</option>
+                      <option value="hero_only">{bi(lang, "範圍：僅主格 Hero", "Scope: Hero Only")}</option>
+                      <option value="off">{bi(lang, "預設暫停（僅單台手動開啟）", "Default Off (Per-Tile Opt-In)")}</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="flex items-center gap-2 font-medium" style={{ color: "var(--ink)" }}>
+                      <input
+                        type="checkbox"
+                        checked={settings.enable_ocr ?? true}
+                        onChange={(e) => onUpdateSettings({ enable_ocr: e.target.checked })}
+                      />
+                      <span>{bi(lang, "啟用畫面倉位／PnL OCR", "Enable Screen OCR")}</span>
+                    </label>
+                    <select
+                      value={settings.ocr_scope ?? "all"}
+                      disabled={settings.enable_ocr === false}
+                      onChange={(e) => onUpdateSettings({ ocr_scope: e.target.value as UserSettings["ocr_scope"] })}
+                      className="pp-input w-full px-2 py-1 disabled:opacity-50"
+                    >
+                      <option value="all">{bi(lang, "範圍：全部開播台（分級節流）", "Scope: All Live Tiles (Tiered)")}</option>
+                      <option value="hero_medium">{bi(lang, "範圍：僅主格＋中格（推薦省 CPU）", "Scope: Hero + Medium Only")}</option>
+                      <option value="hero_only">{bi(lang, "範圍：僅主格 Hero", "Scope: Hero Only")}</option>
+                      <option value="off">{bi(lang, "預設暫停（僅單台手動開啟）", "Default Off (Per-Tile Opt-In)")}</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
               <div className="space-y-1">
                 <label className="font-semibold" style={{ color: "var(--ink)" }}>
                   {bi(lang, "顯示時區（排程與時間軸對齊）", "Display Timezone (Schedule & Timeline Alignment)")}
@@ -631,8 +689,8 @@ export const SettingsDrawer: React.FC<Props> = ({
                   <span>
                     {bi(
                       lang,
-                      "自動 1.25× 無痛追趕緩衝落後（超過 4.5s 自動瞬間跳到最新影格）",
-                      "Auto 1.25× smooth buffer catch-up (snaps directly to live edge above 4.5s)"
+                      "自動 1.06× 溫和追趕緩衝落後（延遲 >2.5s 輕微提速，>8.5s 跳至最新 -1.2s 緩衝邊緣）",
+                      "Auto 1.06× gentle buffer catch-up (>2.5s soft ramp; jumps to -1.2s cushion only above 8.5s)"
                     )}
                   </span>
                 </label>
@@ -1479,7 +1537,57 @@ export const SettingsDrawer: React.FC<Props> = ({
                             : bi(lang, "離線", "Offline")}
                         </div>
                       </div>
-                      <div className="flex shrink-0 items-center gap-0.5">
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            const nextVal = e.altKey || e.shiftKey ? null : !(ch.asr_active ?? true);
+                            api
+                              .setSlotModules(ch.channel_id, { asr_enabled: nextVal })
+                              .catch((err) => onNotifyError?.(err?.message || bi(lang, "切換語音失敗", "Toggle ASR failed")));
+                          }}
+                          aria-pressed={ch.asr_active ?? true}
+                          className="rounded border px-1.5 py-0.5 text-[10px] font-semibold transition-colors"
+                          style={{
+                            borderColor: (ch.asr_active ?? true) ? "var(--up)" : "var(--line)",
+                            color: (ch.asr_active ?? true) ? "var(--up)" : "var(--muted)",
+                            background: (ch.asr_active ?? true) ? "var(--up-bg)" : "transparent",
+                            opacity: (ch.asr_active ?? true) ? 1 : 0.6,
+                            textDecoration: (ch.asr_active ?? true) ? "none" : "line-through",
+                          }}
+                          title={bi(
+                            lang,
+                            `Whisper 語音轉錄：${(ch.asr_active ?? true) ? "運行中" : "已暫停"}${ch.asr_override !== null && ch.asr_override !== undefined ? "（單台覆寫）" : "（跟隨全局）"} · 點擊切換，Shift+點擊恢復全局`,
+                            `Whisper ASR: ${(ch.asr_active ?? true) ? "ON" : "PAUSED"}${ch.asr_override !== null && ch.asr_override !== undefined ? " (override)" : " (global)"} · Click to toggle, Shift+click to reset`
+                          )}
+                        >
+                          ASR{ch.asr_override !== null && ch.asr_override !== undefined ? "·" : ""}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            const nextVal = e.altKey || e.shiftKey ? null : !(ch.ocr_active ?? true);
+                            api
+                              .setSlotModules(ch.channel_id, { ocr_enabled: nextVal })
+                              .catch((err) => onNotifyError?.(err?.message || bi(lang, "切換 OCR 失敗", "Toggle OCR failed")));
+                          }}
+                          aria-pressed={ch.ocr_active ?? true}
+                          className="rounded border px-1.5 py-0.5 text-[10px] font-semibold transition-colors"
+                          style={{
+                            borderColor: (ch.ocr_active ?? true) ? "var(--accent)" : "var(--line)",
+                            color: (ch.ocr_active ?? true) ? "var(--accent)" : "var(--muted)",
+                            background: (ch.ocr_active ?? true) ? "var(--accent-bg)" : "transparent",
+                            opacity: (ch.ocr_active ?? true) ? 1 : 0.6,
+                            textDecoration: (ch.ocr_active ?? true) ? "none" : "line-through",
+                          }}
+                          title={bi(
+                            lang,
+                            `畫面 OCR：${(ch.ocr_active ?? true) ? "運行中" : "已暫停"}${ch.ocr_override !== null && ch.ocr_override !== undefined ? "（單台覆寫）" : "（跟隨全局）"} · 點擊切換，Shift+點擊恢復全局`,
+                            `Screen OCR: ${(ch.ocr_active ?? true) ? "ON" : "PAUSED"}${ch.ocr_override !== null && ch.ocr_override !== undefined ? " (override)" : " (global)"} · Click to toggle, Shift+click to reset`
+                          )}
+                        >
+                          OCR{ch.ocr_override !== null && ch.ocr_override !== undefined ? "·" : ""}
+                        </button>
                         {isCustom && (
                           <button
                             type="button"

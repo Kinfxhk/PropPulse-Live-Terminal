@@ -186,6 +186,36 @@ def _validate_media_source_path(url_or_path: str) -> str:
     return s
 
 
+def compute_effective_module_state(
+    settings: UserSettings,
+    size_tier: str,
+    override_val: bool | None,
+    module: str,
+) -> bool:
+    """
+    Single source of truth for whether Whisper ASR or Screen OCR runs on a channel:
+    - `analysis_mode == 'watch_only'` pauses both modules globally.
+    - Master switch (`enable_asr` / `enable_ocr` == False) pauses that module globally.
+    - Otherwise per-channel override (`True`/`False`) wins; `None` follows global scope
+      (`all`, `hero_medium`, `hero_only`, `off`).
+    """
+    if settings.analysis_mode == "watch_only":
+        return False
+    master = settings.enable_asr if module == "asr" else settings.enable_ocr
+    if not master:
+        return False
+    if override_val is not None:
+        return bool(override_val)
+    scope = settings.asr_scope if module == "asr" else settings.ocr_scope
+    if scope == "off":
+        return False
+    if scope == "hero_only":
+        return size_tier == "hero"
+    if scope == "hero_medium":
+        return size_tier in ("hero", "medium")
+    return True
+
+
 class ChannelFMP4Buffer:
     """
     Parses incoming fragmented MP4 stream into:
@@ -414,6 +444,39 @@ class AppState:
         self._init_tiles_from_catalog()
         self._refresh_schedule()
 
+    def _apply_module_states(self, tile: TileState) -> tuple[bool, bool]:
+        ov = self._overrides_cache.get(tile.channel_id) or {}
+        tile.asr_override = ov.get("asr_enabled")
+        tile.ocr_override = ov.get("ocr_enabled")
+        tile.asr_active = compute_effective_module_state(self.settings, tile.size_tier, tile.asr_override, "asr")
+        tile.ocr_active = compute_effective_module_state(self.settings, tile.size_tier, tile.ocr_override, "ocr")
+        return (tile.asr_active, tile.ocr_active)
+
+    def is_module_active(self, channel_id: str | None, module: str) -> bool:
+        if self.settings.analysis_mode == "watch_only":
+            return False
+        master = self.settings.enable_asr if module == "asr" else self.settings.enable_ocr
+        if not master:
+            return False
+        if not channel_id or channel_id not in self.tiles:
+            scope = self.settings.asr_scope if module == "asr" else self.settings.ocr_scope
+            return scope != "off"
+        tile = self.tiles[channel_id]
+        asr_on, ocr_on = self._apply_module_states(tile)
+        return asr_on if module == "asr" else ocr_on
+
+    async def broadcast_module_states(self) -> None:
+        visible = self.get_visible_tiles()
+        for tile in visible:
+            asr_on, ocr_on = self._apply_module_states(tile)
+            if tile.channel_id in self.supervisor.slots:
+                await self.supervisor.set_slot_modules(
+                    tile.channel_id,
+                    enable_asr=asr_on,
+                    enable_ocr=ocr_on,
+                    size_tier=tile.size_tier,
+                )
+
     def _upsert_override(self, channel_id: str, **kwargs: Any) -> dict[str, Any]:
         ov = self.store.upsert_channel_override(channel_id, **kwargs)
         self._overrides_cache[channel_id] = ov
@@ -561,6 +624,7 @@ class AppState:
                 tile.size_tier = "hero"
             else:
                 tile.size_tier = "compact"
+            self._apply_module_states(tile)
         return selected
 
     def _get_worker_target_tiles(self) -> list[TileState]:
@@ -778,10 +842,11 @@ class AppState:
             cid = t.channel_id
             slot = self.supervisor.slots.get(cid)
             url = t.active_stream_url or ""
+            asr_on, ocr_on = self._apply_module_states(t)
             if slot and slot.proc and slot.proc.returncode is None:
                 if slot.stream_url == url:
-                    # Dynamically update Bento size tier CV FPS without restarting worker!
-                    if slot.size_tier != t.size_tier:
+                    # Dynamically update Bento size tier CV FPS & ASR/OCR module states without restarting worker!
+                    if slot.size_tier != t.size_tier or slot.enable_asr != asr_on or slot.enable_ocr != ocr_on:
                         await self.supervisor.start_slot(
                             channel_id=cid,
                             stream_url=url,
@@ -790,6 +855,8 @@ class AppState:
                             language=t.language,
                             is_replay_test=t.is_replay_test,
                             cookies_from_browser=self.settings.cookies_from_browser,
+                            enable_asr=asr_on,
+                            enable_ocr=ocr_on,
                         )
                     continue
                 # Stream URL changed (e.g. mirror failover) -> cleanly reset buffer and restart!
@@ -809,6 +876,8 @@ class AppState:
                 cookies_from_browser=self.settings.cookies_from_browser,
                 webcam_roi=ov.get("webcam_roi"),
                 dom_roi=ov.get("dom_roi"),
+                enable_asr=asr_on,
+                enable_ocr=ocr_on,
                 force_restart=bool(slot and slot.stream_url != url),
             )
             await asyncio.sleep(0.35)
@@ -2043,6 +2112,8 @@ class AppState:
 
     def build_state_payload(self) -> dict[str, Any]:
         visible = self.get_visible_tiles()
+        for t in self.tiles.values():
+            self._apply_module_states(t)
         consensus = self.fusion.compute_top_consensus(visible, self.settings, include_non_live=self.demo_active)
         return {
             "type": "state_snapshot",
@@ -2073,6 +2144,10 @@ class AppState:
                     "schedule_next_local": t.schedule_next_local,
                     "schedule_next_et": t.schedule_next_et,
                     "pinned": t.pinned,
+                    "asr_override": t.asr_override,
+                    "ocr_override": t.ocr_override,
+                    "asr_active": t.asr_active,
+                    "ocr_active": t.ocr_active,
                     "status_light": t.status_light,
                     "active_platform": t.active_platform,
                     "platforms": t.platforms,
@@ -2467,6 +2542,12 @@ async def api_update_settings(new_settings: UserSettings):
     old_model = state.settings.whisper_model
     old_mode = state.settings.analysis_mode
     old_tz = state.settings.target_timezone
+    old_mods = (
+        state.settings.enable_asr,
+        state.settings.enable_ocr,
+        state.settings.asr_scope,
+        state.settings.ocr_scope,
+    )
     # Preserve stored secret API key if frontend sends back masked placeholder (`sk-••••1234`)
     if is_masked_api_key(new_settings.ai.api_key):
         if new_settings.ai.provider == state.settings.ai.provider:
@@ -2478,6 +2559,14 @@ async def api_update_settings(new_settings: UserSettings):
         state.asr.set_model(new_settings.whisper_model)
     if new_settings.analysis_mode != old_mode:
         await state.supervisor.broadcast_analysis_mode(new_settings.analysis_mode)
+    new_mods = (
+        new_settings.enable_asr,
+        new_settings.enable_ocr,
+        new_settings.asr_scope,
+        new_settings.ocr_scope,
+    )
+    if new_mods != old_mods or new_settings.analysis_mode != old_mode:
+        await state.broadcast_module_states()
     if new_settings.target_timezone != old_tz:
         state._refresh_schedule()
     state.sync_ai_warmup_state(auto_start=True)
@@ -2623,6 +2712,42 @@ async def api_toggle_tile_overlay(channel_id: str, enabled: bool = Query(...)):
     state.tiles[channel_id].overlay_enabled = enabled
     await state.broadcast_state()
     return {"channel_id": channel_id, "overlay_enabled": enabled}
+
+
+@app.post("/api/slots/{channel_id}/modules")
+async def api_set_slot_modules(channel_id: str, request: Request):
+    """Per-channel Whisper ASR & Screen OCR override (`true` = force ON, `false` = pause, `null` = follow global)."""
+    if channel_id not in state.tiles:
+        raise HTTPException(404, "Channel not found")
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid module toggle payload")
+    kwargs: dict[str, Any] = {}
+    if "asr_enabled" in body:
+        if body["asr_enabled"] is None:
+            kwargs["clear_asr_override"] = True
+        else:
+            kwargs["asr_enabled"] = bool(body["asr_enabled"])
+    if "ocr_enabled" in body:
+        if body["ocr_enabled"] is None:
+            kwargs["clear_ocr_override"] = True
+        else:
+            kwargs["ocr_enabled"] = bool(body["ocr_enabled"])
+    if kwargs:
+        state._upsert_override(channel_id, **kwargs)
+    tile = state.tiles[channel_id]
+    asr_on, ocr_on = state._apply_module_states(tile)
+    if not ocr_on:
+        state._latest_ocr.pop(channel_id, None)
+    await state.supervisor.set_slot_modules(channel_id, enable_asr=asr_on, enable_ocr=ocr_on, size_tier=tile.size_tier)
+    await state.broadcast_state()
+    return {
+        "channel_id": channel_id,
+        "asr_override": tile.asr_override,
+        "ocr_override": tile.ocr_override,
+        "asr_active": asr_on,
+        "ocr_active": ocr_on,
+    }
 
 
 @app.post("/api/slots/{channel_id}/resync")
@@ -3078,6 +3203,10 @@ async def api_restore_full_backup(request: Request):
                 enabled=ov.get("enabled"),
                 webcam_roi=ov.get("webcam_roi"),
                 dom_roi=ov.get("dom_roi"),
+                asr_enabled=ov.get("asr_enabled"),
+                ocr_enabled=ov.get("ocr_enabled"),
+                clear_asr_override=("asr_enabled" in ov and ov.get("asr_enabled") is None),
+                clear_ocr_override=("ocr_enabled" in ov and ov.get("ocr_enabled") is None),
             )
             restored_overrides += 1
 
@@ -3344,6 +3473,8 @@ async def internal_ocr_inspect(
 ):
     """Shared single-instance cross-platform Screen OCR with 6-platform parsers & 2-of-3 debounce."""
     _require_internal(request)
+    if not state.is_module_active(channel_id, "ocr"):
+        return {"skipped": "ocr_paused"}
     import cv2
     import numpy as np
 
@@ -3376,6 +3507,8 @@ async def internal_asr_chunk(
     _require_internal(request)
     if channel_id not in state.tiles:
         raise HTTPException(404, "Unknown channel")
+    if not state.is_module_active(channel_id, "asr"):
+        return {"text": "", "language": language, "confidence": 0.0, "ms": 0, "skipped": "asr_paused"}
     pcm = await _read_bounded_body(request, MAX_ASR_BYTES)
     eff_dur = duration_s if duration_s > 0.1 else round(len(pcm) / (16000.0 * 2.0), 2)
     vp_vec: np.ndarray | None = None

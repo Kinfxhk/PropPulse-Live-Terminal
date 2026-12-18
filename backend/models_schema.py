@@ -23,6 +23,7 @@ AccountType = Literal["live", "funded", "eval", "sim", "replay", "unknown"]
 LayoutMode = Literal["bento", "grid", "focus"]
 ConsensusMode = Literal["equal", "smart"]
 AnalysisMode = Literal["full", "audio_ocr", "watch_only"]
+ModuleScope = Literal["all", "hero_medium", "hero_only", "off"]
 CamKind = Literal["human_real", "avatar_2d_vtuber", "static_logo", "no_cam", "unknown"]
 CamFilterMode = Literal["all", "human_only", "cam_or_vtuber"]
 ConsensusGranularity = Literal["channel", "host"]
@@ -71,6 +72,10 @@ class UserSettings(BaseModel):
     consensus_mode: ConsensusMode = "equal"
     merge_micro_contracts: bool = True  # NQ+MNQ -> NQ
     analysis_mode: AnalysisMode = "full"
+    enable_asr: bool = True
+    enable_ocr: bool = True
+    asr_scope: ModuleScope = "all"
+    ocr_scope: ModuleScope = "all"
     global_overlay_enabled: bool = False  # Clean unobstructed chart video by default; 1-click toggle in header!
     three_d_hud_enabled: bool = False
     latency_warn_s: float = Field(default=4.0, ge=1.0, le=30.0)
@@ -293,6 +298,10 @@ class TileState(BaseModel):
     conflicts: list[ConflictDetail] = Field(default_factory=list)
 
     # Multimodal intelligence
+    asr_override: bool | None = None  # None = follow global policy; True = force ON; False = force OFF
+    ocr_override: bool | None = None
+    asr_active: bool = True
+    ocr_active: bool = True
     cam_kind: CamKind = "unknown"
     cam_kind_override: CamKind | None = None
     sub_hosts: list[SubHostState] = Field(default_factory=list)

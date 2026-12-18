@@ -79,7 +79,7 @@ TICKER_PATTERN = _build_ticker_pattern()
 # and bare action buttons (`FLATTEN`) while supporting TopstepX, NinjaTrader, Tradovate, MT4/5!
 POS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("side_qty_sym", re.compile(
-        r"\b(LONG|SHORT|BUY|SELL)\s+(\d{1,4}(?:\.\d{1,2})?)\s*(?:LOTS?\s+)?/?([A-Z0-9]{2,8}(?:/[A-Z]{3})?)\b",
+        r"\b(LONG|SHORT|BUY|SELL)\s+(\d{1,4}(?:\.\d{1,2})?)(?!\s*%)\s*(?:LOTS?\s+)?/?([A-Z0-9]{2,8}(?:/[A-Z]{3})?)\b",
         re.IGNORECASE,
     )),
     ("signed_sym", re.compile(
@@ -228,12 +228,16 @@ _BANNER_SKIP_WORDS = {
     "Session", "Market", "Call", "Order", "Morning", "Highlights", "MorningHighlights",
     "Afternoon", "Closing", "Bell", "Midday", "Topstep", "TopstepTV", "Tradeify",
     "Short", "Long", "Buy", "Sell", "Flat", "Position", "AvgEntry", "Entry",
+    "Poll", "Vote", "Voting", "Giveaway", "Bonus", "Round", "Asia", "London",
+    "Chat", "Screen", "Sponsor", "Promo", "Code", "Alert", "News", "Status",
+    "Timer", "Clock", "Countdown", "Breaking", "Update", "Ticker", "Symbol",
 }
+_BANNER_SKIP_WORDS_LC = {w.lower() for w in _BANNER_SKIP_WORDS}
 
 RE_MULTI_HOST_BANNER = re.compile(
     r"\b([A-Z][a-z]{2,14})\s+(?:"
-    r"(Short|Long)\s*(?:(\d{1,3})\s+)?/?([A-Z0-9]{2,6})(?:\s*([0-9][0-9,\.]{2,9}))?"
-    r"|(No\s+Position|Flat)"
+    r"(Short|Long)\s*(?:(\d{1,3})(?!\s*%)\s+)?/?([A-Z][A-Z0-9]{1,5})(?:\s*([0-9][0-9,\.]{2,9}))?"
+    r"|(No\s+Position|Flat)(?!\s+\d{1,3}\s*%)"
     r"|(?:P[&/]L\s*[:=]?\s*([+-]?\s*[S$€£]?\s*[+-]?\s*\d[\d,\.]*))"
     r")\b",
     re.IGNORECASE,
@@ -241,11 +245,11 @@ RE_MULTI_HOST_BANNER = re.compile(
 
 # Standalone status line inside a spatially clustered host column (e.g. `Short/MNO27,506`, `P&L:S5.456`, `No Position`)
 RE_COL_POS_STATUS = re.compile(
-    r"\b(Short|Long)\s*(?:(\d{1,3})\s+)?/\s*([A-Z0-9]{2,6})\s*([0-9][0-9,\.]{1,9})?",
+    r"\b(Short|Long)\s*(?:(\d{1,3})(?!\s*%)\s+)?/\s*([A-Z][A-Z0-9]{1,5})\s*([0-9][0-9,\.]{1,9})?",
     re.IGNORECASE,
 )
 RE_COL_POS_NO_SLASH = re.compile(
-    r"\b(Short|Long)\s+(\d{1,3})\s+([A-Z0-9]{2,6})(?:\s+([0-9][0-9,\.]{1,9}))?\b",
+    r"\b(Short|Long)\s+(\d{1,3})(?!\s*%)\s+([A-Z][A-Z0-9]{1,5})(?:\s+([0-9][0-9,\.]{1,9}))?\b",
     re.IGNORECASE,
 )
 RE_COL_PNL_STATUS = re.compile(
@@ -315,7 +319,7 @@ def parse_multi_host_banner_boxes(top_boxes: list[dict[str, Any]]) -> list[dict[
         cy = float(bx.get("cy", 0.5))
         if cy < 0.25:
             continue
-        if re.search(r"Avg\s*Entry|%\s*Long|%\s*Short|Up\s*Next|\d{1,2}:\d{2}:\d{2}", txt, re.IGNORECASE):
+        if re.search(r"Avg\s*Entry|%\s*Long|%\s*Short|(?:Long|Short|Flat)\s+\d{1,3}\s*%|Up\s*Next|\bPOLL\b|\d{1,2}:\d{2}:\d{2}", txt, re.IGNORECASE):
             continue
         filtered.append(bx)
     if not filtered:
@@ -349,7 +353,7 @@ def parse_multi_host_banner_boxes(top_boxes: list[dict[str, Any]]) -> list[dict[
         if not m_name:
             continue
         name = m_name.group(1)
-        if name in _BANNER_SKIP_WORDS or name.lower() in seen:
+        if name.lower() in _BANNER_SKIP_WORDS_LC or name.lower() in seen:
             continue
         rest = " ".join([first[m_name.end():].strip()] + texts[1:]).strip()
         if not rest:
@@ -424,7 +428,7 @@ def parse_multi_host_banner(t_top: str, top_boxes: list[dict[str, Any]] | None =
     seen: set[str] = set()
     for m in RE_MULTI_HOST_BANNER.finditer(t_top):
         name = m.group(1).strip()
-        if name in _BANNER_SKIP_WORDS or name.lower() in seen:
+        if name.lower() in _BANNER_SKIP_WORDS_LC or name.lower() in seen:
             continue
         seen.add(name.lower())
         if m.group(6):
@@ -571,18 +575,23 @@ class OCRTemporalDebouncer:
 
 
 class CrossPlatformScreenOCR:
+    MAX_PENDING_OCR = 3
+
     def __init__(self):
         self.backend = "opencv_heuristic"
         self._rapid = None
         self._tesseract = shutil.which("tesseract")
         self._ocr_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending_ocr = 0
+        self.skipped_busy_count = 0
         self.debouncer = OCRTemporalDebouncer()
 
         try:
             from rapidocr_onnxruntime import RapidOCR
             try:
                 self._rapid = RapidOCR(
-                    intra_op_num_threads=4,
+                    intra_op_num_threads=2,
                     inter_op_num_threads=1,
                     use_angle_cls=False,
                     det_limit_side_len=640,
@@ -788,10 +797,19 @@ class CrossPlatformScreenOCR:
                         side = pm.group(1).upper()
                         qty = pm.group(2)
                         sym = pm.group(3).upper()
+                        try:
+                            qty_f = float(qty)
+                        except Exception:
+                            continue
+                        # Reject poll percentages, 0-size, or index prices misread as decimal contract qty (e.g. `BUY 106.6 DXY`)
+                        if qty_f <= 0.0 or qty_f > 500.0 or ("." in qty and qty_f > 25.0):
+                            continue
+                        if not TICKER_PATTERN.fullmatch(sym):
+                            continue
                         is_long = side in ("LONG", "BUY")
                         screen_direction = "LONG" if is_long else "SHORT"
                         screen_position = f"+{qty}" if is_long else f"-{qty}"
-                        if not ticker and TICKER_PATTERN.fullmatch(sym):
+                        if not ticker:
                             ticker = sym
                         found_in_chunk = True
                         break
@@ -1045,6 +1063,23 @@ class CrossPlatformScreenOCR:
         channel_id: str | None = None,
     ) -> dict[str, Any]:
         """Extract chart ticker, position size, day/unrealized PnL, platform layout, and sim/replay watermarks."""
+        with self._pending_lock:
+            if self._pending_ocr >= self.MAX_PENDING_OCR:
+                self.skipped_busy_count += 1
+                return {"skipped": "ocr_busy"}
+            self._pending_ocr += 1
+        try:
+            return self._inspect_screen_impl(bgr, dom_roi=dom_roi, channel_id=channel_id)
+        finally:
+            with self._pending_lock:
+                self._pending_ocr = max(0, self._pending_ocr - 1)
+
+    def _inspect_screen_impl(
+        self,
+        bgr: np.ndarray,
+        dom_roi: list[float] | None = None,
+        channel_id: str | None = None,
+    ) -> dict[str, Any]:
         h, w = bgr.shape[:2]
         top_strip = bgr[0 : max(28, int(h * 0.14)), :]
         bottom_strip = bgr[max(0, int(h * 0.76)) : h, :]

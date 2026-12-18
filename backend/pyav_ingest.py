@@ -289,6 +289,7 @@ def run_pyav_single_ingest(
     on_audio_pcm: Callable[[bytes, int], None],
     on_engine_ready: Callable[[str], None],
     on_source_fps: Callable[[float], None] | None = None,
+    is_asr_enabled: Callable[[], bool] | None = None,
 ) -> tuple[bool, int, str]:
     """
     Attempt single-connection PyAV zero-reencode ingest.
@@ -511,7 +512,7 @@ def run_pyav_single_ingest(
                 continue
             if aitem is None:
                 break
-            if dec_a is None or resamp is None or is_ad_break() or get_analysis_mode() == "watch_only":
+            if dec_a is None or resamp is None or is_ad_break() or get_analysis_mode() == "watch_only" or (is_asr_enabled is not None and not is_asr_enabled()):
                 continue
             raw_a, a_pts_ms = aitem
             try:
@@ -673,7 +674,7 @@ def run_pyav_single_ingest(
 
                     raw_a_bytes = bytes(pkt)
                     # Non-blocking raw AAC tap for background decode + Silero VAD (P0 audio NEVER waits!)
-                    if not ad_paused and mode != "watch_only":
+                    if not ad_paused and mode != "watch_only" and (is_asr_enabled is None or is_asr_enabled()):
                         if a_dec_q.full():
                             try:
                                 a_dec_q.get_nowait()

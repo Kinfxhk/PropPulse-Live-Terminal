@@ -127,7 +127,8 @@ class SharedASRHub:
                 from faster_whisper import WhisperModel
                 device = self.cap.get("device", "cpu")
                 compute_type = self.cap.get("compute_type", "int8")
-                cpu_threads = max(2, min(6, (os.cpu_count() or 4) // 2))
+                # Keep Whisper CPU thread pool conservative (<=4) so 12-stream OCR + Video-First Hero never starve!
+                cpu_threads = max(2, min(4, (os.cpu_count() or 4) // 4))
                 attempts = [(device, compute_type)]
                 if device != "cpu":
                     attempts.append(("cpu", "int8"))

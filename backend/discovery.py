@@ -291,6 +291,51 @@ async def probe_youtube_live(client: httpx.AsyncClient, live_url: str) -> dict[s
             viewers = int(vc)
 
     watch_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else live_url
+
+    # Multi-live fallback: channels with BOTH an upcoming NY premiere AND an active Asia/London live stream
+    # often redirect `@handle/live` to the upcoming premiere; inspect `@handle/streams` for an active LIVE badge!
+    if (not is_live) and live_url.rstrip("/").endswith("/live"):
+        streams_url = live_url.rstrip("/")[:-5] + "/streams"
+        try:
+            rs = await client.get(
+                streams_url,
+                headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
+                cookies={"SOCS": "CAI", "CONSENT": "YES+cb"},
+                follow_redirects=True,
+                timeout=6.0,
+            )
+            if rs.status_code == 200:
+                m_init = re.search(r"var ytInitialData = (\{.*?\});</script>", rs.text)
+                if m_init:
+                    init_data = json.loads(m_init.group(1))
+                    found_vid: str | None = None
+
+                    def _find_live_vid(obj: Any) -> None:
+                        nonlocal found_vid
+                        if found_vid is not None:
+                            return
+                        if isinstance(obj, dict):
+                            vr = obj.get("videoRenderer")
+                            if isinstance(vr, dict) and vr.get("videoId"):
+                                v_id = str(vr["videoId"])
+                                b_txt = json.dumps(vr.get("badges", [])) + json.dumps(vr.get("thumbnailOverlays", []))
+                                if ("BADGE_STYLE_TYPE_LIVE_NOW" in b_txt or '"style":"LIVE"' in b_txt) and v_id != video_id:
+                                    found_vid = v_id
+                                    return
+                            for val in obj.values():
+                                _find_live_vid(val)
+                        elif isinstance(obj, list):
+                            for elem in obj:
+                                _find_live_vid(elem)
+
+                    _find_live_vid(init_data)
+                    if found_vid:
+                        alt = await probe_youtube_live(client, f"https://www.youtube.com/watch?v={found_vid}")
+                        if alt.get("is_live"):
+                            return alt
+        except Exception:
+            pass
+
     return {
         "platform": "youtube",
         "url": watch_url if (is_live or is_upcoming) else live_url,

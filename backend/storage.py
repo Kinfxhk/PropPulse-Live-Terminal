@@ -171,6 +171,8 @@ class LocalStore:
                     subscribers_override INTEGER,
                     webcam_roi_json TEXT,
                     dom_roi_json TEXT,
+                    asr_enabled INTEGER,
+                    ocr_enabled INTEGER,
                     updated_utc TEXT NOT NULL
                 );
 
@@ -334,6 +336,11 @@ class LocalStore:
             sr_cols = {r[1] for r in conn.execute("PRAGMA table_info(session_runs)").fetchall()}
             if "trading_day_et" not in sr_cols:
                 conn.execute("ALTER TABLE session_runs ADD COLUMN trading_day_et TEXT")
+            ov_cols = {r[1] for r in conn.execute("PRAGMA table_info(channel_overrides)").fetchall()}
+            if "asr_enabled" not in ov_cols:
+                conn.execute("ALTER TABLE channel_overrides ADD COLUMN asr_enabled INTEGER")
+            if "ocr_enabled" not in ov_cols:
+                conn.execute("ALTER TABLE channel_overrides ADD COLUMN ocr_enabled INTEGER")
             conn.commit()
 
     def _start_session_run(self) -> str:
@@ -393,12 +400,17 @@ class LocalStore:
             rows = self._db.execute("SELECT * FROM channel_overrides").fetchall()
         out = {}
         for r in rows:
+            keys = set(r.keys())
+            raw_asr = r["asr_enabled"] if "asr_enabled" in keys else None
+            raw_ocr = r["ocr_enabled"] if "ocr_enabled" in keys else None
             out[r["channel_id"]] = {
                 "pinned": bool(r["pinned"]),
                 "enabled": bool(r["enabled"]),
                 "subscribers_override": r["subscribers_override"],
                 "webcam_roi": json.loads(r["webcam_roi_json"]) if r["webcam_roi_json"] else None,
                 "dom_roi": json.loads(r["dom_roi_json"]) if r["dom_roi_json"] else None,
+                "asr_enabled": None if raw_asr is None else bool(raw_asr),
+                "ocr_enabled": None if raw_ocr is None else bool(raw_ocr),
             }
         return out
 
@@ -414,21 +426,37 @@ class LocalStore:
         clear_roi: bool = False,
         clear_webcam_roi: bool = False,
         clear_dom_roi: bool = False,
+        asr_enabled: bool | None = None,
+        ocr_enabled: bool | None = None,
+        clear_asr_override: bool = False,
+        clear_ocr_override: bool = False,
     ) -> dict[str, Any]:
         # Atomic read-modify-write strictly inside lock (no concurrent lost update!)
         with self._lock:
             row = self._db.execute("SELECT * FROM channel_overrides WHERE channel_id = ?", (channel_id,)).fetchone()
-            existing = (
-                {
+            if row:
+                keys = set(row.keys())
+                raw_asr = row["asr_enabled"] if "asr_enabled" in keys else None
+                raw_ocr = row["ocr_enabled"] if "ocr_enabled" in keys else None
+                existing = {
                     "pinned": bool(row["pinned"]),
                     "enabled": bool(row["enabled"]),
                     "subscribers_override": row["subscribers_override"],
                     "webcam_roi": json.loads(row["webcam_roi_json"]) if row["webcam_roi_json"] else None,
                     "dom_roi": json.loads(row["dom_roi_json"]) if row["dom_roi_json"] else None,
+                    "asr_enabled": None if raw_asr is None else bool(raw_asr),
+                    "ocr_enabled": None if raw_ocr is None else bool(raw_ocr),
                 }
-                if row
-                else {"pinned": False, "enabled": True, "subscribers_override": None, "webcam_roi": None, "dom_roi": None}
-            )
+            else:
+                existing = {
+                    "pinned": False,
+                    "enabled": True,
+                    "subscribers_override": None,
+                    "webcam_roi": None,
+                    "dom_roi": None,
+                    "asr_enabled": None,
+                    "ocr_enabled": None,
+                }
             if pinned is not None:
                 existing["pinned"] = pinned
             if enabled is not None:
@@ -443,18 +471,28 @@ class LocalStore:
                 existing["dom_roi"] = None
             elif dom_roi is not None:
                 existing["dom_roi"] = dom_roi
+            if clear_asr_override:
+                existing["asr_enabled"] = None
+            elif asr_enabled is not None:
+                existing["asr_enabled"] = bool(asr_enabled)
+            if clear_ocr_override:
+                existing["ocr_enabled"] = None
+            elif ocr_enabled is not None:
+                existing["ocr_enabled"] = bool(ocr_enabled)
 
             self._db.execute(
                 """
                 INSERT INTO channel_overrides
-                    (channel_id, pinned, enabled, subscribers_override, webcam_roi_json, dom_roi_json, updated_utc)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (channel_id, pinned, enabled, subscribers_override, webcam_roi_json, dom_roi_json, asr_enabled, ocr_enabled, updated_utc)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(channel_id) DO UPDATE SET
                     pinned=excluded.pinned,
                     enabled=excluded.enabled,
                     subscribers_override=excluded.subscribers_override,
                     webcam_roi_json=excluded.webcam_roi_json,
                     dom_roi_json=excluded.dom_roi_json,
+                    asr_enabled=excluded.asr_enabled,
+                    ocr_enabled=excluded.ocr_enabled,
                     updated_utc=excluded.updated_utc
                 """,
                 (
@@ -464,6 +502,8 @@ class LocalStore:
                     existing["subscribers_override"],
                     json.dumps(existing["webcam_roi"]) if existing["webcam_roi"] else None,
                     json.dumps(existing["dom_roi"]) if existing["dom_roi"] else None,
+                    None if existing["asr_enabled"] is None else int(existing["asr_enabled"]),
+                    None if existing["ocr_enabled"] is None else int(existing["ocr_enabled"]),
                     utc_now_iso(),
                 ),
             )

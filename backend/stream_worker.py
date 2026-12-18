@@ -227,6 +227,9 @@ class StreamWorker:
         self.language: str = cfg.get("language", "en")
         self.orchestrator_url: str = cfg["orchestrator_url"].rstrip("/")
         self.analysis_mode: str = cfg.get("analysis_mode", "full")
+        self.size_tier: str = str(cfg.get("size_tier", "compact") or "compact")
+        self.enable_asr: bool = bool(cfg.get("enable_asr", True))
+        self.enable_ocr: bool = bool(cfg.get("enable_ocr", True))
         self.cv_fps: float = float(cfg.get("cv_fps", 4.0))
         self.degraded_level: int = 0
         self.webcam_roi: list[float] | None = cfg.get("webcam_roi")
@@ -323,6 +326,19 @@ class StreamWorker:
                 elif action == "SET_CV_FPS":
                     self.cv_fps = float(cmd.get("cv_fps", self.cv_fps))
                     self.degraded_level = int(cmd.get("degraded_level", self.degraded_level))
+                    if "size_tier" in cmd and cmd["size_tier"]:
+                        self.size_tier = str(cmd["size_tier"])
+                elif action == "SET_MODULES":
+                    if "enable_asr" in cmd:
+                        self.enable_asr = bool(cmd["enable_asr"])
+                    if "enable_ocr" in cmd:
+                        self.enable_ocr = bool(cmd["enable_ocr"])
+                        if not self.enable_ocr:
+                            with self._ocr_lock:
+                                self._last_ocr = {}
+                                self._last_ocr_mono = 0.0
+                    if "size_tier" in cmd and cmd["size_tier"]:
+                        self.size_tier = str(cmd["size_tier"])
                 elif action == "SET_ANALYSIS_MODE":
                     self.analysis_mode = str(cmd.get("analysis_mode", self.analysis_mode))
                     if "cv_fps" in cmd:
@@ -373,7 +389,7 @@ class StreamWorker:
                 pass
 
     def _handle_audio_pcm_chunk(self, raw_pcm16: bytes, pts_ms: int) -> None:
-        if self.analysis_mode == "watch_only" or self._ad_break:
+        if self.analysis_mode == "watch_only" or self._ad_break or not self.enable_asr:
             return
         res = self._audio_seg.push_chunk(raw_pcm16, pts_ms)
         t_s = pts_ms / 1000.0
@@ -458,7 +474,12 @@ class StreamWorker:
                     pass
 
         run_cv = (mode == "full") and (self.cv_fps > 0.0)
-        run_ocr = mode in ("full", "audio_ocr")
+        # Honor per-channel/global OCR toggle AND pause compact OCR under severe degradation (Level >= 2)
+        run_ocr = (
+            mode in ("full", "audio_ocr")
+            and self.enable_ocr
+            and not (self.size_tier == "compact" and self.degraded_level >= 2)
+        )
         min_cv_interval = (1.0 / max(0.5, self.cv_fps)) if run_cv else 999.0
 
         if run_cv and (media_s - self._last_cv_run_t >= min_cv_interval * 0.90):
@@ -478,9 +499,18 @@ class StreamWorker:
         else:
             return
 
-        # Non-blocking OCR dispatch with Frame-Diff Gate:
-        # Cuts orchestrator RapidOCR CPU by ~70% on unchanged banners/DOMs while reacting immediately to clicks/edits!
-        ocr_due = (media_s - self._last_ocr_t >= 3.5) or (action_info.get("cursor_in_dom") and (media_s - self._last_ocr_t >= 2.0))
+        # Non-blocking OCR dispatch with Tier-Scaled Cadence + Frame-Diff Gate:
+        # Prioritizes Hero (3.5s) > Medium (6.0s) > Compact (10.0s), cutting orchestrator RapidOCR CPU by ~60%!
+        if self.size_tier == "hero":
+            base_ocr_iv = 5.0 if self.degraded_level >= 1 else 3.5
+            dom_ocr_iv = 2.5 if self.degraded_level >= 1 else 2.0
+        elif self.size_tier == "medium":
+            base_ocr_iv = 9.0 if self.degraded_level >= 1 else 6.0
+            dom_ocr_iv = 4.0
+        else:
+            base_ocr_iv = 16.0 if self.degraded_level >= 1 else 10.0
+            dom_ocr_iv = 6.0
+        ocr_due = (media_s - self._last_ocr_t >= base_ocr_iv) or (action_info.get("cursor_in_dom") and (media_s - self._last_ocr_t >= dom_ocr_iv))
         if run_ocr and ocr_due and not self._ocr_inflight:
             # Tiny 80x45 grayscale signature covering top banner + right DOM panel
             sig_gray = cv2.resize(cv2.cvtColor(bgr_small, cv2.COLOR_BGR2GRAY), (80, 45), interpolation=cv2.INTER_AREA)
@@ -532,11 +562,12 @@ class StreamWorker:
                             )
                             if r_ocr.status_code == 200:
                                 res_json = r_ocr.json()
-                                now_done = time.monotonic()
-                                res_json["captured_mono_s"] = now_done
-                                with self._ocr_lock:
-                                    self._last_ocr = res_json
-                                    self._last_ocr_mono = now_done
+                                if isinstance(res_json, dict) and not res_json.get("skipped"):
+                                    now_done = time.monotonic()
+                                    res_json["captured_mono_s"] = now_done
+                                    with self._ocr_lock:
+                                        self._last_ocr = res_json
+                                        self._last_ocr_mono = now_done
                         except Exception:
                             pass
                         finally:
@@ -648,6 +679,7 @@ class StreamWorker:
                         on_audio_pcm=self._handle_audio_pcm_chunk,
                         on_engine_ready=lambda eng: setattr(self, "_ingest_engine", eng),
                         on_source_fps=lambda fps: setattr(self, "_source_fps", fps),
+                        is_asr_enabled=lambda: self.enable_asr,
                     )
                 except Exception as exc:
                     handled, pyav_frames, reason = (False, 0, f"pyav_exception:{str(exc)[:100]}")

@@ -9,6 +9,7 @@ export type AccountType = "live" | "funded" | "eval" | "sim" | "replay" | "unkno
 export type LayoutMode = "bento" | "grid" | "focus";
 export type ConsensusMode = "equal" | "smart";
 export type AnalysisMode = "full" | "audio_ocr" | "watch_only";
+export type ModuleScope = "all" | "hero_medium" | "hero_only" | "off";
 export type CamKind = "human_real" | "avatar_2d_vtuber" | "static_logo" | "no_cam" | "unknown";
 export type CamFilterMode = "all" | "human_only" | "cam_or_vtuber";
 export type ConsensusGranularity = "channel" | "host";
@@ -70,6 +71,10 @@ export interface UserSettings {
   consensus_mode: ConsensusMode;
   merge_micro_contracts: boolean;
   analysis_mode: AnalysisMode;
+  enable_asr?: boolean;
+  enable_ocr?: boolean;
+  asr_scope?: ModuleScope;
+  ocr_scope?: ModuleScope;
   global_overlay_enabled: boolean;
   three_d_hud_enabled: boolean;
   latency_warn_s: number;
@@ -304,6 +309,10 @@ export interface TileState {
   unrealized_pnl_text?: string | null;
   in_trade_while_red: boolean;
   conflicts: ConflictDetail[];
+  asr_override?: boolean | null;
+  ocr_override?: boolean | null;
+  asr_active?: boolean;
+  ocr_active?: boolean;
   cam_kind?: CamKind;
   cam_kind_override?: CamKind | null;
   sub_hosts?: SubHostState[];
@@ -424,6 +433,10 @@ export interface ChannelSummary {
   schedule_next_et: string | null;
   source_kind?: SourceKind;
   pinned: boolean;
+  asr_override?: boolean | null;
+  ocr_override?: boolean | null;
+  asr_active?: boolean;
+  ocr_active?: boolean;
   status_light: StatusLight;
   active_platform: string | null;
   platforms?: string[];
