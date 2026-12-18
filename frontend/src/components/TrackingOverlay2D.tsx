@@ -211,6 +211,12 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
         if (ov.voice_stress_pct !== null && ov.voice_stress_pct > 0) {
           metrics.push(`VOX +${Math.round(ov.voice_stress_pct)}%`);
         }
+        if (ov.facs_aus && ov.facs_aus.length > 0) {
+          metrics.push(ov.facs_aus.slice(0, 3).join("/"));
+        }
+        if (ov.head_nod) {
+          metrics.push("NOD");
+        }
         if (metrics.length > 0) {
           const label = metrics.join(" · ");
           ctx.font = "600 9px ui-monospace, SFMono-Regular, monospace";
@@ -243,27 +249,45 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
               : sh.speaking
               ? "#6bb5ff"
               : "rgba(226, 232, 240, 0.85)";
-          if (!isPrimary) {
-            ctx.strokeStyle = col;
-            ctx.lineWidth = sh.speaking || sh.direction !== "FLAT" ? 1.5 : 1.0;
+          if (!isPrimary || sh.speaking) {
+            ctx.strokeStyle = sh.speaking ? "#38bdf8" : col;
+            ctx.lineWidth = sh.speaking ? 2.0 : sh.direction !== "FLAT" ? 1.5 : 1.0;
             ctx.strokeRect(sx * w, sy * h, sw * w, shh * h);
           }
+          const lsPct = sh.lip_sync_score && sh.lip_sync_score >= 0.2 ? Math.round(sh.lip_sync_score * 100) : 0;
+          const spkTag = sh.speaking
+            ? sh.speaker_source === "av_lipsync" && lsPct > 0
+              ? ` ●AV ${lsPct}%`
+              : sh.speaker_source === "voiceprint"
+              ? " ●VP"
+              : " ●MIC"
+            : "";
           const tag =
-            sh.direction === "LONG" || sh.direction === "SHORT"
+            (sh.direction === "LONG" || sh.direction === "SHORT"
               ? `${sh.label} ${sh.raw_contract || sh.instrument || ""} ${sh.direction === "LONG" ? "▲" : "▼"}`.trim()
-              : sh.label;
+              : sh.label) + spkTag;
           const tw = ctx.measureText(tag).width;
           const lx = Math.min(w - tw - 6, Math.max(3, sx * w));
           const ly = Math.min(h - 4, (sy + shh) * h + 10);
           ctx.fillStyle = "rgba(12, 12, 14, 0.82)";
           ctx.fillRect(lx - 2, ly - 8.5, tw + 5, 11);
-          ctx.fillStyle = col;
+          ctx.fillStyle = sh.speaking ? "#38bdf8" : col;
           ctx.fillText(tag, lx + 0.5, ly);
+          // Miniature AV lip-sync confidence bar right below speaking host box
+          if (sh.speaking && lsPct > 0) {
+            const barW = Math.max(24, sw * w);
+            const barY = Math.min(h - 2, (sy + shh) * h + 12.5);
+            ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
+            ctx.fillRect(sx * w, barY, barW, 2.5);
+            ctx.fillStyle = "#38bdf8";
+            ctx.fillRect(sx * w, barY, barW * Math.min(1, lsPct / 100), 2.5);
+          }
         }
         ctx.restore();
       }
 
-      // 4. Upper-body Pose Skeleton Joints
+      // 4. Upper-body Pose Skeleton Joints (color-coded by live motion/action state)
+      const mm = ov.motion_metrics || {};
       if (ov.pose_points_2d && ov.pose_points_2d.length >= 2) {
         ctx.save();
         const byIdx: Record<number, [number, number]> = {};
@@ -277,8 +301,17 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
           [12, 14],
           [14, 16],
         ];
-        ctx.strokeStyle = "rgba(86, 215, 155, 0.75)";
-        ctx.lineWidth = 1.4;
+        const isHighAction =
+          curTile.action.state === "ORDER_CLICK" || Boolean(mm.recoil_back) || Boolean(mm.hands_up);
+        const isStalking = curTile.action.state === "STALKING_ENTRY";
+        const skelStroke = isHighAction
+          ? "rgba(251, 146, 60, 0.90)"
+          : isStalking
+          ? "rgba(255, 194, 103, 0.88)"
+          : "rgba(86, 215, 155, 0.78)";
+        const skelJoint = isHighAction ? "#fb923c" : isStalking ? "#ffc267" : "#56d79b";
+        ctx.strokeStyle = skelStroke;
+        ctx.lineWidth = isHighAction ? 2.0 : 1.5;
         for (const [a, b] of pairs) {
           if (byIdx[a] && byIdx[b]) {
             ctx.beginPath();
@@ -287,16 +320,37 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
             ctx.stroke();
           }
         }
-        ctx.fillStyle = "#56d79b";
+        ctx.fillStyle = skelJoint;
         for (const [px, py] of Object.values(byIdx)) {
           ctx.beginPath();
-          ctx.arc(px, py, 2.2, 0, Math.PI * 2);
+          ctx.arc(px, py, isHighAction ? 2.8 : 2.3, 0, Math.PI * 2);
           ctx.fill();
+        }
+        // Motion gesture badge near shoulders when recoil / hands_up / chin_rest / face_touch active
+        const gestureBadge = mm.hands_up
+          ? "HANDS UP"
+          : mm.recoil_back
+          ? "RECOIL"
+          : mm.hand_gesture === "chin_rest"
+          ? "CHIN REST"
+          : mm.hand_gesture === "face_touch"
+          ? "FACE TOUCH"
+          : null;
+        const anchorPt = byIdx[11] || byIdx[12];
+        if (gestureBadge && anchorPt) {
+          ctx.font = "700 9px ui-monospace, SFMono-Regular, monospace";
+          const gw = ctx.measureText(gestureBadge).width;
+          const gx = Math.min(w - gw - 8, Math.max(4, anchorPt[0] - gw * 0.5));
+          const gy = Math.max(14, anchorPt[1] - 10);
+          ctx.fillStyle = "rgba(12, 12, 14, 0.85)";
+          ctx.fillRect(gx - 3, gy - 8.5, gw + 6, 11);
+          ctx.fillStyle = skelJoint;
+          ctx.fillText(gestureBadge, gx, gy);
         }
         ctx.restore();
       }
 
-      // 5. Hand BBoxes
+      // 5. Hand BBoxes + Articulated Palm/Fingertip Spokes
       for (const hb of ov.hand_bboxes || []) {
         if (hb.length === 4) {
           ctx.save();
@@ -305,6 +359,35 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
           ctx.strokeRect(hb[0] * w, hb[1] * h, hb[2] * w, hb[3] * h);
           ctx.restore();
         }
+      }
+      if (ov.hand_points_2d && ov.hand_points_2d.length > 0) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(255, 194, 103, 0.85)";
+        ctx.fillStyle = "#ffe0a3";
+        ctx.lineWidth = 1.1;
+        for (const hand of ov.hand_points_2d) {
+          if (!hand || hand.length < 2) continue;
+          const wrist = hand[0];
+          const wx = wrist[0] * w;
+          const wy = wrist[1] * h;
+          for (let i = 1; i < hand.length; i++) {
+            const pt = hand[i];
+            if (!pt || pt.length < 2) continue;
+            const px = pt[0] * w;
+            const py = pt[1] * h;
+            ctx.beginPath();
+            ctx.moveTo(wx, wy);
+            ctx.lineTo(px, py);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(px, py, 1.8, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.beginPath();
+          ctx.arc(wx, wy, 2.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
       }
 
       // 6. Explicit `！` Contradiction Callout Banner

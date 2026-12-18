@@ -139,6 +139,9 @@ export interface SubHostState {
   bbox: number[] | null;
   speaking: boolean;
   mouth_activity: number;
+  lip_sync_score?: number;
+  speaker_source?: string | null;
+  facs_aus?: string[];
   face_detected: boolean;
   calibrated: boolean;
   head_euler_deg: number[] | null;
@@ -179,8 +182,19 @@ export interface OverlayTelemetry {
   cheek_flush_delta: number | null;
   lip_tension: number | null;
   brow_tension: number | null;
+  facs_aus?: string[];
+  head_nod?: boolean;
   pose_points_2d: number[][];
   hand_bboxes: number[][];
+  hand_points_2d?: number[][][];
+  motion_metrics?: {
+    lean_pct?: number;
+    motion_energy?: number;
+    wrist_speed?: number;
+    recoil_back?: boolean;
+    hands_up?: boolean;
+    hand_gesture?: string | null;
+  };
   voice_f0_hz: number | null;
   voice_stress_pct: number | null;
   ocr_snippet: string | null;
@@ -335,6 +349,8 @@ export interface UtteranceItem {
   congruence_level: CongruenceLevel;
   is_trade_related: boolean;
   conflict_reason: string | null;
+  speaker_source?: string | null;
+  speaker_confidence?: number | null;
 }
 
 export interface JudgmentItem {

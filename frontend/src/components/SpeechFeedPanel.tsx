@@ -410,6 +410,33 @@ export const SpeechFeedPanel: React.FC<Props> = ({
             <span className="truncate font-semibold" style={{ color: "var(--ink)" }}>
               {it.trader_name}
             </span>
+            {it.speaker_source === "av_lipsync" && (
+              <span
+                className="pp-mono shrink-0 rounded px-1 py-px text-[9px] font-semibold"
+                style={{ background: "var(--up-bg)", color: "var(--up)" }}
+                title={bi(lang, "影音唇同步驗證發言者", "Audio-Visual Lip-Sync Verified Speaker")}
+              >
+                AV{typeof it.speaker_confidence === "number" ? ` ${Math.round(it.speaker_confidence * 100)}%` : ""}
+              </span>
+            )}
+            {it.speaker_source === "voiceprint" && (
+              <span
+                className="pp-mono shrink-0 rounded px-1 py-px text-[9px] font-semibold"
+                style={{ background: "var(--selected)", color: "var(--accent)" }}
+                title={bi(lang, "聲紋識別發言者（離鏡或轉頭仍可辨認）", "Voiceprint Matched Speaker (off-cam / turned away)")}
+              >
+                VP{typeof it.speaker_confidence === "number" ? ` ${Math.round(it.speaker_confidence * 100)}%` : ""}
+              </span>
+            )}
+            {it.speaker_source === "offcam_guest" && (
+              <span
+                className="pp-mono shrink-0 rounded px-1 py-px text-[9px] font-semibold"
+                style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
+                title={bi(lang, "畫面外旁白或來賓（未改動主播倉位）", "Off-camera guest / voiceover (host position untouched)")}
+              >
+                {bi(lang, "旁白", "VO")}
+              </span>
+            )}
             {it.instrument && it.instrument !== "—" && (
               <span
                 className="pp-mono rounded px-1 py-px text-[10px] font-semibold"

@@ -75,6 +75,9 @@ from backend.prediction_oracle import PredictionOracle
 from backend.screen_ocr import CrossPlatformScreenOCR
 from backend.storage import LocalStore, utc_now_iso
 from backend.supervisor import MAX_HARD_SLOTS, StreamSupervisor
+from backend.vad_audio import SpeakerVoiceBook
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = ROOT / "frontend" / "dist"
@@ -392,6 +395,7 @@ class AppState:
         self._vlm_inflight: set[str] = set()
         self._tile_revision: dict[str, int] = {}
         self._manual_ocr_watermark: dict[str, float | None] = {}
+        self._voicebooks: dict[str, SpeakerVoiceBook] = {}
         self._demo_stashed_tiles: dict[str, dict[str, Any]] = {}
         self._bg_tasks: list[asyncio.Task] = []
         self._ai_warmup_key: tuple[str, str, str] = ("", "", "")
@@ -616,6 +620,7 @@ class AppState:
         self._latest_face.pop(cid, None)
         self._latest_action.pop(cid, None)
         self._pts_ring.pop(cid, None)
+        self._voicebooks.pop(cid, None)
         self.ocr.debouncer.clear(cid)
         self._last_tick_ts.pop(cid, None)
         self._active_screen_conflict.pop(cid, None)
@@ -948,6 +953,9 @@ class AppState:
                         bbox=fs.get("bbox"),
                         speaking=bool(fs.get("speaking", False)),
                         mouth_activity=float(fs.get("mouth_activity", 0.0)),
+                        lip_sync_score=float(fs.get("lip_sync_score", 0.0)),
+                        speaker_source=fs.get("speaker_source"),
+                        facs_aus=list(fs.get("facs_aus") or []),
                         face_detected=bool(fs.get("face_detected", False)),
                         calibrated=bool(fs.get("calibrated", False)),
                         head_euler_deg=fs.get("head_euler_deg"),
@@ -989,8 +997,12 @@ class AppState:
                 cheek_flush_delta=face.get("cheek_flush_delta"),
                 lip_tension=face.get("lip_tension"),
                 brow_tension=face.get("brow_tension"),
+                facs_aus=list(face.get("facs_aus") or []),
+                head_nod=bool(face.get("head_nod", False)),
                 pose_points_2d=act.get("pose_points_2d") or [],
                 hand_bboxes=act.get("hand_bboxes") or [],
+                hand_points_2d=act.get("hand_points_2d") or [],
+                motion_metrics=dict(act.get("motion_metrics") or {}),
                 voice_f0_hz=ev.get("voice_f0_hz"),
                 voice_stress_pct=ev.get("voice_stress_pct"),
                 ocr_snippet=ocr_snip,
@@ -1129,6 +1141,15 @@ class AppState:
         if act.get("hand_near_face"):
             metrics.append("手部觸臉")
             parts.append("手部追蹤偵測觸臉姿態。")
+        if act.get("recoil_back"):
+            metrics.append("突然後仰")
+            parts.append("姿態追蹤偵測突然後仰／退縮反應。")
+        if act.get("hands_up"):
+            metrics.append("雙手舉高")
+            parts.append("動作追蹤偵測雙手舉高／抱頭反應。")
+        facs_list = face.get("facs_aus") or []
+        if facs_list:
+            metrics.append("FACS " + "/".join(facs_list[:3]))
         if tile.overlay.voice_stress_pct and tile.overlay.voice_stress_pct >= 18:
             metrics.append(f"聲調+{int(tile.overlay.voice_stress_pct)}%")
         if tile.is_sim_or_replay:
@@ -1189,6 +1210,55 @@ class AppState:
             ocr_snap = {}
         return (face_snap, act_snap, ocr_snap)
 
+    def _aggregate_pts_window_speakers(
+        self,
+        channel_id: str,
+        target_pts_ms: int,
+        face_snap: dict[str, Any],
+        window_ms: int = 1600,
+    ) -> dict[str, Any]:
+        """Aggregate AV Lip-Sync & mouth activity across a 1.6s PTS speech window for rock-solid speaker attribution."""
+        ring = self._pts_ring.get(channel_id)
+        frames: list[dict[str, Any]] = []
+        if ring and target_pts_ms > 0:
+            for f_pts, f_face, _, _ in ring:
+                if (target_pts_ms - 350) <= f_pts <= (target_pts_ms + window_ms):
+                    frames.append(f_face)
+        if not frames and face_snap:
+            frames = [face_snap]
+
+        slot_ls: dict[str, list[float]] = {}
+        slot_mouth: dict[str, list[float]] = {}
+        offcam_votes = 0
+        visible_frames = 0
+
+        for f in frames:
+            subs = f.get("sub_hosts") or []
+            if subs:
+                visible_frames += 1
+            if f.get("speaker_source") == "offcam_guest":
+                offcam_votes += 1
+            for s in subs:
+                sid = str(s.get("slot_id") or "")
+                if not sid:
+                    continue
+                slot_ls.setdefault(sid, []).append(float(s.get("lip_sync_score", 0.0)))
+                slot_mouth.setdefault(sid, []).append(float(s.get("mouth_activity", 0.0)))
+
+        slot_scores: dict[str, dict[str, float]] = {}
+        for sid in set(slot_ls.keys()) | set(slot_mouth.keys()):
+            ls_vals = slot_ls.get(sid) or [0.0]
+            m_vals = slot_mouth.get(sid) or [0.0]
+            slot_scores[sid] = {
+                "lip_sync": round(0.60 * max(ls_vals) + 0.40 * (sum(ls_vals) / len(ls_vals)), 3),
+                "mouth": round(0.60 * max(m_vals) + 0.40 * (sum(m_vals) / len(m_vals)), 3),
+            }
+        return {
+            "slot_scores": slot_scores,
+            "offcam_votes": offcam_votes,
+            "visible_frames": visible_frames,
+        }
+
     async def process_transcript(
         self,
         channel_id: str,
@@ -1199,6 +1269,7 @@ class AppState:
         asr_confidence: float | None = None,
         speaker_match: str = "uncalibrated",
         speaker_cluster_id: int = 0,
+        voiceprint: np.ndarray | None = None,
     ) -> dict[str, Any] | None:
         tile = self.tiles.get(channel_id)
         cleaned = (text or "").strip()
@@ -1216,28 +1287,101 @@ class AppState:
         # PTS-aligned frame lookup (matches exact moment trader spoke, fixing 2-4s ASR delay!)
         face_snap, act_snap, ocr_snap = self._lookup_pts_aligned_frame(channel_id, pts_ms)
 
-        # Active Speaker Attribution: fuse mouth motion at `pts_ms` with multi-host sub_hosts[]
+        # 4-Tier Audio-Visual Speaker Attribution Cascade:
+        #   1) 1.6s PTS-window AV Lip-Sync correlation (binds voiceprint -> visual host)
+        #   2) Learned SpeakerVoiceBook acoustic match (works even when host looks away / full-screen chart!)
+        #   3) Off-camera guest/narrator rejection (all on-cam faces silent + non-host voice)
+        #   4) Visual mouth-activity / spectral cluster fallback
         attributed_host = tile.active_host_name
         active_sub_label: str | None = None
-        snap_subs = face_snap.get("sub_hosts") or []
-        if len(tile.sub_hosts) >= 2:
-            speaking_slot = next((s for s in snap_subs if s.get("speaking")), None)
-            if speaking_slot:
-                match_sub = next((sh for sh in tile.sub_hosts if sh.slot_id == speaking_slot.get("slot_id")), None)
-                if match_sub:
+        speaker_source: str | None = None
+        speaker_confidence: float | None = None
+        is_other_speaker = False
+
+        vb = self._voicebooks.setdefault(channel_id, SpeakerVoiceBook())
+        win_spk = self._aggregate_pts_window_speakers(channel_id, pts_ms, face_snap)
+        slot_scores: dict[str, dict[str, float]] = win_spk["slot_scores"]
+        visible_frames: int = win_spk["visible_frames"]
+        offcam_votes: int = win_spk["offcam_votes"]
+
+        ranked_ls = sorted(slot_scores.items(), key=lambda kv: kv[1]["lip_sync"], reverse=True)
+        ranked_m = sorted(slot_scores.items(), key=lambda kv: kv[1]["mouth"], reverse=True)
+        best_ls_sid, best_ls = (ranked_ls[0][0], ranked_ls[0][1]["lip_sync"]) if ranked_ls else (None, 0.0)
+        second_ls = ranked_ls[1][1]["lip_sync"] if len(ranked_ls) >= 2 else 0.0
+        best_m_sid, best_m = (ranked_m[0][0], ranked_m[0][1]["mouth"]) if ranked_m else (None, 0.0)
+
+        def _apply_matched_slot(sid: str | None, src: str, conf: float, *, bind_vp: bool = False) -> None:
+            nonlocal attributed_host, active_sub_label, speaker_source, speaker_confidence
+            speaker_source = src
+            speaker_confidence = round(conf, 2)
+            match_sub = next((sh for sh in tile.sub_hosts if sh.slot_id == sid), None) if sid else None
+            if match_sub is None and len(tile.sub_hosts) == 1:
+                match_sub = tile.sub_hosts[0]
+            if match_sub is not None:
+                match_sub.last_quote = cleaned[:140]
+                match_sub.speaker_source = src
+                if src == "av_lipsync":
+                    match_sub.lip_sync_score = round(conf, 3)
+                active_sub_label = match_sub.label
+                if not match_sub.label.startswith("Host #"):
+                    attributed_host = match_sub.label
+                host_key = match_sub.label if not match_sub.label.startswith("Host #") else match_sub.slot_id
+            else:
+                host_key = tile.active_host_name
+            if bind_vp and voiceprint is not None:
+                vb.bind(host_key, voiceprint, confidence=conf)
+
+        if best_ls_sid and best_ls >= 0.34 and (len(ranked_ls) == 1 or (best_ls - second_ls) >= 0.05 or second_ls < 0.28):
+            _apply_matched_slot(best_ls_sid, "av_lipsync", best_ls, bind_vp=True)
+        else:
+            vp_host, vp_sim = vb.identify(voiceprint) if voiceprint is not None else (None, 0.0)
+            if vp_host is not None:
+                speaker_source = "voiceprint"
+                speaker_confidence = round(vp_sim, 2)
+                match_sub = next(
+                    (sh for sh in tile.sub_hosts if sh.label == vp_host or sh.slot_id == vp_host),
+                    None,
+                )
+                if match_sub is not None:
                     match_sub.last_quote = cleaned[:140]
+                    match_sub.speaker_source = "voiceprint"
                     active_sub_label = match_sub.label
                     if not match_sub.label.startswith("Host #"):
                         attributed_host = match_sub.label
-            elif speaker_cluster_id > 0 and speaker_cluster_id < len(tile.sub_hosts):
-                sub_by_cluster = tile.sub_hosts[speaker_cluster_id]
-                sub_by_cluster.last_quote = cleaned[:140]
-                active_sub_label = sub_by_cluster.label
-                if not sub_by_cluster.label.startswith("Host #"):
-                    attributed_host = sub_by_cluster.label
+                elif vp_host != tile.active_host_name and not vp_host.startswith("slot_"):
+                    attributed_host = vp_host
+            elif (
+                visible_frames >= 1
+                and best_ls < 0.20
+                and best_m < 0.14
+                and speaker_match != "host"
+                and (speaker_match == "other" or (offcam_votes >= 2 and best_m < 0.09))
+            ):
+                is_other_speaker = True
+                speaker_source = "offcam_guest"
+                speaker_confidence = 0.82
+            elif len(tile.sub_hosts) >= 2:
+                if best_m_sid and best_m >= 0.11:
+                    _apply_matched_slot(best_m_sid, "mouth_only", best_m, bind_vp=False)
+                elif speaker_cluster_id > 0 and speaker_cluster_id < len(tile.sub_hosts):
+                    sub_by_cluster = tile.sub_hosts[speaker_cluster_id]
+                    sub_by_cluster.last_quote = cleaned[:140]
+                    sub_by_cluster.speaker_source = "cluster"
+                    active_sub_label = sub_by_cluster.label
+                    speaker_source = "cluster"
+                    if not sub_by_cluster.label.startswith("Host #"):
+                        attributed_host = sub_by_cluster.label
+                elif speaker_match == "other":
+                    is_other_speaker = True
+                    speaker_source = "offcam_guest"
+            else:
+                if speaker_match == "other":
+                    is_other_speaker = True
+                    speaker_source = "offcam_guest"
+                elif best_m_sid and best_m >= 0.14:
+                    _apply_matched_slot(best_m_sid, "mouth_only", best_m, bind_vp=(speaker_match != "other"))
 
         low_conf = asr_confidence is not None and asr_confidence < 0.25
-        is_other_speaker = (speaker_match == "other") and (active_sub_label is None)
         parsed = self.fusion.parse_utterance(cleaned, language=language or tile.language)
         prev_screen_conflict = self._active_screen_conflict.get(channel_id, False)
 
@@ -1330,6 +1474,8 @@ class AppState:
             "is_trade_related": False if (low_conf or is_other_speaker) else parsed["is_trade_related"],
             "conflict_reason": conflict_reason,
             "source_kind": tile.source_kind,
+            "speaker_source": speaker_source,
+            "speaker_confidence": speaker_confidence,
         })
         tile.last_utterance = display_text
         tile.last_utterance_utc = rec["timestamp_utc"]
@@ -3158,11 +3304,20 @@ async def internal_asr_chunk(
     voice_stress_pct: float = Query(0.0),
     speaker_match: str = Query("uncalibrated"),
     speaker_cluster_id: int = Query(0),
+    vp: str | None = Query(None),
 ):
     _require_internal(request)
     if channel_id not in state.tiles:
         raise HTTPException(404, "Unknown channel")
     pcm = await _read_bounded_body(request, MAX_ASR_BYTES)
+    vp_vec: np.ndarray | None = None
+    if vp:
+        try:
+            vals = [float(x) for x in vp.split(",") if x]
+            if 8 <= len(vals) <= 32:
+                vp_vec = np.array(vals, dtype=np.float32)
+        except Exception:
+            vp_vec = None
     res = await state.asr.transcribe_pcm16(pcm, language_hint=language)
     text = (res.get("text") or "").strip()
     if text:
@@ -3175,6 +3330,7 @@ async def internal_asr_chunk(
             asr_confidence=res.get("confidence"),
             speaker_match=speaker_match,
             speaker_cluster_id=speaker_cluster_id,
+            voiceprint=vp_vec,
         )
     return res
 

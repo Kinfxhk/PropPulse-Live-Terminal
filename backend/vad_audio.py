@@ -8,6 +8,7 @@ with zero extra model downloads. Gracefully falls back to energy/ZCR VAD if unav
 from __future__ import annotations
 
 from collections import deque
+import threading
 from typing import Any
 
 import numpy as np
@@ -23,10 +24,27 @@ def _try_load_silero():
         return None
 
 
-def compute_log_band_fingerprint(pcm_f32: np.ndarray, sr: int = AUDIO_SR, n_bands: int = 16) -> np.ndarray | None:
+def _quick_f0_hz(pcm_c: np.ndarray, sr: int = AUDIO_SR) -> float | None:
+    """Fast autocorrelation pitch estimate in [75, 320] Hz for speaker timbre embedding."""
+    if pcm_c.size < 640:
+        return None
+    frame = pcm_c[: min(2048, pcm_c.size)]
+    ac = np.correlate(frame, frame, mode="full")[frame.size - 1 :]
+    min_lag = int(sr / 320)
+    max_lag = min(frame.size - 1, int(sr / 75))
+    if max_lag <= min_lag or ac[0] <= 1e-8:
+        return None
+    seg = ac[min_lag:max_lag]
+    best_idx = int(np.argmax(seg))
+    if float(seg[best_idx] / ac[0]) < 0.38:
+        return None
+    return float(sr / (min_lag + best_idx))
+
+
+def compute_log_band_fingerprint(pcm_f32: np.ndarray, sr: int = AUDIO_SR, n_bands: int = 20) -> np.ndarray | None:
     """
-    Lightweight 16-band log-energy spectral envelope (pure NumPy, <0.2ms, 0 MB extra RAM).
-    Used for rolling primary-host voice consistency checking (flags sudden TTS/guest shifts).
+    22-D Acoustic Speaker Voiceprint (20 log-mel bands + normalized F0 + spectral centroid, pure NumPy, <0.3ms).
+    Separates co-hosts with similar mics/rooms much more reliably than 16 bands alone, at 0 MB extra RAM.
     """
     if pcm_f32.size < 1600:
         return None
@@ -37,26 +55,113 @@ def compute_log_band_fingerprint(pcm_f32: np.ndarray, sr: int = AUDIO_SR, n_band
     x = x / (rms + 1e-6)
     win = 512
     hop = 256
-    n_frames = min(40, max(1, (x.size - win) // hop))
+    n_frames = min(48, max(1, (x.size - win) // hop))
     if n_frames < 2:
         return None
     hann = np.hanning(win).astype(np.float32)
-    edges = np.geomspace(120.0, 6800.0, n_bands + 1)
+    # Mel-spaced band edges from 80 Hz to 7200 Hz
+    mel_lo = 2595.0 * np.log10(1.0 + 80.0 / 700.0)
+    mel_hi = 2595.0 * np.log10(1.0 + 7200.0 / 700.0)
+    edges = 700.0 * (10.0 ** (np.linspace(mel_lo, mel_hi, n_bands + 1) / 2595.0) - 1.0)
     freqs = np.fft.rfftfreq(win, d=1.0 / sr)
     band_masks = [(freqs >= edges[i]) & (freqs < edges[i + 1]) for i in range(n_bands)]
 
     acc = np.zeros(n_bands, dtype=np.float32)
+    cent_num = 0.0
+    cent_den = 1e-6
     for k in range(n_frames):
         seg = x[k * hop : k * hop + win] * hann
-        mag2 = np.abs(np.fft.rfft(seg)) ** 2
+        mag = np.abs(np.fft.rfft(seg))
+        mag2 = mag * mag
+        cent_num += float(np.sum(freqs * mag))
+        cent_den += float(np.sum(mag))
         for bi, mask in enumerate(band_masks):
             if np.any(mask):
                 acc[bi] += float(np.mean(mag2[mask]))
-    vec = np.log1p(acc / n_frames)
+
+    mel_vec = np.log1p(acc / n_frames)
+    f0 = _quick_f0_hz(x, sr)
+    f0_feat = float(np.clip((f0 - 75.0) / 245.0, 0.0, 1.0) * 0.70) if f0 is not None else 0.0
+    sc_hz = cent_num / cent_den
+    sc_feat = float(np.clip((sc_hz - 300.0) / 3500.0, 0.0, 1.0) * 0.55)
+    vec = np.concatenate([mel_vec, np.array([f0_feat, sc_feat], dtype=np.float32)])
     norm = float(np.linalg.norm(vec))
     if norm < 1e-6:
         return None
     return vec / norm
+
+
+class SpeakerVoiceBook:
+    """
+    Per-channel Audio-Visual Voiceprint Registry.
+    Learns each host's 22-D acoustic centroid whenever AV Lip-Sync confidently confirms who is speaking,
+    then recognizes that exact host even when they look away or the stream switches to full-screen chart!
+    """
+
+    def __init__(self, max_speakers: int = 6) -> None:
+        self.max_speakers = max_speakers
+        self._centroids: dict[str, np.ndarray] = {}
+        self._counts: dict[str, int] = {}
+
+    def clear(self) -> None:
+        self._centroids.clear()
+        self._counts.clear()
+
+    def bind(self, host_key: str, fp: np.ndarray | None, confidence: float = 1.0) -> None:
+        if not host_key or fp is None or fp.size == 0:
+            return
+        vec = np.asarray(fp, dtype=np.float32).ravel()
+        n = float(np.linalg.norm(vec))
+        if n < 1e-6:
+            return
+        vec = vec / n
+        if host_key not in self._centroids:
+            if len(self._centroids) >= self.max_speakers:
+                # Evict least-observed entry
+                victim = min(self._counts, key=lambda k: self._counts.get(k, 0))
+                self._centroids.pop(victim, None)
+                self._counts.pop(victim, None)
+            self._centroids[host_key] = vec
+            self._counts[host_key] = 1
+            return
+        cnt = self._counts.get(host_key, 1)
+        alpha = (0.35 if cnt < 5 else 0.12) * max(0.35, min(1.0, float(confidence)))
+        upd = self._centroids[host_key] * (1.0 - alpha) + vec * alpha
+        un = float(np.linalg.norm(upd))
+        if un > 1e-6:
+            self._centroids[host_key] = upd / un
+            self._counts[host_key] = cnt + 1
+
+    def identify(
+        self,
+        fp: np.ndarray | None,
+        *,
+        min_sim: float = 0.80,
+        margin: float = 0.035,
+    ) -> tuple[str | None, float]:
+        if fp is None or fp.size == 0 or not self._centroids:
+            return (None, 0.0)
+        vec = np.asarray(fp, dtype=np.float32).ravel()
+        n = float(np.linalg.norm(vec))
+        if n < 1e-6:
+            return (None, 0.0)
+        vec = vec / n
+        scores: list[tuple[str, float]] = []
+        for k, c in self._centroids.items():
+            if c.size == vec.size:
+                scores.append((k, float(np.dot(vec, c))))
+        if not scores:
+            return (None, 0.0)
+        scores.sort(key=lambda item: item[1], reverse=True)
+        best_k, best_s = scores[0]
+        if best_s < min_sim:
+            return (None, round(best_s, 3))
+        if len(scores) >= 2:
+            if (best_s - scores[1][1]) < margin:
+                return (None, round(best_s, 3))
+        elif best_s < max(min_sim, 0.83):
+            return (None, round(best_s, 3))
+        return (best_k, round(best_s, 3))
 
 
 def detect_fill_chime(pcm_f32: np.ndarray, sr: int = AUDIO_SR) -> bool:
@@ -197,6 +302,8 @@ class SileroAudioSegmenter:
         self._host_voice_vecs: list[np.ndarray] = []
         self._host_centroid: np.ndarray | None = None
         self._speaker_centroids: list[np.ndarray] = []  # Up to 4 distinct speakers for multi-host streams!
+        self._env_lock = threading.Lock()
+        self._speech_env_ring: deque[tuple[int, float]] = deque(maxlen=80)  # ~10s at 8 Hz (125ms bins)
 
         self.latest_f0: float | None = None
         self.latest_stress: float | None = None
@@ -210,6 +317,18 @@ class SileroAudioSegmenter:
         self._voiced_buf.clear()
         self._pre_roll.clear()
         self._silence_chunks = 0
+        with self._env_lock:
+            self._speech_env_ring.clear()
+
+    def get_recent_speech_envelope(self, window_ms: int = 2600) -> list[tuple[int, float]]:
+        """Thread-safe 8 Hz (125ms) rolling speech-energy envelope for Audio-Visual Lip-Sync correlation."""
+        with self._env_lock:
+            if not self._speech_env_ring:
+                return []
+            snap = list(self._speech_env_ring)
+        latest_pts = snap[-1][0]
+        cutoff = latest_pts - window_ms
+        return [(ts, val) for ts, val in snap if ts >= cutoff]
 
     def _speech_prob(self, pcm_f32: np.ndarray) -> float:
         if self._vad is not None:
@@ -229,12 +348,12 @@ class SileroAudioSegmenter:
             return min(1.0, rms * 25.0)
         return 0.0
 
-    def _check_speaker(self, pcm_i16_bytes: bytes) -> tuple[str, float | None, int]:
+    def _check_speaker(self, pcm_i16_bytes: bytes) -> tuple[str, float | None, int, np.ndarray | None]:
         """Multi-speaker spectral clusterer (up to 4 centroids: cluster 0 = primary host, 1-3 = co-hosts/guests)."""
         arr = np.frombuffer(pcm_i16_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         fp = compute_log_band_fingerprint(arr)
         if fp is None:
-            return ("uncalibrated", None, 0)
+            return ("uncalibrated", None, 0, None)
         if len(self._host_voice_vecs) < 5:
             self._host_voice_vecs.append(fp)
             if len(self._host_voice_vecs) >= 3:
@@ -243,7 +362,7 @@ class SileroAudioSegmenter:
                 if n > 1e-6:
                     self._host_centroid = mean_v / n
                     self._speaker_centroids = [self._host_centroid]
-            return ("uncalibrated", None, 0)
+            return ("uncalibrated", None, 0, fp)
         assert self._host_centroid is not None
         if not self._speaker_centroids:
             self._speaker_centroids = [self._host_centroid]
@@ -259,19 +378,19 @@ class SileroAudioSegmenter:
             if n > 1e-6:
                 self._host_centroid = updated / n
                 self._speaker_centroids[0] = self._host_centroid
-            return ("host", host_sim, 0)
+            return ("host", host_sim, 0, fp)
         if host_sim < 0.72:
             if best_idx > 0 and best_sim >= 0.82:
                 updated = self._speaker_centroids[best_idx] * 0.90 + fp * 0.10
                 n = float(np.linalg.norm(updated))
                 if n > 1e-6:
                     self._speaker_centroids[best_idx] = updated / n
-                return ("other", host_sim, best_idx)
+                return ("other", host_sim, best_idx, fp)
             if len(self._speaker_centroids) < 4:
                 self._speaker_centroids.append(fp)
-                return ("other", host_sim, len(self._speaker_centroids) - 1)
-            return ("other", host_sim, best_idx)
-        return ("host", host_sim, 0)
+                return ("other", host_sim, len(self._speaker_centroids) - 1, fp)
+            return ("other", host_sim, best_idx, fp)
+        return ("host", host_sim, 0, fp)
 
     def push_chunk(self, raw_pcm16: bytes, pts_ms: int) -> dict[str, Any]:
         """
@@ -302,6 +421,17 @@ class SileroAudioSegmenter:
 
         prob = self._speech_prob(arr)
         is_speech = prob >= self.speech_threshold
+
+        # Record 8 Hz (two ~125ms bins per 250ms chunk) speech-gated RMS envelope for AV Lip-Sync
+        half = arr.size // 2
+        if half >= 160:
+            gate = max(0.0, (prob - 0.20) / 0.80) if prob >= 0.25 else 0.0
+            e0 = round(min(1.0, float(np.sqrt(np.mean(arr[:half] * arr[:half]))) * 13.0 * gate), 3)
+            e1 = round(min(1.0, float(np.sqrt(np.mean(arr[half:] * arr[half:]))) * 13.0 * gate), 3)
+            chunk_ms = max(100, int(round(arr.size * 1000.0 / AUDIO_SR)))
+            with self._env_lock:
+                self._speech_env_ring.append((max(0, pts_ms - chunk_ms // 2), e0))
+                self._speech_env_ring.append((pts_ms, e1))
 
         if is_speech:
             if not self._voiced_buf:
@@ -335,7 +465,7 @@ class SileroAudioSegmenter:
             else:
                 self._voiced_buf.clear()
             self._silence_chunks = 0
-            spk_match, spk_sim, spk_cluster = self._check_speaker(payload)
+            spk_match, spk_sim, spk_cluster, spk_fp = self._check_speaker(payload)
             flushed = {
                 "pcm16": payload,
                 "pts_ms": seg_pts,
@@ -343,6 +473,7 @@ class SileroAudioSegmenter:
                 "speaker_match": spk_match,
                 "speaker_sim": spk_sim,
                 "speaker_cluster_id": spk_cluster,
+                "voiceprint": [round(float(v), 4) for v in spk_fp.tolist()] if spk_fp is not None else None,
             }
 
         return {

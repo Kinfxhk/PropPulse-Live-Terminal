@@ -160,6 +160,9 @@ class SubHostState(BaseModel):
     bbox: list[float] | None = None
     speaking: bool = False
     mouth_activity: float = 0.0
+    lip_sync_score: float = 0.0
+    speaker_source: str | None = None
+    facs_aus: list[str] = Field(default_factory=list)
     face_detected: bool = False
     calibrated: bool = False
     head_euler_deg: list[float] | None = None
@@ -200,8 +203,12 @@ class OverlayTelemetry(BaseModel):
     cheek_flush_delta: float | None = None
     lip_tension: float | None = None
     brow_tension: float | None = None
+    facs_aus: list[str] = Field(default_factory=list)
+    head_nod: bool = False
     pose_points_2d: list[list[float]] = Field(default_factory=list)
     hand_bboxes: list[list[float]] = Field(default_factory=list)
+    hand_points_2d: list[list[list[float]]] = Field(default_factory=list)
+    motion_metrics: dict[str, Any] = Field(default_factory=dict)
     voice_f0_hz: float | None = None
     voice_stress_pct: float | None = None
     ocr_snippet: str | None = None

@@ -99,6 +99,103 @@ def _compute_ear_mar(pts: np.ndarray) -> tuple[float, float]:
     return (round(ear, 4), round(mar, 4))
 
 
+def compute_av_lipsync(
+    mouth_hist: list[tuple[int, float]] | deque[tuple[int, float]],
+    audio_env: list[tuple[int, float]] | None,
+) -> tuple[float, bool]:
+    """
+    Audio-Visual Lip-Sync Cross-Correlation (pure NumPy, <0.2ms).
+    Correlates a face slot's mouth-opening envelope `(pts_ms, mouth_sig)` with the stream's
+    8 Hz speech-gated audio envelope across lag shifts (-200..+200 ms) to tolerate HLS/DASH mux jitter.
+    Returns `(lip_sync_score in [0, 1], audio_is_active)`.
+    """
+    if not audio_env or len(audio_env) < 5:
+        return (0.0, False)
+    a_pts = np.array([p[0] for p in audio_env], dtype=np.float64)
+    a_val = np.array([p[1] for p in audio_env], dtype=np.float32)
+    a_order = np.argsort(a_pts)
+    a_pts = a_pts[a_order]
+    a_val = a_val[a_order]
+
+    audio_active = bool(float(np.max(a_val)) >= 0.10 and float(np.mean(a_val)) >= 0.03)
+    if not audio_active or not mouth_hist or len(mouth_hist) < 4:
+        return (0.0, audio_active)
+
+    m_pts = np.array([p[0] for p in mouth_hist], dtype=np.float64)
+    m_val = np.array([p[1] for p in mouth_hist], dtype=np.float32)
+    m_order = np.argsort(m_pts)
+    m_pts = m_pts[m_order]
+    m_val = m_val[m_order]
+
+    # Common overlapping PTS window on a 100ms grid
+    t0 = max(float(m_pts[0]), float(a_pts[0]))
+    t1 = min(float(m_pts[-1]), float(a_pts[-1]))
+    if (t1 - t0) < 600.0:
+        return (0.0, audio_active)
+
+    grid = np.arange(t0, t1 + 1.0, 100.0, dtype=np.float64)
+    if grid.size < 6:
+        return (0.0, audio_active)
+
+    m_seq = np.interp(grid, m_pts, m_val).astype(np.float32)
+    if float(np.max(m_seq)) < 0.10:
+        return (0.0, True)
+
+    best_score = 0.0
+    m_std = float(np.std(m_seq))
+    m_z = (m_seq - float(np.mean(m_seq))) / (m_std + 1e-5)
+
+    for lag_ms in (-200.0, -100.0, 0.0, 100.0, 200.0):
+        a_seq = np.interp(grid + lag_ms, a_pts, a_val, left=0.0, right=0.0).astype(np.float32)
+        a_std = float(np.std(a_seq))
+        if m_std >= 0.02 and a_std >= 0.02:
+            a_z = (a_seq - float(np.mean(a_seq))) / (a_std + 1e-5)
+            corr = max(0.0, float(np.mean(m_z * a_z)))
+        else:
+            corr = 0.0
+        # Co-activity gate prevents noise on a barely moving mouth from scoring high
+        co_act = float(np.mean(np.minimum(m_seq, a_seq)))
+        peak_gate = min(1.0, float(np.max(m_seq)) / 0.25)
+        score = (corr * 0.65 + min(1.0, co_act * 2.1) * 0.35) * peak_gate
+        if score > best_score:
+            best_score = score
+
+    return (round(min(1.0, max(0.0, best_score)), 3), True)
+
+
+def _extract_facs_aus(
+    bs: dict[str, float],
+    *,
+    blinks_last_5s: int,
+    is_celebration_smile: bool,
+    micro_applicable: bool,
+    side_profile: bool,
+) -> list[str]:
+    """Map MediaPipe ARKit blendshapes to standardized FACS Action Units (zero extra compute)."""
+    if not micro_applicable or side_profile:
+        return []
+    aus: list[str] = []
+    brow_down = (bs.get("browDownLeft", 0.0) + bs.get("browDownRight", 0.0)) * 0.5
+    if brow_down >= 0.34:
+        aus.append("AU4")
+    smile_l = bs.get("mouthSmileLeft", 0.0)
+    smile_r = bs.get("mouthSmileRight", 0.0)
+    if (not is_celebration_smile) and abs(smile_l - smile_r) >= 0.22:
+        aus.append("AU12a")
+    frown = (bs.get("mouthFrownLeft", 0.0) + bs.get("mouthFrownRight", 0.0)) * 0.5
+    if frown >= 0.32:
+        aus.append("AU15")
+    stretch = (bs.get("mouthStretchLeft", 0.0) + bs.get("mouthStretchRight", 0.0)) * 0.5
+    if stretch >= 0.30:
+        aus.append("AU20")
+    press = (bs.get("mouthPressLeft", 0.0) + bs.get("mouthPressRight", 0.0)) * 0.5
+    if press >= 0.32 or bs.get("mouthRollLower", 0.0) >= 0.36:
+        aus.append("AU24")
+    if blinks_last_5s >= 3:
+        aus.append("AU45")
+    return aus
+
+
 def _measure_region_a_star(bgr: np.ndarray, pts_px: np.ndarray, idxs: list[int], min_luma: int = 20) -> float | None:
     h, w = bgr.shape[:2]
     poly = np.clip(pts_px[idxs].astype(np.int32), [0, 0], [w - 1, h - 1])
@@ -283,7 +380,9 @@ class PersonFaceSlot:
         self._brow_hist: deque[float] = deque(maxlen=240)
         self._ear_hist: deque[float] = deque(maxlen=180)
         self._yaw_hist: deque[tuple[float, float]] = deque(maxlen=36)
+        self._pitch_hist: deque[tuple[float, float]] = deque(maxlen=36)
         self._mar_hist: deque[tuple[float, float]] = deque(maxlen=18)
+        self._mouth_env_hist: deque[tuple[int, float]] = deque(maxlen=40)
         self._blink_times: deque[float] = deque(maxlen=60)
         self._blink_state: str = "open"
         self._blink_start_s: float = 0.0
@@ -306,6 +405,7 @@ class PersonFaceSlot:
         frame_w: int,
         frame_h: int,
         t_s: float,
+        pts_ms: int | None = None,
         cam_kind_override: str | None = None,
     ) -> dict[str, Any]:
         xs = pts_full_norm[:, 0]
@@ -326,7 +426,9 @@ class PersonFaceSlot:
         if t_s < self._last_t_s:
             self._blink_times.clear()
             self._yaw_hist.clear()
+            self._pitch_hist.clear()
             self._mar_hist.clear()
+            self._mouth_env_hist.clear()
             self._blink_state = "open"
             self._static_since_s = None
             dt_frame = 0.25
@@ -389,6 +491,9 @@ class PersonFaceSlot:
         recent_mar = [m for ts, m in self._mar_hist if 0.0 <= (t_s - ts) <= 1.6]
         mar_std = float(np.std(recent_mar)) if len(recent_mar) >= 3 else 0.0
         mouth_activity = round(min(1.0, mar_std * 4.2 + max(0.0, (mar - 0.17) * 1.4) + jaw_open * 0.45), 3)
+        eff_pts_ms = int(pts_ms) if pts_ms is not None else int(max(0.0, t_s) * 1000.0)
+        mouth_env_sig = min(1.0, max(0.0, (mar - 0.08) * 2.2) * 0.55 + jaw_open * 0.90)
+        self._mouth_env_hist.append((eff_pts_ms, round(mouth_env_sig, 3)))
 
         if not side_profile and micro_applicable and ear > 0.12 and bs.get("eyeBlinkLeft", 0.0) < 0.25:
             self._ear_hist.append(ear)
@@ -457,6 +562,7 @@ class PersonFaceSlot:
                 if cheek_a is not None:
                     self._cheek_hist.append(cheek_a)
         self._yaw_hist.append((t_s, yaw))
+        self._pitch_hist.append((t_s, pitch))
 
         calibrated = self._frames_seen >= 30 and not face_too_small and micro_applicable
         lip_base = float(np.percentile(self._lip_hist, 25)) if len(self._lip_hist) >= 15 else 0.15
@@ -480,6 +586,30 @@ class PersonFaceSlot:
             if sign_flips >= 2 and (max(yaws_only) - min(yaws_only)) >= 9.0:
                 head_shake = True
 
+        recent_p = [(ts, p) for ts, p in self._pitch_hist if 0.0 <= (t_s - ts) <= 2.2]
+        head_nod = False
+        if micro_applicable and len(recent_p) >= 5 and fps_est >= 3.0:
+            p_vels = []
+            for i in range(1, len(recent_p)):
+                dt_p = recent_p[i][0] - recent_p[i - 1][0]
+                if 0.03 <= dt_p <= 0.6:
+                    p_vels.append((recent_p[i][1] - recent_p[i - 1][1]) / dt_p)
+            p_flips = 0
+            for i in range(1, len(p_vels)):
+                if p_vels[i - 1] * p_vels[i] < -(18.0 * 18.0):
+                    p_flips += 1
+            pitches_only = [p for _, p in recent_p]
+            if p_flips >= 2 and (max(pitches_only) - min(pitches_only)) >= 7.5:
+                head_nod = True
+
+        facs_aus = _extract_facs_aus(
+            bs,
+            blinks_last_5s=blinks_last_5s,
+            is_celebration_smile=is_celebration_smile,
+            micro_applicable=micro_applicable,
+            side_profile=side_profile,
+        )
+
         hud_pts = [[round(float(pts_full_norm[i, 0]), 4), round(float(pts_full_norm[i, 1]), 4)] for i in HUD_CONTOUR_IDX if i < len(pts_full_norm)]
 
         self.last_result = {
@@ -496,6 +626,9 @@ class PersonFaceSlot:
             "ear": ear,
             "mar": mar,
             "mouth_activity": mouth_activity,
+            "lip_sync_score": 0.0,
+            "speaker_source": None,
+            "facs_aus": facs_aus,
             "blink_rate_pm": blink_rate_pm,
             "blinks_last_5s": blinks_last_5s,
             "cheek_flush_delta": cheek_flush_delta if micro_applicable else None,
@@ -506,6 +639,7 @@ class PersonFaceSlot:
             "smile_asymmetry": smile_asym if micro_applicable else 0.0,
             "gaze_aversion": gaze_aversion,
             "head_shake": head_shake,
+            "head_nod": head_nod,
             "side_profile": side_profile,
             "face_too_small": face_too_small,
         }
@@ -712,7 +846,14 @@ class FaceLiveAdapter:
             rois.append([round(rx0, 3), round(ry0, 3), round(rx1 - rx0, 3), round(ry1 - ry0, 3)])
         return rois[:4]
 
-    def process_frame(self, bgr: np.ndarray, t_s: float, user_webcam_roi: list[float] | None = None) -> dict[str, Any]:
+    def process_frame(
+        self,
+        bgr: np.ndarray,
+        t_s: float,
+        user_webcam_roi: list[float] | None = None,
+        audio_env: list[tuple[int, float]] | None = None,
+        pts_ms: int | None = None,
+    ) -> dict[str, Any]:
         if self.landmarker is None or bgr is None or bgr.size == 0:
             return {
                 "face_detected": False,
@@ -836,8 +977,11 @@ class FaceLiveAdapter:
                 frame_w=w,
                 frame_h=h,
                 t_s=t_s,
+                pts_ms=pts_ms,
                 cam_kind_override=self.cam_kind_override,
             )
+            ls_score, _ = compute_av_lipsync(slot._mouth_env_hist, audio_env)
+            sres["lip_sync_score"] = ls_score
             slot_results.append(sres)
 
         # Prune stale slots unseen for > 18 seconds
@@ -870,20 +1014,46 @@ class FaceLiveAdapter:
             ry1 = min(1.0, pby0 + pbh + pad_y * 1.3)
             self.auto_webcam_roi = [round(rx0, 3), round(ry0, 3), round(rx1 - rx0, 3), round(ry1 - ry0, 3)]
 
-        # Identify most active speaker slot by mouth energy (top-to-bottom spatial ordering for UI!)
+        # Identify active speaker slot using Audio-Visual Lip-Sync first, then mouth-energy fallback!
         sorted_slots = sorted(slot_results, key=lambda r: (round(r["face_bbox"][1], 1), r["face_bbox"][0]))
-        top_mouth = max(sorted_slots, key=lambda r: r["mouth_activity"])
-        active_speaker_slot_id = top_mouth["slot_id"] if top_mouth["mouth_activity"] >= 0.085 else None
+        _, audio_active = compute_av_lipsync([], audio_env)
+        active_speaker_slot_id: str | None = None
+        speaker_source: str | None = None
+
+        if audio_active:
+            ranked_ls = sorted(sorted_slots, key=lambda r: float(r.get("lip_sync_score", 0.0)), reverse=True)
+            best_ls = float(ranked_ls[0].get("lip_sync_score", 0.0))
+            second_ls = float(ranked_ls[1].get("lip_sync_score", 0.0)) if len(ranked_ls) >= 2 else 0.0
+            if best_ls >= 0.32 and (len(ranked_ls) == 1 or (best_ls - second_ls) >= 0.05 or second_ls < 0.28):
+                active_speaker_slot_id = ranked_ls[0]["slot_id"]
+                speaker_source = "av_lipsync"
+            elif all(float(r.get("lip_sync_score", 0.0)) < 0.20 and float(r.get("mouth_activity", 0.0)) < 0.14 for r in sorted_slots):
+                active_speaker_slot_id = None
+                speaker_source = "offcam_guest"
+            else:
+                top_mouth = max(sorted_slots, key=lambda r: r["mouth_activity"])
+                if top_mouth["mouth_activity"] >= 0.11:
+                    active_speaker_slot_id = top_mouth["slot_id"]
+                    speaker_source = "mouth_only"
+        else:
+            top_mouth = max(sorted_slots, key=lambda r: r["mouth_activity"])
+            if top_mouth["mouth_activity"] >= 0.085:
+                active_speaker_slot_id = top_mouth["slot_id"]
+                speaker_source = "mouth_only"
 
         sub_hosts_compact = []
         for idx, sr in enumerate(sorted_slots):
+            is_spk = sr["slot_id"] == active_speaker_slot_id
             sub_hosts_compact.append({
                 "slot_id": sr["slot_id"],
                 "label": f"Host #{idx + 1}",
                 "cam_kind": sr["cam_kind"],
                 "bbox": sr["face_bbox"],
-                "speaking": sr["slot_id"] == active_speaker_slot_id,
+                "speaking": is_spk,
                 "mouth_activity": sr["mouth_activity"],
+                "lip_sync_score": float(sr.get("lip_sync_score", 0.0)),
+                "speaker_source": speaker_source if is_spk else None,
+                "facs_aus": list(sr.get("facs_aus") or []),
                 "face_detected": True,
                 "calibrated": sr["calibrated"],
                 "head_euler_deg": sr["head_euler_deg"],
@@ -899,4 +1069,5 @@ class FaceLiveAdapter:
         out["webcam_roi"] = user_webcam_roi or self.auto_webcam_roi
         out["sub_hosts"] = sub_hosts_compact
         out["active_speaker_slot_id"] = active_speaker_slot_id
+        out["speaker_source"] = speaker_source
         return out

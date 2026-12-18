@@ -1058,6 +1058,127 @@ class TestPropPulseCore(unittest.TestCase):
         self.assertIn("21480.25", chat_res["answer"])
         self.assertIn("VWAP bounce", chat_res["answer"])
 
+    def test_v32_av_lipsync_voicebook_facs_and_4tier_speaker_attribution(self):
+        import asyncio
+        from collections import deque
+        import numpy as np
+        from backend.face_live_adapter import _extract_facs_aus, compute_av_lipsync
+        from backend.vad_audio import AUDIO_SR, SpeakerVoiceBook, compute_log_band_fingerprint
+
+        # 1. Audio-Visual Lip-Sync correlation: in-sync speaker (even with +100ms mux jitter) beats silent & out-of-sync co-hosts
+        pts = list(range(1000, 3200, 125))
+        # Modulated syllable envelope (speaking bursts at ~1.5 Hz)
+        audio_env = [(t, round(0.15 + 0.70 * max(0.0, float(np.sin(2.0 * np.pi * (t - 1000) / 700.0))), 3)) for t in pts]
+        # Host A: mouth opens in sync with +100ms mux lag
+        mouth_host_a = [(t + 100, round(0.08 + 0.65 * max(0.0, float(np.sin(2.0 * np.pi * (t - 1000) / 700.0))), 3)) for t in pts[::2]]
+        # Host B: silent co-host (mouth barely closed)
+        mouth_host_b = [(t, 0.03) for t in pts[::2]]
+        # Host C: chewing/yawning out-of-phase (180 deg inverted)
+        mouth_host_c = [(t, round(0.08 + 0.50 * max(0.0, float(np.sin(2.0 * np.pi * (t - 1000) / 700.0 + np.pi))), 3)) for t in pts[::2]]
+
+        ls_a, active_a = compute_av_lipsync(mouth_host_a, audio_env)
+        ls_b, active_b = compute_av_lipsync(mouth_host_b, audio_env)
+        ls_c, active_c = compute_av_lipsync(mouth_host_c, audio_env)
+        self.assertTrue(active_a and active_b and active_c)
+        self.assertGreaterEqual(ls_a, 0.65)
+        self.assertLessEqual(ls_b, 0.05)
+        self.assertGreater(ls_a - ls_c, 0.35)
+
+        # 2. 22-D Acoustic Voiceprint & SpeakerVoiceBook separates distinct voices even off-camera
+        t_arr = np.arange(int(AUDIO_SR * 1.2), dtype=np.float32) / AUDIO_SR
+        # Low-pitched host A (~115 Hz + low formants) vs higher-pitched host B (~215 Hz + bright formants)
+        pcm_a = (0.25 * np.sin(2 * np.pi * 115 * t_arr) + 0.14 * np.sin(2 * np.pi * 345 * t_arr) + 0.06 * np.sin(2 * np.pi * 690 * t_arr)).astype(np.float32)
+        pcm_b = (0.20 * np.sin(2 * np.pi * 215 * t_arr) + 0.18 * np.sin(2 * np.pi * 1100 * t_arr) + 0.12 * np.sin(2 * np.pi * 2600 * t_arr)).astype(np.float32)
+        fp_a = compute_log_band_fingerprint(pcm_a)
+        fp_b = compute_log_band_fingerprint(pcm_b)
+        self.assertIsNotNone(fp_a)
+        self.assertIsNotNone(fp_b)
+        self.assertEqual(fp_a.size, 22)
+        self.assertLess(float(np.dot(fp_a, fp_b)), 0.75)
+
+        vb = SpeakerVoiceBook()
+        vb.bind("Alice", fp_a, confidence=0.88)
+        vb.bind("Bob", fp_b, confidence=0.85)
+        # Slightly noisy variant of Alice's voice -> matches Alice cleanly
+        rng = np.random.default_rng(42)
+        fp_a2 = compute_log_band_fingerprint((pcm_a + rng.normal(0, 0.015, pcm_a.size)).astype(np.float32))
+        id_a, sim_a = vb.identify(fp_a2)
+        self.assertEqual(id_a, "Alice")
+        self.assertGreaterEqual(sim_a, 0.85)
+        id_b, sim_b = vb.identify(fp_b)
+        self.assertEqual(id_b, "Bob")
+        self.assertGreaterEqual(sim_b, 0.90)
+
+        # 3. FACS Action Units extraction + side-profile / avatar suppression
+        bs_tense = {
+            "browDownLeft": 0.48, "browDownRight": 0.44,
+            "mouthSmileLeft": 0.38, "mouthSmileRight": 0.05,
+            "mouthFrownLeft": 0.40, "mouthFrownRight": 0.36,
+            "mouthPressLeft": 0.42, "mouthPressRight": 0.38,
+        }
+        aus = _extract_facs_aus(bs_tense, blinks_last_5s=4, is_celebration_smile=False, micro_applicable=True, side_profile=False)
+        for expected_au in ("AU4", "AU12a", "AU15", "AU24", "AU45"):
+            self.assertIn(expected_au, aus)
+        self.assertEqual(
+            _extract_facs_aus(bs_tense, blinks_last_5s=4, is_celebration_smile=False, micro_applicable=True, side_profile=True),
+            [],
+        )
+        self.assertEqual(
+            _extract_facs_aus(bs_tense, blinks_last_5s=4, is_celebration_smile=False, micro_applicable=False, side_profile=False),
+            [],
+        )
+
+        # 4. End-to-end 4-tier speaker attribution in orchestrator state (AV Lip-Sync -> Voiceprint off-cam -> Off-cam Guest)
+        from backend.orchestrator import state as orch
+        cid = "ch_desk_av_unit"
+        orch.tiles[cid] = TileState(
+            channel_id=cid,
+            channel_name="Studio Desk",
+            active_host_name="Studio Desk",
+            is_live=True,
+            source_kind="live",
+            sub_hosts=[
+                SubHostState(slot_id="slot_0", label="Alice", face_detected=True),
+                SubHostState(slot_id="slot_1", label="Bob", face_detected=True),
+            ],
+        )
+        try:
+            # Step A: AV Lip-Sync shows Alice talking across 1.6s window -> binds Alice voiceprint!
+            orch._pts_ring[cid] = deque([
+                (2000, {"sub_hosts": [{"slot_id": "slot_0", "lip_sync_score": 0.84, "mouth_activity": 0.45}, {"slot_id": "slot_1", "lip_sync_score": 0.04, "mouth_activity": 0.02}], "speaker_source": "av_lipsync"}, {}, {}),
+                (2500, {"sub_hosts": [{"slot_id": "slot_0", "lip_sync_score": 0.78, "mouth_activity": 0.39}, {"slot_id": "slot_1", "lip_sync_score": 0.05, "mouth_activity": 0.03}], "speaker_source": "av_lipsync"}, {}, {}),
+            ], maxlen=60)
+            rec1 = asyncio.run(orch.process_transcript(cid, "I am watching NQ support right here", "en", 2000, voiceprint=fp_a))
+            self.assertEqual(rec1["trader_name"], "Alice")
+            self.assertEqual(rec1["speaker_source"], "av_lipsync")
+
+            # Step B: Stream switches to full-screen chart (no faces visible!) -> Alice's voiceprint STILL attributes to Alice!
+            orch._pts_ring[cid] = deque([
+                (6000, {"sub_hosts": [], "speaker_source": None}, {}, {}),
+            ], maxlen=60)
+            rec2 = asyncio.run(orch.process_transcript(cid, "Still liking NQ upside on this pullback", "en", 6000, voiceprint=fp_a2))
+            self.assertEqual(rec2["trader_name"], "Alice")
+            self.assertEqual(rec2["speaker_source"], "voiceprint")
+
+            # Step C: Both hosts visible & totally silent, unfamiliar off-cam guest voice speaks -> marked [旁白/來賓]!
+            orch._pts_ring[cid] = deque([
+                (9000, {"sub_hosts": [{"slot_id": "slot_0", "lip_sync_score": 0.02, "mouth_activity": 0.02}, {"slot_id": "slot_1", "lip_sync_score": 0.03, "mouth_activity": 0.01}], "speaker_source": "offcam_guest"}, {}, {}),
+                (9500, {"sub_hosts": [{"slot_id": "slot_0", "lip_sync_score": 0.01, "mouth_activity": 0.02}, {"slot_id": "slot_1", "lip_sync_score": 0.02, "mouth_activity": 0.01}], "speaker_source": "offcam_guest"}, {}, {}),
+            ], maxlen=60)
+            rec3 = asyncio.run(orch.process_transcript(cid, "Going short 10 NQ right now", "en", 9000, speaker_match="other", voiceprint=fp_b))
+            self.assertEqual(rec3["speaker_source"], "offcam_guest")
+            self.assertTrue(rec3["text"].startswith("[旁白/來賓]"))
+            self.assertFalse(rec3["is_trade_related"])
+        finally:
+            orch.tiles.pop(cid, None)
+            orch._pts_ring.pop(cid, None)
+            orch._voicebooks.pop(cid, None)
+            orch._recent_asr_dedup.pop(cid, None)
+            with orch.store._lock:
+                orch.store._db.execute("DELETE FROM utterances WHERE channel_id = ?", (cid,))
+                orch.store._db.execute("DELETE FROM tracking_judgments WHERE channel_id = ?", (cid,))
+                orch.store._db.commit()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -196,7 +196,9 @@ class LocalStore:
                     congruence_level TEXT DEFAULT '！',
                     is_trade_related INTEGER DEFAULT 0,
                     conflict_reason TEXT,
-                    source_kind TEXT NOT NULL DEFAULT 'unknown'
+                    source_kind TEXT NOT NULL DEFAULT 'unknown',
+                    speaker_source TEXT,
+                    speaker_confidence REAL
                 );
                 CREATE INDEX IF NOT EXISTS idx_utt_ts ON utterances(timestamp_utc DESC);
                 CREATE INDEX IF NOT EXISTS idx_utt_sess_ts ON utterances(session_id, timestamp_utc DESC);
@@ -313,6 +315,11 @@ class LocalStore:
                 cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if "source_kind" not in cols:
                     conn.execute(f"ALTER TABLE {tbl} ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'unknown'")
+                if tbl == "utterances":
+                    if "speaker_source" not in cols:
+                        conn.execute("ALTER TABLE utterances ADD COLUMN speaker_source TEXT")
+                    if "speaker_confidence" not in cols:
+                        conn.execute("ALTER TABLE utterances ADD COLUMN speaker_confidence REAL")
                 if tbl == "observed_trades":
                     if "pnl_scope" not in cols:
                         conn.execute("ALTER TABLE observed_trades ADD COLUMN pnl_scope TEXT DEFAULT 'trade'")
@@ -506,6 +513,8 @@ class LocalStore:
             "is_trade_related": bool(item.get("is_trade_related", False)),
             "conflict_reason": item.get("conflict_reason"),
             "source_kind": item.get("source_kind", "unknown"),
+            "speaker_source": item.get("speaker_source"),
+            "speaker_confidence": item.get("speaker_confidence"),
         }
         with self._lock:
             self._db.execute(
@@ -513,15 +522,15 @@ class LocalStore:
                 INSERT INTO utterances
                     (id, session_id, timestamp_utc, stream_pts_ms, channel_id, trader_name, language,
                      text, instrument, direction, status_light, congruence_score, congruence_level,
-                     is_trade_related, conflict_reason, source_kind)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     is_trade_related, conflict_reason, source_kind, speaker_source, speaker_confidence)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec["id"], rec["session_id"], rec["timestamp_utc"], rec["stream_pts_ms"],
                     rec["channel_id"], rec["trader_name"], rec["language"], rec["text"],
                     rec["instrument"], rec["direction"], rec["status_light"], rec["congruence_score"],
                     rec["congruence_level"], int(rec["is_trade_related"]), rec["conflict_reason"],
-                    rec["source_kind"],
+                    rec["source_kind"], rec["speaker_source"], rec["speaker_confidence"],
                 ),
             )
             self._db.commit()

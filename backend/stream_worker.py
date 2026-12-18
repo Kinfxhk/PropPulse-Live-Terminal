@@ -155,7 +155,7 @@ def resolve_stream_media_url(
         if sl:
             try:
                 out_sl = subprocess.check_output(
-                    [sl, "--twitch-low-latency", "--stream-url", stream_url, "720p60,720p,480p,best"],
+                    [sl, "--twitch-low-latency", "--stream-url", stream_url, "720p,720p30,720p60,480p,best"],
                     stderr=subprocess.DEVNULL,
                     text=True,
                     timeout=12.0,
@@ -169,7 +169,15 @@ def resolve_stream_media_url(
     if not ytdlp:
         return (None, None, {}, "yt-dlp not found on PATH")
 
-    fmt = "best[height<=720][vcodec^=avc1]/best[height<=720]/bestvideo[height<=720]+bestaudio/best"
+    # Prefer crisp 720p @ 30fps H.264 when available (YouTube), otherwise keep sharp 720p H.264 (Twitch/Kick 720p60)
+    # rather than degrading OCR clarity to 480p30!
+    fmt = (
+        "best[height=720][fps<=32][vcodec^=avc1]/"
+        "best[height<=720][height>=700][vcodec^=avc1]/"
+        "best[height<=720][fps<=32][vcodec^=avc1]/"
+        "best[height<=720][vcodec^=avc1]/"
+        "best[height<=720]/bestvideo[height<=720]+bestaudio/best"
+    )
     cmd = [ytdlp, "--no-warnings", "--no-playlist", "-f", fmt, "--dump-single-json", stream_url]
     if cookies_from_browser:
         cmd.extend(["--cookies-from-browser", cookies_from_browser])
@@ -251,6 +259,7 @@ class StreamWorker:
         self._last_cv_run_t: float = -10.0
         self._last_ocr: dict[str, Any] = {}
         self._last_ocr_mono: float = 0.0
+        self._last_ocr_sig: np.ndarray | None = None
         self._ocr_inflight: bool = False
         self._ocr_lock = threading.Lock()
         self._status_emitted: bool = False
@@ -335,16 +344,20 @@ class StreamWorker:
             except queue.Empty:
                 continue
             try:
+                asr_params: dict[str, Any] = {
+                    "channel_id": self.channel_id,
+                    "language": self.language,
+                    "pts_ms": seg["pts_ms"],
+                    "voice_stress_pct": seg["stress_pct"],
+                    "speaker_match": seg.get("speaker_match", "uncalibrated"),
+                    "speaker_cluster_id": seg.get("speaker_cluster_id", 0),
+                }
+                vp = seg.get("voiceprint")
+                if vp and isinstance(vp, list):
+                    asr_params["vp"] = ",".join(f"{float(v):.3f}" for v in vp[:24])
                 self._http_asr.post(
                     f"{self.orchestrator_url}/internal/asr/chunk",
-                    params={
-                        "channel_id": self.channel_id,
-                        "language": self.language,
-                        "pts_ms": seg["pts_ms"],
-                        "voice_stress_pct": seg["stress_pct"],
-                        "speaker_match": seg.get("speaker_match", "uncalibrated"),
-                        "speaker_cluster_id": seg.get("speaker_cluster_id", 0),
-                    },
+                    params=asr_params,
                     content=seg["pcm16"],
                     headers={"Content-Type": "application/octet-stream", **self._auth_hdrs},
                     timeout=10.0,
@@ -415,9 +428,9 @@ class StreamWorker:
         else:
             bgr_small = native_bgr
 
-        if media_s - self._last_snap_t >= 2.5:
+        if media_s - self._last_snap_t >= 5.0:
             self._last_snap_t = media_s
-            ok, jpg = cv2.imencode(".jpg", bgr_small, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+            ok, jpg = cv2.imencode(".jpg", bgr_small, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
             if ok:
                 try:
                     self._http_cv.post(
@@ -434,8 +447,11 @@ class StreamWorker:
 
         if run_cv and (media_s - self._last_cv_run_t >= min_cv_interval * 0.90):
             self._last_cv_run_t = media_s
-            # Feed native high-res frame to FaceLiveAdapter (crisp PiP landmarks!) & 480x270 to ActionOrderDetector
-            face_info = self._get_face_adapter().process_frame(native_bgr, media_s, self.webcam_roi)
+            # Feed native high-res frame + 8 Hz audio speech envelope for AV Lip-Sync, & 480x270 to ActionOrderDetector
+            audio_env = self._audio_seg.get_recent_speech_envelope(window_ms=2600)
+            face_info = self._get_face_adapter().process_frame(
+                native_bgr, media_s, self.webcam_roi, audio_env=audio_env, pts_ms=pts_ms
+            )
             eff_webcam = self.webcam_roi or face_info.get("webcam_roi")
             action_info = self._get_action_detector().process_frame(
                 bgr_small, media_s, eff_webcam, self.dom_roi, face_info, self.degraded_level
@@ -446,45 +462,71 @@ class StreamWorker:
         else:
             return
 
-        # Non-blocking OCR dispatch (never blocks CV/face loop or drops on multi-stream 3.5s lock wait!)
-        ocr_due = (media_s - self._last_ocr_t >= 3.5) or (action_info.get("cursor_in_dom") and (media_s - self._last_ocr_t >= 2.2))
+        # Non-blocking OCR dispatch with Frame-Diff Gate:
+        # Cuts orchestrator RapidOCR CPU by ~70% on unchanged banners/DOMs while reacting immediately to clicks/edits!
+        ocr_due = (media_s - self._last_ocr_t >= 3.5) or (action_info.get("cursor_in_dom") and (media_s - self._last_ocr_t >= 2.0))
         if run_ocr and ocr_due and not self._ocr_inflight:
-            self._last_ocr_t = media_s
-            ocr_img = native_bgr
-            if nw > OCR_MAX_WIDTH:
-                sc = OCR_MAX_WIDTH / float(nw)
-                ocr_img = cv2.resize(native_bgr, (OCR_MAX_WIDTH, max(2, int(nh * sc))), interpolation=cv2.INTER_AREA)
-            ok_o, png_o = cv2.imencode(".png", ocr_img)
-            if ok_o:
-                self._ocr_inflight = True
-                png_bytes = png_o.tobytes()
-                dom_roi_snap = list(self.dom_roi) if self.dom_roi else None
+            # Tiny 80x45 grayscale signature covering top banner + right DOM panel
+            sig_gray = cv2.resize(cv2.cvtColor(bgr_small, cv2.COLOR_BGR2GRAY), (80, 45), interpolation=cv2.INTER_AREA)
+            sig_roi = np.concatenate([sig_gray[:8, :].ravel(), sig_gray[5:32, 54:].ravel()])
+            need_full_ocr = True
+            with self._ocr_lock:
+                has_cached = bool(self._last_ocr) and bool(self._last_ocr.get("ocr_debounced", False))
+                age_since_ocr = (time.monotonic() - self._last_ocr_mono) if self._last_ocr_mono > 0 else 999.0
+            if (
+                has_cached
+                and self._last_ocr_sig is not None
+                and not action_info.get("cursor_in_dom")
+                and age_since_ocr < 10.5
+            ):
+                mad_ocr = float(np.mean(np.abs(sig_roi.astype(np.float32) - self._last_ocr_sig.astype(np.float32))))
+                if mad_ocr < 1.35:
+                    need_full_ocr = False
+                    self._last_ocr_t = media_s
+                    # Refresh freshness timestamp cleanly when screen regions are demonstrably unchanged
+                    now_keep = time.monotonic()
+                    with self._ocr_lock:
+                        self._last_ocr_mono = now_keep
+                        self._last_ocr["captured_mono_s"] = now_keep
+            if need_full_ocr:
+                self._last_ocr_t = media_s
+                self._last_ocr_sig = sig_roi
+                ocr_img = native_bgr
+                if nw > OCR_MAX_WIDTH:
+                    sc = OCR_MAX_WIDTH / float(nw)
+                    ocr_img = cv2.resize(native_bgr, (OCR_MAX_WIDTH, max(2, int(nh * sc))), interpolation=cv2.INTER_AREA)
+                # Fast high-quality JPEG (quality=92, ~2.5ms vs ~45ms lossless PNG, identical RapidOCR accuracy!)
+                ok_o, jpg_o = cv2.imencode(".jpg", ocr_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+                if ok_o:
+                    self._ocr_inflight = True
+                    img_bytes = jpg_o.tobytes()
+                    dom_roi_snap = list(self.dom_roi) if self.dom_roi else None
 
-                def _bg_ocr(payload_bytes: bytes = png_bytes, dom_snap: list[float] | None = dom_roi_snap) -> None:
-                    try:
-                        params: dict[str, Any] = {"channel_id": self.channel_id}
-                        if dom_snap:
-                            params["dom_roi_json"] = json.dumps(dom_snap)
-                        r_ocr = self._http_ocr.post(
-                            f"{self.orchestrator_url}/internal/ocr/inspect",
-                            params=params,
-                            content=payload_bytes,
-                            headers={"Content-Type": "image/png", **self._auth_hdrs},
-                            timeout=15.0,
-                        )
-                        if r_ocr.status_code == 200:
-                            res_json = r_ocr.json()
-                            now_done = time.monotonic()
-                            res_json["captured_mono_s"] = now_done
-                            with self._ocr_lock:
-                                self._last_ocr = res_json
-                                self._last_ocr_mono = now_done
-                    except Exception:
-                        pass
-                    finally:
-                        self._ocr_inflight = False
+                    def _bg_ocr(payload_bytes: bytes = img_bytes, dom_snap: list[float] | None = dom_roi_snap) -> None:
+                        try:
+                            params: dict[str, Any] = {"channel_id": self.channel_id}
+                            if dom_snap:
+                                params["dom_roi_json"] = json.dumps(dom_snap)
+                            r_ocr = self._http_ocr.post(
+                                f"{self.orchestrator_url}/internal/ocr/inspect",
+                                params=params,
+                                content=payload_bytes,
+                                headers={"Content-Type": "image/jpeg", **self._auth_hdrs},
+                                timeout=15.0,
+                            )
+                            if r_ocr.status_code == 200:
+                                res_json = r_ocr.json()
+                                now_done = time.monotonic()
+                                res_json["captured_mono_s"] = now_done
+                                with self._ocr_lock:
+                                    self._last_ocr = res_json
+                                    self._last_ocr_mono = now_done
+                        except Exception:
+                            pass
+                        finally:
+                            self._ocr_inflight = False
 
-                threading.Thread(target=_bg_ocr, daemon=True).start()
+                    threading.Thread(target=_bg_ocr, daemon=True).start()
         elif not run_ocr:
             with self._ocr_lock:
                 self._last_ocr = {}

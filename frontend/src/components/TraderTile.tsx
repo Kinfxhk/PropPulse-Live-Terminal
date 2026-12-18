@@ -265,8 +265,8 @@ const TraderTileInner: React.FC<Props> = ({
               const end = video.buffered.end(lastIdx);
               const latestStart = video.buffered.start(lastIdx);
               const start = video.buffered.start(0);
-              if (video.currentTime < latestStart - 0.05 || end - video.currentTime > 3.5) {
-                video.currentTime = Math.max(latestStart, end - 0.15);
+              if (video.currentTime < latestStart - 0.05 || end - video.currentTime > 5.0) {
+                video.currentTime = Math.max(latestStart, end - 0.35);
               }
               if (end - start > 14 && video.currentTime - start > 8) {
                 sb.remove(start, Math.max(start, video.currentTime - 3));
@@ -436,12 +436,12 @@ const TraderTileInner: React.FC<Props> = ({
       onReportClientLag(tile.channel_id, lag);
 
       if (settings.auto_soft_catchup) {
-        if (lag > 4.5) {
-          v.currentTime = Math.max(latestStart, end - 0.15);
+        if (lag > 5.5) {
+          v.currentTime = Math.max(latestStart, end - 0.35);
           v.playbackRate = 1.0;
-        } else if (lag > 1.5) {
-          v.playbackRate = 1.25;
-        } else if (lag < 0.4 && v.playbackRate !== 1.0) {
+        } else if (lag > 2.2) {
+          v.playbackRate = 1.08;
+        } else if (lag < 0.75 && v.playbackRate !== 1.0) {
           v.playbackRate = 1.0;
         }
       }
@@ -717,6 +717,7 @@ const TraderTileInner: React.FC<Props> = ({
         background: "var(--paper)",
         borderColor: tileBorderColor,
         boxShadow: highlighted ? "0 0 0 2px var(--accent)" : undefined,
+        contain: "layout paint style",
       }}
     >
       {/* Ultra-Tight 28px Tile Header */}
@@ -989,6 +990,7 @@ const TraderTileInner: React.FC<Props> = ({
               playsInline
               muted={muted}
               className="h-full w-full object-contain"
+              style={{ transform: "translateZ(0)", willChange: "transform" }}
             />
             {!mseActive && (
               <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/85 text-xs text-neutral-300">
@@ -1360,6 +1362,24 @@ const TraderTileInner: React.FC<Props> = ({
                   <span className="font-semibold" style={{ color: "var(--ink)" }}>
                     {sh.label}
                   </span>
+                  {sh.speaking && sh.speaker_source === "av_lipsync" && (sh.lip_sync_score ?? 0) >= 0.2 && (
+                    <span
+                      className="rounded px-1 text-[9px] font-semibold"
+                      style={{ background: "var(--up-bg)", color: "var(--up)" }}
+                      title={bi(lang, "影音唇同步驗證發言中", "Audio-Visual Lip-Sync Verified Speaker")}
+                    >
+                      AV {Math.round((sh.lip_sync_score ?? 0) * 100)}%
+                    </span>
+                  )}
+                  {sh.speaking && sh.speaker_source === "voiceprint" && (
+                    <span
+                      className="rounded px-1 text-[9px] font-semibold"
+                      style={{ background: "var(--selected)", color: "var(--accent)" }}
+                      title={bi(lang, "聲紋識別發言中", "Voiceprint Matched Speaker")}
+                    >
+                      VP
+                    </span>
+                  )}
                   {sh.cam_kind === "avatar_2d_vtuber" && <span style={{ color: "var(--warn)" }}>VT</span>}
                   {inPos ? (
                     <span className="font-semibold" style={{ color: sh.direction === "LONG" ? "var(--up)" : "var(--down)" }}>
@@ -1413,6 +1433,47 @@ const TraderTileInner: React.FC<Props> = ({
               {bi(lang, "動作依據：", "Action Evidence: ")}
               {tile.action.signals.map((s) => tServerText(lang, s)).join(" · ") || "—"}
             </div>
+            {((tile.overlay.facs_aus && tile.overlay.facs_aus.length > 0) ||
+              (tile.overlay.motion_metrics && Object.keys(tile.overlay.motion_metrics).length > 0)) && (
+              <div className="pp-mono flex flex-wrap items-center gap-1.5 text-[10px]">
+                {tile.overlay.facs_aus && tile.overlay.facs_aus.length > 0 && (
+                  <span
+                    className="rounded px-1 py-px"
+                    style={{ background: "var(--bar)", color: "var(--warn)", border: "1px solid var(--rule)" }}
+                    title={bi(lang, "標準 FACS 臉部動作單元", "Standardized FACS Action Units")}
+                  >
+                    FACS {tile.overlay.facs_aus.join(" · ")}
+                  </span>
+                )}
+                {typeof tile.overlay.motion_metrics?.lean_pct === "number" && (
+                  <span style={{ color: "var(--soft)" }}>
+                    {bi(lang, "前傾", "Lean")} {tile.overlay.motion_metrics.lean_pct > 0 ? "+" : ""}
+                    {Math.round(tile.overlay.motion_metrics.lean_pct)}%
+                  </span>
+                )}
+                {typeof tile.overlay.motion_metrics?.wrist_speed === "number" &&
+                  tile.overlay.motion_metrics.wrist_speed > 0.01 && (
+                    <span style={{ color: "var(--soft)" }}>
+                      {bi(lang, "手腕速率", "Wrist")} {tile.overlay.motion_metrics.wrist_speed.toFixed(2)}
+                    </span>
+                  )}
+                {tile.overlay.motion_metrics?.recoil_back && (
+                  <span className="font-semibold" style={{ color: "var(--conflict)" }}>
+                    {bi(lang, "後仰退縮", "RECOIL")}
+                  </span>
+                )}
+                {tile.overlay.motion_metrics?.hands_up && (
+                  <span className="font-semibold" style={{ color: "var(--conflict)" }}>
+                    {bi(lang, "雙手舉高", "HANDS UP")}
+                  </span>
+                )}
+                {tile.overlay.motion_metrics?.hand_gesture && !tile.overlay.motion_metrics.hands_up && (
+                  <span style={{ color: "var(--accent)" }}>
+                    {tile.overlay.motion_metrics.hand_gesture.replace("_", " ").toUpperCase()}
+                  </span>
+                )}
+              </div>
+            )}
             {tile.overlay.ocr_snippet && (
               <div className="pp-mono truncate text-[10px]" title={tile.overlay.ocr_snippet}>
                 {bi(lang, "OCR 原文：", "OCR Snippet: ")}{tile.overlay.ocr_snippet}
