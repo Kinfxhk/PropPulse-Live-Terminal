@@ -16,9 +16,12 @@ interface TerminalStore {
   lockedOrder: string[];
   unmutedIds: string[];
   toastMsg: string | null;
+  settingsInFlight: number;
 
   applySnapshot: (snap: StateSnapshot) => void;
   patchSettingsOptimistic: (patch: Partial<UserSettings>) => UserSettings | null;
+  beginSettingsUpdate: () => void;
+  endSettingsUpdate: () => void;
   setInitialFeed: (speech: UtteranceItem[], judgments: JudgmentItem[]) => void;
   pushUtterance: (u: UtteranceItem) => void;
   pushJudgment: (j: JudgmentItem) => void;
@@ -52,6 +55,10 @@ function tileChanged(prev: TileState | undefined, next: TileState): boolean {
     prev.vlm_updated_utc !== next.vlm_updated_utc ||
     prev.pinned !== next.pinned ||
     prev.overlay_enabled !== next.overlay_enabled ||
+    prev.asr_active !== next.asr_active ||
+    prev.ocr_active !== next.ocr_active ||
+    prev.asr_override !== next.asr_override ||
+    prev.ocr_override !== next.ocr_override ||
     prev.size_tier !== next.size_tier ||
     prev.daily_pnl_text !== next.daily_pnl_text ||
     prev.unrealized_pnl_text !== next.unrealized_pnl_text ||
@@ -70,10 +77,14 @@ function tileChanged(prev: TileState | undefined, next: TileState): boolean {
     prev.latency.total_lag_s !== next.latency.total_lag_s ||
     prev.latency.state !== next.latency.state ||
     prev.worker.running !== next.worker.running ||
+    prev.worker.pid !== next.worker.pid ||
     prev.worker.restarts !== next.worker.restarts ||
     prev.worker.circuit_open !== next.worker.circuit_open ||
+    prev.worker.error !== next.worker.error ||
     prev.worker.rss_mb !== next.worker.rss_mb ||
     prev.worker.degraded_level !== next.worker.degraded_level ||
+    prev.overlay.webcam_roi?.join(",") !== next.overlay.webcam_roi?.join(",") ||
+    prev.overlay.dom_roi?.join(",") !== next.overlay.dom_roi?.join(",") ||
     prev.conflicts.length !== next.conflicts.length ||
     prev.congruence.display_text !== next.congruence.display_text ||
     prev.action.display_text !== next.action.display_text
@@ -98,6 +109,7 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   lockedOrder: [],
   unmutedIds: [],
   toastMsg: null,
+  settingsInFlight: 0,
 
   applySnapshot: (snap) =>
     set((state) => {
@@ -121,8 +133,13 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
         nextIds.some((id, idx) => id !== state.visibleIds[idx]);
 
       const demoStopped = Boolean(state.snapshot?.demo_active) && !snap.demo_active;
+      // Preserve in-flight optimistic settings so 4 Hz WebSocket snapshots never snap back checkboxes/sliders!
+      const effectiveSnap =
+        state.settingsInFlight > 0 && state.snapshot
+          ? { ...snap, settings: state.snapshot.settings }
+          : snap;
       return {
-        snapshot: snap,
+        snapshot: effectiveSnap,
         tilesById: mapChanged ? nextById : state.tilesById,
         visibleIds: idsChanged ? nextIds : state.visibleIds,
         ...(demoStopped
@@ -145,6 +162,8 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     set({ snapshot: { ...cur, settings: merged } });
     return merged;
   },
+  beginSettingsUpdate: () => set((s) => ({ settingsInFlight: s.settingsInFlight + 1 })),
+  endSettingsUpdate: () => set((s) => ({ settingsInFlight: Math.max(0, s.settingsInFlight - 1) })),
 
   setInitialFeed: (speech, judgments) => set({ speechItems: speech, judgments }),
   pushUtterance: (u) => set((s) => ({ speechItems: [u, ...s.speechItems].slice(0, 200) })),

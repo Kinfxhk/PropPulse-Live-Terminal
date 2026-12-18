@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import random
 import sys
@@ -24,6 +25,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import psutil
+
+worker_logger = logging.getLogger("proppulse.worker")
 
 from backend.platform_hw import (
     WindowsKillJob,
@@ -530,8 +533,9 @@ class StreamSupervisor:
                 msg = line.decode("utf-8", errors="replace").strip()
                 msg_lc = msg.lower()
                 # Case-insensitive so RuntimeError / ModuleNotFoundError / ValueError / MemoryError are captured!
-                if msg and ("error" in msg_lc or "exception" in msg_lc or "failed" in msg_lc):
+                if msg and ("error" in msg_lc or "exception" in msg_lc or "failed" in msg_lc or "traceback" in msg_lc):
                     slot.last_error = msg[-220:]
+                    worker_logger.warning("[worker:%s] %s", slot.channel_id, msg[-300:])
         except asyncio.CancelledError:
             return
         except Exception:

@@ -484,22 +484,30 @@ export const TopConsensusBar: React.FC<Props> = ({
             <MoreHorizontal className="h-3.5 w-3.5" />
           </button>
 
-          {/* RAM Guard Readout */}
+          {/* RAM Guard Readout (colored strictly by RAM pressure — playback shed shown separately!) */}
           <div
             className="pp-mono hidden shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium xl:inline-flex"
             style={{
-              background: (memory.shed_level || 0) >= 2 ? "var(--down-bg)" : (memory.shed_level || 0) === 1 ? "var(--warn-bg)" : "var(--paper)",
-              color: (memory.shed_level || 0) >= 2 ? "var(--down)" : (memory.shed_level || 0) === 1 ? "var(--warn)" : "var(--soft)",
+              background: (memory.ram_shed_level || 0) >= 2 ? "var(--down-bg)" : (memory.ram_shed_level || 0) === 1 ? "var(--warn-bg)" : "var(--paper)",
+              color: (memory.ram_shed_level || 0) >= 2 ? "var(--down)" : (memory.ram_shed_level || 0) === 1 ? "var(--warn)" : "var(--soft)",
               border: "1px solid var(--rule)",
             }}
             title={bi(
               lang,
-              `本工具進程樹 ${memory.app_tree_gb ?? 0} GB / 上限 ${settings.ram_cap_gb} GB · 系統可回收 ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%`,
-              `App process tree ${memory.app_tree_gb ?? 0} GB / cap ${settings.ram_cap_gb} GB · Reclaimable ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%`
+              `本工具進程樹 ${memory.app_tree_gb ?? 0} GB / 上限 ${settings.ram_cap_gb} GB · 系統可回收 ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%${(memory.playback_shed_level || 0) > 0 ? ` · 播放護航降載 PB-L${memory.playback_shed_level}` : ""}`,
+              `App process tree ${memory.app_tree_gb ?? 0} GB / cap ${settings.ram_cap_gb} GB · Reclaimable ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%${(memory.playback_shed_level || 0) > 0 ? ` · Playback protection PB-L${memory.playback_shed_level}` : ""}`
             )}
           >
             <Cpu className="h-3 w-3" />
             {(memory.app_tree_gb ?? 0).toFixed(1)}/{settings.ram_cap_gb}G
+            {(memory.playback_shed_level || 0) > 0 && (
+              <span
+                className="rounded px-1 text-[9.5px] font-semibold"
+                style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
+              >
+                PB-L{memory.playback_shed_level}
+              </span>
+            )}
           </div>
 
           <Appearance lang={lang} />

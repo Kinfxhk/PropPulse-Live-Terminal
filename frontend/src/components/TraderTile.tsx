@@ -157,6 +157,7 @@ const TraderTileInner: React.FC<Props> = ({
   });
   const frameDeltasRef = useRef<number[]>([]);
   const qualityPrevRef = useRef<{ ts: number; total: number; dropped: number } | null>(null);
+  const stuckMetaSinceRef = useRef<number>(0);
 
   const markSeekOrRateTransition = useCallback((cooldownMs = 2500) => {
     seekCooldownUntilRef.current = Date.now() + cooldownMs;
@@ -238,7 +239,7 @@ const TraderTileInner: React.FC<Props> = ({
 
     const tryPlay = () => {
       if (!video || closed) return;
-      if (video.paused && video.readyState >= 2) {
+      if (video.paused && (video.readyState >= 2 || (video.readyState >= 1 && video.buffered.length > 0))) {
         video.play().catch((err) => {
           if (err && err.name === "NotAllowedError" && !video.muted) {
             // Browser blocked unmuted autoplay -> fall back cleanly to muted playback with visible hint
@@ -249,6 +250,9 @@ const TraderTileInner: React.FC<Props> = ({
         });
       }
     };
+    const onVideoReady = () => tryPlay();
+    video.addEventListener("loadedmetadata", onVideoReady);
+    video.addEventListener("canplay", onVideoReady);
 
     const onSourceOpen = () => {
       if (closed) return;
@@ -300,17 +304,26 @@ const TraderTileInner: React.FC<Props> = ({
               const latestStart = video.buffered.start(lastIdx);
               const start = video.buffered.start(0);
               // Respect user's auto_soft_catchup toggle & active 0.5x slow-mo replay!
-              // Only force-jump if currentTime fell behind evicted range, or (when catchup ON) lag > 8.5s (with healthy 1.2s cushion).
+              // Before first keyframe decodes (readyState < 2), anchor at latestStart (IDR keyframe) instead of mid-GOP!
               if (video.currentTime < latestStart - 0.05) {
-                video.currentTime = Math.max(latestStart, end - 1.2);
+                if (video.readyState < 2) {
+                  video.currentTime = Math.min(end, latestStart + 0.02);
+                } else {
+                  video.currentTime = Math.max(latestStart + 0.02, end - 1.2);
+                }
                 markSeekOrRateTransition(2500);
                 if (slowMoReplayRef.current) {
                   slowMoReplayRef.current = false;
                   setSlowMoActive(false);
                   video.playbackRate = 1.0;
                 }
-              } else if (autoSoftCatchupRef.current && !slowMoReplayRef.current && end - video.currentTime > 8.5) {
-                video.currentTime = Math.max(latestStart, end - 1.2);
+              } else if (
+                autoSoftCatchupRef.current &&
+                !slowMoReplayRef.current &&
+                video.readyState >= 2 &&
+                end - video.currentTime > 8.5
+              ) {
+                video.currentTime = Math.max(latestStart + 0.02, end - 1.2);
                 markSeekOrRateTransition(2500);
               }
               // Keep >= 9s tail buffer so 1-click 0.5x 6s Slow-Mo Replay works instantaneously!
@@ -339,8 +352,24 @@ const TraderTileInner: React.FC<Props> = ({
         ws.onmessage = (ev) => {
           if (closed || !(ev.data instanceof ArrayBuffer)) return;
           const chunk = new Uint8Array(ev.data);
-          if (!ensureSourceBuffer(chunk)) return;
           if (chunk.length === 0) return;
+          const isInitBox =
+            chunk.length >= 8 &&
+            ((chunk[4] === 0x66 && chunk[5] === 0x74 && chunk[6] === 0x79 && chunk[7] === 0x70) ||
+              (chunk[4] === 0x6d && chunk[5] === 0x6f && chunk[6] === 0x6f && chunk[7] === 0x76));
+          if (sb && isInitBox) {
+            // Worker restarted with a fresh timeline (t=0) — rebuild MediaSource cleanly so stale
+            // high-PTS buffered ranges never freeze video.currentTime into a false >5s stall!
+            closed = true;
+            try {
+              ws?.close();
+            } catch {
+              // ignore
+            }
+            setReconnectEpoch((e) => e + 1);
+            return;
+          }
+          if (!ensureSourceBuffer(chunk)) return;
           setMseActive(true);
           enqueueWsFmp4Chunk(wsQState, chunk, 64);
           pump();
@@ -369,6 +398,8 @@ const TraderTileInner: React.FC<Props> = ({
       closed = true;
       window.clearTimeout(reconnectTimer);
       ms.removeEventListener("sourceopen", onSourceOpen);
+      video.removeEventListener("loadedmetadata", onVideoReady);
+      video.removeEventListener("canplay", onVideoReady);
       try {
         ws?.close();
       } catch {
@@ -570,6 +601,7 @@ const TraderTileInner: React.FC<Props> = ({
     };
     qualityPrevRef.current = null;
     frameDeltasRef.current = [];
+    stuckMetaSinceRef.current = 0;
     setStreamStalled(false);
   }, [isLive, tile.channel_id, reconnectEpoch, tile.worker.restarts]);
 
@@ -604,6 +636,31 @@ const TraderTileInner: React.FC<Props> = ({
           exitSlowMoReplay();
         }
         return;
+      }
+
+      // 1b. Self-heal MSE players stuck at HAVE_METADATA (readyState=1) / paused despite active buffer!
+      if (mseActive && !document.hidden && tileVisibleRef.current && (v.readyState < 2 || v.paused)) {
+        if (stuckMetaSinceRef.current === 0) {
+          stuckMetaSinceRef.current = now;
+        }
+        const stuckMs = now - stuckMetaSinceRef.current;
+        if (stuckMs >= 2000 && stuckMs < 7000) {
+          try {
+            if (v.currentTime < latestStart || v.currentTime >= end - 0.05) {
+              v.currentTime = Math.min(end, latestStart + 0.02);
+              markSeekOrRateTransition(2500);
+            }
+            if (v.paused) v.play().catch(() => {});
+          } catch {
+            // ignore
+          }
+        } else if (stuckMs >= 7000 && v.readyState < 2) {
+          stuckMetaSinceRef.current = 0;
+          setReconnectEpoch((e) => e + 1);
+          return;
+        }
+      } else {
+        stuckMetaSinceRef.current = 0;
       }
 
       // 2. Track stalls strictly via mutable ref (NEVER resets stallCount when streamStalled toggles!)
@@ -816,7 +873,8 @@ const TraderTileInner: React.FC<Props> = ({
   const totalLag = tile.latency.total_lag_s;
   const isSimDrift = Boolean(tile.latency.is_simulated_drift);
   const localLagAlert = totalLag === null && clientLag >= settings.latency_alert_s;
-  const isLagging = tile.latency.state === "lagging" || localLagAlert;
+  // Never raise red lag alerts while the user intentionally triggered 0.5x slow-mo replay!
+  const isLagging = !slowMoActive && (tile.latency.state === "lagging" || localLagAlert);
 
   const sourceKindTag: "sim" | "replay" | "synthetic" | "live" | null =
     tile.is_sim_or_replay || tile.account_type === "sim"
@@ -873,6 +931,11 @@ const TraderTileInner: React.FC<Props> = ({
     } catch {
       return bi(lang, "對時中", "Syncing");
     }
+  })();
+
+  const streamShortTimeText = (() => {
+    const m = /\b(\d{2}:\d{2}:\d{2})$/.exec(streamDateTimeText);
+    return m ? m[1] : streamDateTimeText;
   })();
 
   const dirColor =
@@ -944,7 +1007,7 @@ const TraderTileInner: React.FC<Props> = ({
   return (
     <article
       ref={(el) => registerTileEl(tile.channel_id, el as HTMLDivElement | null)}
-      className={`${bentoSpan} relative flex flex-col overflow-hidden rounded-md border transition-shadow`}
+      className={`${bentoSpan} @container relative flex flex-col overflow-hidden rounded-md border transition-shadow`}
       style={{
         background: "var(--paper)",
         borderColor: tileBorderColor,
@@ -952,12 +1015,12 @@ const TraderTileInner: React.FC<Props> = ({
         contain: "layout paint style",
       }}
     >
-      {/* Ultra-Tight 28px Tile Header */}
+      {/* Ultra-Tight 28px Tile Header (container-query responsive so channel name is NEVER crushed to 0px!) */}
       <div
-        className="flex h-7 items-center justify-between gap-1 overflow-hidden border-b px-2"
+        className="flex h-7 items-center justify-between gap-1 overflow-hidden border-b px-1.5 @[420px]:px-2"
         style={{ background: "var(--bar)", borderColor: "var(--rule)" }}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden @[420px]:gap-1.5">
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{ background: st.dotColor }}
@@ -966,7 +1029,7 @@ const TraderTileInner: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => onFocusTile(tile.channel_id)}
-            className="min-w-0 truncate text-left text-[11.5px] font-semibold hover:underline"
+            className="min-w-[56px] flex-1 truncate text-left text-[11.5px] font-semibold hover:underline"
             style={{ color: "var(--ink)" }}
             title={`${tile.channel_name} · ${fmtSubs(tile.subscribers)} · ${tServerText(lang, tile.live_title) || ""}`}
           >
@@ -974,7 +1037,7 @@ const TraderTileInner: React.FC<Props> = ({
           </button>
           {!isCompact && (
             <span
-              className="pp-mono shrink-0 rounded px-1 py-px text-[10px]"
+              className="pp-mono hidden shrink-0 rounded px-1 py-px text-[10px] @[460px]:inline"
               style={{ background: "var(--paper)", color: "var(--soft)", border: "1px solid var(--rule)" }}
             >
               {fmtSubs(tile.subscribers)}
@@ -982,7 +1045,9 @@ const TraderTileInner: React.FC<Props> = ({
           )}
           {sourceTag && (sourceKindTag === "sim" || !isCompact) && (
             <span
-              className="shrink-0 rounded px-1 py-px text-[9.5px] font-semibold"
+              className={`shrink-0 rounded px-1 py-px text-[9.5px] font-semibold ${
+                sourceKindTag === "sim" ? "inline" : "hidden @[500px]:inline"
+              }`}
               style={{
                 background:
                   sourceKindTag === "sim"
@@ -1004,7 +1069,7 @@ const TraderTileInner: React.FC<Props> = ({
           )}
           {!isCompact && tile.active_platform && (
             <span
-              className="hidden shrink-0 text-[9.5px] font-medium uppercase sm:inline"
+              className="hidden shrink-0 text-[9.5px] font-medium uppercase @[540px]:inline"
               style={{ color: "var(--muted)" }}
             >
               {tile.active_platform === "youtube" ? "YT" : tile.active_platform}
@@ -1012,7 +1077,7 @@ const TraderTileInner: React.FC<Props> = ({
           )}
           {!isCompact && isLive && (
             <span
-              className="hidden shrink-0 rounded px-1 py-px text-[9.5px] font-semibold sm:inline"
+              className="hidden shrink-0 rounded px-1 py-px text-[9.5px] font-semibold @[580px]:inline"
               style={{
                 background:
                   tile.cam_kind === "avatar_2d_vtuber" || tile.cam_kind === "static_logo"
@@ -1048,7 +1113,7 @@ const TraderTileInner: React.FC<Props> = ({
           )}
           {!isCompact && ((tile.i_told_you_verified || 0) > 0 || (tile.i_told_you_unverified || 0) > 0) && (
             <span
-              className="pp-mono hidden shrink-0 rounded px-1 py-px text-[9.5px] font-semibold sm:inline"
+              className="pp-mono hidden shrink-0 rounded px-1 py-px text-[9.5px] font-semibold @[620px]:inline"
               style={{
                 background: (tile.i_told_you_verified || 0) >= (tile.i_told_you_unverified || 0) ? "var(--up-bg)" : "var(--conflict-bg)",
                 color: (tile.i_told_you_verified || 0) >= (tile.i_told_you_unverified || 0) ? "var(--up)" : "var(--conflict)",
@@ -1065,7 +1130,7 @@ const TraderTileInner: React.FC<Props> = ({
           )}
           {tile.in_trade_while_red && tile.status_light === "green" && (
             <span
-              className="shrink-0 rounded px-1 py-px text-[9.5px] font-semibold"
+              className="hidden shrink-0 rounded px-1 py-px text-[9.5px] font-semibold @[420px]:inline"
               style={{ background: "var(--down-bg)", color: "var(--down)" }}
               title={bi(lang, "當日累計虧損但目前仍在持倉", "Red on the day while currently in an active trade")}
             >
@@ -1074,9 +1139,9 @@ const TraderTileInner: React.FC<Props> = ({
           )}
           {isLive && tile.worker.degraded_level > 0 && (
             <span
-              className="pp-mono shrink-0 rounded px-1 py-px text-[9px] font-semibold"
+              className="pp-mono hidden shrink-0 rounded px-1 py-px text-[9px] font-semibold @[380px]:inline"
               style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
-              title={bi(lang, `記憶體保護降載等級 L${tile.worker.degraded_level}`, `RAM guard degraded level L${tile.worker.degraded_level}`)}
+              title={bi(lang, `保護降載等級 L${tile.worker.degraded_level}`, `Protection degraded level L${tile.worker.degraded_level}`)}
             >
               L{tile.worker.degraded_level}
             </span>
@@ -1116,7 +1181,7 @@ const TraderTileInner: React.FC<Props> = ({
               }
             >
               <Zap className="h-2.5 w-2.5 shrink-0" />
-              <span>
+              <span className="hidden @[315px]:inline">
                 {totalLag !== null
                   ? `${totalLag.toFixed(1)}s${isSimDrift ? bi(lang, " 模", " sim") : ""}`
                   : `${bi(lang, "緩", "Buf ")}${clientLag.toFixed(1)}s`}
@@ -1222,7 +1287,7 @@ const TraderTileInner: React.FC<Props> = ({
               type="button"
               onClick={() => setShowFaceScope((v) => !v)}
               aria-pressed={showFaceScope}
-              className="pp-icon-btn"
+              className="pp-icon-btn hidden @[300px]:inline-flex"
               title={bi(lang, "開/關 3× 主播人臉放大鏡＋音高/改口聲學面板", "Toggle 3× Face-Cam Magnifier & Voice Pitch/Disfluency Scope")}
             >
               <ScanFace className="h-3.5 w-3.5" />
@@ -1234,7 +1299,7 @@ const TraderTileInner: React.FC<Props> = ({
               type="button"
               onClick={slowMoActive ? exitSlowMoReplay : triggerSlowMoReplay}
               aria-pressed={slowMoActive}
-              className="pp-icon-btn"
+              className="pp-icon-btn hidden @[365px]:inline-flex"
               title={
                 slowMoActive
                   ? bi(lang, "結束慢鏡並返回即時直播", "Exit 0.5× replay and return to live edge")
@@ -1250,7 +1315,7 @@ const TraderTileInner: React.FC<Props> = ({
               type="button"
               onClick={() => setCalibratingMode((m) => (m === null ? "webcam" : m === "webcam" ? "dom" : null))}
               aria-pressed={calibratingMode !== null}
-              className="pp-icon-btn"
+              className="pp-icon-btn hidden @[430px]:inline-flex"
               title={bi(lang, "手動拖曳校準鏡頭/DOM區域（Esc 取消）", "Drag to calibrate Webcam / DOM ROI (Esc to cancel)")}
             >
               <Crosshair className="h-3.5 w-3.5" />
@@ -1262,7 +1327,7 @@ const TraderTileInner: React.FC<Props> = ({
               type="button"
               onClick={() => api.pinSlot(tile.channel_id, !tile.pinned).catch((e) => onNotifyError?.(e.message))}
               aria-pressed={tile.pinned}
-              className="pp-icon-btn"
+              className="pp-icon-btn hidden @[465px]:inline-flex"
               title={bi(lang, "釘選置頂大框", "Pin tile to top hero slot")}
             >
               <Pin className="h-3.5 w-3.5" />
@@ -1273,7 +1338,7 @@ const TraderTileInner: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => api.restartSlot(tile.channel_id).catch((e) => onNotifyError?.(e.message))}
-              className="pp-icon-btn"
+              className="pp-icon-btn hidden @[500px]:inline-flex"
               title={bi(
                 lang,
                 `獨立重啟此格 Worker (PID ${tile.worker.pid || "-"} · ${tile.worker.rss_mb}MB)`,
@@ -1320,10 +1385,13 @@ const TraderTileInner: React.FC<Props> = ({
             )}
             <TrackingOverlay2D tile={tile} lang={lang} enabled={showOverlay} videoRef={videoRef} />
 
-            {/* Clean Broadcast Timecode + True Playback FPS Pill */}
-            <div className="pp-mono pointer-events-none absolute left-1.5 top-1.5 z-20 flex items-center gap-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-neutral-100 ring-1 ring-white/15">
-              <span>{streamDateTimeText}</span>
-              {totalLag !== null ? (
+            {/* Clean Broadcast Timecode + True Playback FPS Pill (compact on narrow tiles so chart header stays clear) */}
+            <div className="pp-mono pointer-events-none absolute left-1.5 top-1.5 z-20 flex items-center gap-1 rounded bg-black/75 px-1 py-0.5 text-[9px] font-medium text-neutral-100 ring-1 ring-white/15 @[460px]:gap-1.5 @[460px]:px-1.5 @[460px]:text-[10px]">
+              <span className="hidden @[460px]:inline">{streamDateTimeText}</span>
+              <span className="@[460px]:hidden">{streamShortTimeText}</span>
+              {slowMoActive ? (
+                <span style={{ color: "#67e8f9" }}>0.5×</span>
+              ) : totalLag !== null ? (
                 <span
                   style={{
                     color:
@@ -1341,7 +1409,7 @@ const TraderTileInner: React.FC<Props> = ({
                   {bi(lang, `緩${clientLag.toFixed(1)}s`, `Buf ${clientLag.toFixed(1)}s`)}
                 </span>
               )}
-              {playbackMetrics && playbackMetrics.renderedFps > 0 && (
+              {!slowMoActive && playbackMetrics && playbackMetrics.renderedFps > 0 && (
                 <span
                   style={{
                     color:
@@ -1506,7 +1574,7 @@ const TraderTileInner: React.FC<Props> = ({
         style={{ background: "var(--paper)", borderColor: "var(--rule)" }}
       >
         <div className="flex items-center justify-between gap-1.5">
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
             <span
               className="pp-mono shrink-0 rounded px-1.5 py-px text-[11px] font-semibold"
               style={{
@@ -1529,11 +1597,10 @@ const TraderTileInner: React.FC<Props> = ({
               className="pp-mono shrink-0 text-[10.5px]"
               style={{ color: tile.position_size === "！" ? "var(--conflict)" : "var(--soft)" }}
             >
-              {isCompact
-                ? tile.position_size === "！" && lang === "en"
-                  ? "!"
-                  : tile.position_size
-                : `${bi(lang, "倉位", "Size")} ${tile.position_size === "！" && lang === "en" ? "!" : tile.position_size}`}
+              {!isCompact && (
+                <span className="hidden @[340px]:inline">{bi(lang, "倉位 ", "Size ")}</span>
+              )}
+              {tile.position_size === "！" && lang === "en" ? "!" : tile.position_size}
             </span>
             {tile.daily_pnl_text && (
               <span
@@ -1546,7 +1613,7 @@ const TraderTileInner: React.FC<Props> = ({
             )}
             {!isCompact && tile.unrealized_pnl_text && tile.unrealized_pnl_text !== tile.daily_pnl_text && (
               <span
-                className="pp-mono hidden shrink-0 text-[10px] sm:inline"
+                className="pp-mono hidden shrink-0 text-[10px] @[360px]:inline"
                 style={{ color: pnlColor(tile.unrealized_pnl_text) }}
                 title={bi(lang, "未實現浮動盈虧", "Unrealized open P&L")}
               >
@@ -1560,7 +1627,7 @@ const TraderTileInner: React.FC<Props> = ({
                 .map(([sym, pos]) => (
                   <span
                     key={sym}
-                    className="pp-mono hidden shrink-0 rounded px-1 py-px text-[9.5px] font-medium sm:inline"
+                    className="pp-mono hidden shrink-0 rounded px-1 py-px text-[9.5px] font-medium @[420px]:inline"
                     style={{
                       background: pos.direction === "LONG" ? "var(--up-bg)" : "var(--down-bg)",
                       color: pos.direction === "LONG" ? "var(--up)" : "var(--down)",

@@ -255,17 +255,18 @@ export const FaceScopePanel: React.FC<Props> = ({
   const activeBars = typeof dbfs === "number" ? Math.max(0, Math.min(16, Math.round(((dbfs + 54) / 50) * 16))) : 0;
 
   return (
-    <div
-      className="mt-1 grid grid-cols-1 gap-2 rounded border p-1.5 sm:grid-cols-[216px_1fr]"
-      style={{ background: "var(--bg)", borderColor: "var(--line)" }}
-    >
-      {/* Left: 3.2x Zero-Cost Face-Cam Magnifier */}
-      <div className="flex flex-col gap-1">
-        <canvas
-          ref={canvasRef}
-          className="h-[136px] w-[216px] rounded border object-cover"
-          style={{ borderColor: "var(--rule)", background: "#0b0d10" }}
-        />
+    <div className="@container mt-1">
+      <div
+        className="grid grid-cols-1 gap-2 rounded border p-1.5 @[440px]:grid-cols-[216px_1fr]"
+        style={{ background: "var(--bg)", borderColor: "var(--line)" }}
+      >
+        {/* Left / Top: 3.2x Zero-Cost Face-Cam Magnifier */}
+        <div className="flex flex-col gap-1">
+          <canvas
+            ref={canvasRef}
+            className="mx-auto aspect-[216/136] w-full max-w-[216px] rounded border object-cover @[440px]:mx-0 @[440px]:h-[136px] @[440px]:w-[216px]"
+            style={{ borderColor: "var(--rule)", background: "#0b0d10" }}
+          />
         <div className="flex items-center justify-between gap-1 text-[9.5px]">
           <span
             className="pp-mono truncate rounded px-1 py-px font-semibold"
@@ -418,6 +419,7 @@ export const FaceScopePanel: React.FC<Props> = ({
             {bi(lang, "客觀行為遙測，不構成測謊斷言", "Objective cues only — not lie proof")}
           </span>
         </div>
+      </div>
       </div>
     </div>
   );

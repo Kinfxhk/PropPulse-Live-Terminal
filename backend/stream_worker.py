@@ -97,13 +97,16 @@ def probe_hls_pdt_lag(manifest_url: str, headers: dict[str, str] | None = None) 
                 if r2.status_code == 200:
                     text = r2.text
 
-        # Check tail of playlist for active stitched ad break markers
-        tail_lines = [ln.strip() for ln in text.splitlines() if ln.strip()][-24:]
+        # Check playlist tail (last 80 lines) for active stitched/pre-roll ad break markers
+        tail_lines = [ln.strip() for ln in text.splitlines() if ln.strip()][-80:]
         tail_blob = "\n".join(tail_lines).lower()
         is_ad_break = (
             "twitch-stitched-ad" in tail_blob
             or "stitched-ad" in tail_blob
-            or ("ext-x-daterange" in tail_blob and 'class="twitch-stitched-ad"' in tail_blob)
+            or "twitch-ad" in tail_blob
+            or "twitch-preroll" in tail_blob
+            or "scte35-out" in tail_blob
+            or ("ext-x-daterange" in tail_blob and ("ad-break" in tail_blob or "preroll" in tail_blob or "commercial" in tail_blob))
         )
 
         last_dt: datetime | None = None

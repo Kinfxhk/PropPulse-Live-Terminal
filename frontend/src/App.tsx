@@ -133,6 +133,8 @@ export default function App() {
 
   const applySnapshot = useTerminalStore((s) => s.applySnapshot);
   const patchSettingsOptimistic = useTerminalStore((s) => s.patchSettingsOptimistic);
+  const beginSettingsUpdate = useTerminalStore((s) => s.beginSettingsUpdate);
+  const endSettingsUpdate = useTerminalStore((s) => s.endSettingsUpdate);
   const setInitialFeed = useTerminalStore((s) => s.setInitialFeed);
   const pushUtterance = useTerminalStore((s) => s.pushUtterance);
   const pushJudgment = useTerminalStore((s) => s.pushJudgment);
@@ -184,6 +186,8 @@ export default function App() {
   const toastTimerRef = useRef<number>(0);
   const tileElMap = useRef<Record<string, HTMLDivElement | null>>({});
   const localeSyncDoneRef = useRef(false);
+  const settingsQueueTailRef = useRef<Promise<void>>(Promise.resolve());
+  const settingsSeqRef = useRef(0);
 
   const notifyError = useCallback(
     (msg: string) => {
@@ -299,22 +303,40 @@ export default function App() {
 
   const handleUpdateSettings = useCallback(
     async (patch: Partial<UserSettings>): Promise<boolean> => {
-      const prevSettings = useTerminalStore.getState().snapshot?.settings || null;
       const merged = patchSettingsOptimistic(patch);
       if (!merged) return false;
-      try {
-        const saved = await api.updateSettings(merged);
-        if (saved) patchSettingsOptimistic(saved);
-        return true;
-      } catch (e: any) {
-        // M09: Rollback optimistic store update on failure so UI reflects real server state!
-        if (prevSettings) patchSettingsOptimistic(prevSettings);
-        const curLang = readStoredLang();
-        notifyError(`${bi(curLang, "更新設定失敗：", "Failed to update settings: ")}${e?.message || bi(curLang, "未知錯誤", "Unknown error")}`);
-        return false;
-      }
+      const mySeq = ++settingsSeqRef.current;
+      beginSettingsUpdate();
+
+      const runOne = async (): Promise<boolean> => {
+        // Always send the latest merged optimistic state so earlier slow PUTs never clobber newer edits!
+        const latest = useTerminalStore.getState().snapshot?.settings || merged;
+        try {
+          const saved = await api.updateSettings(latest);
+          if (saved && settingsSeqRef.current === mySeq) {
+            patchSettingsOptimistic(saved);
+          }
+          return true;
+        } catch (e: any) {
+          if (settingsSeqRef.current === mySeq) {
+            api.bootstrap().then((b) => applySnapshot(b.state)).catch(() => {});
+          }
+          const curLang = readStoredLang();
+          notifyError(`${bi(curLang, "更新設定失敗：", "Failed to update settings: ")}${e?.message || bi(curLang, "未知錯誤", "Unknown error")}`);
+          return false;
+        } finally {
+          endSettingsUpdate();
+        }
+      };
+
+      const chained = settingsQueueTailRef.current.then(runOne, runOne);
+      settingsQueueTailRef.current = chained.then(
+        () => {},
+        () => {}
+      );
+      return chained;
     },
-    [patchSettingsOptimistic, notifyError]
+    [patchSettingsOptimistic, beginSettingsUpdate, endSettingsUpdate, applySnapshot, notifyError]
   );
 
   // First-visit auto-locale & timezone bootstrap (never overwrites existing saved user settings!)

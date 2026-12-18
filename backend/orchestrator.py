@@ -33,12 +33,17 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import ClientDisconnect
 
 from backend.asr_hub import SharedASRHub
 from backend.discovery import (
+    _get_shared_client,
     close_discovery_client,
     compute_schedule_alignment,
     load_catalog,
+    probe_kick_live,
+    probe_twitch_live,
+    probe_youtube_live,
     scan_all_channels,
 )
 from backend.fusion_engine import FusionEngine, detect_speech_disfluencies
@@ -168,13 +173,16 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
             pass
     chunks: list[bytes] = []
     total = 0
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        total += len(chunk)
-        if total > max_bytes:
-            raise HTTPException(status_code=413, detail=f"Payload exceeds {max_bytes} bytes")
-        chunks.append(chunk)
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(status_code=413, detail=f"Payload exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+    except ClientDisconnect:
+        return b""
     return b"".join(chunks)
 
 
@@ -439,6 +447,7 @@ class AppState:
         self.last_discovery_utc: str | None = None
 
         self._sync_lock = asyncio.Lock()
+        self._settings_lock = asyncio.Lock()
         self._overrides_cache: dict[str, dict[str, Any]] = self.store.get_channel_overrides()
         self._offline_strikes: dict[str, int] = {}
         self._last_tick_ts: dict[str, float] = {}
@@ -533,7 +542,7 @@ class AppState:
 
     def _reset_daily_red_states(self) -> None:
         """Reset daily RED_DAY & day_realized_pnl fields cleanly at CME 18:00 ET trading-day rollover."""
-        for t in self.tiles.values():
+        for t in list(self.tiles.values()):
             t.in_trade_while_red = False
             t.day_realized_pnl_text = None
             t.daily_pnl_text = None
@@ -656,7 +665,7 @@ class AppState:
 
     def get_visible_tiles(self) -> list[TileState]:
         """Apply user filters, sort Pinned -> Live -> Subscribers DESC, enforce HARD <= 12 cap, assign Bento tiers."""
-        cands = [t for t in self.tiles.values() if self._passes_channel_filters(t, include_transient=True)]
+        cands = [t for t in list(self.tiles.values()) if self._passes_channel_filters(t, include_transient=True)]
         self._sort_tiles(cands)
         cap = min(MAX_HARD_SLOTS, self.settings.max_tiles)
         selected = cands[:cap]
@@ -681,7 +690,7 @@ class AppState:
         """
         visible = self.get_visible_tiles()
         base_live = [
-            t for t in self.tiles.values()
+            t for t in list(self.tiles.values())
             if (t.is_live or t.is_replay_test) and t.active_stream_url and self._passes_channel_filters(t, include_transient=False)
         ]
         self._sort_tiles(base_live)
@@ -871,15 +880,17 @@ class AppState:
         async with self._sync_lock:
             await self._sync_workers_locked()
 
-    async def _sync_workers_locked(self) -> None:
+    async def _sync_workers_locked(self, force_restart_cids: set[str] | None = None) -> None:
         """Start isolated workers ONLY for target live/replay tiles (<=12); stop all others."""
         targets = self._get_worker_target_tiles()
         desired_ids = {t.channel_id for t in targets}
         overrides = self._overrides_cache
+        force_set = force_restart_cids or set()
 
-        for active_cid in list(self.supervisor.slots.keys()):
-            if active_cid not in desired_ids:
-                await self.supervisor.stop_slot(active_cid)
+        stop_cids = [cid for cid in list(self.supervisor.slots.keys()) if cid not in desired_ids]
+        if stop_cids:
+            await asyncio.gather(*(self.supervisor.stop_slot(cid) for cid in stop_cids), return_exceptions=True)
+            for active_cid in stop_cids:
                 self._worker_started_ts.pop(active_cid, None)
                 if active_cid in self.tiles:
                     self.tiles[active_cid].worker = WorkerHealth()
@@ -889,7 +900,7 @@ class AppState:
             slot = self.supervisor.slots.get(cid)
             url = t.active_stream_url or ""
             asr_on, ocr_on = self._apply_module_states(t)
-            if slot and slot.proc and slot.proc.returncode is None:
+            if slot and slot.proc and slot.proc.returncode is None and cid not in force_set:
                 if slot.stream_url == url:
                     # Dynamically update Bento size tier CV FPS & ASR/OCR module states without restarting worker!
                     if slot.size_tier != t.size_tier or slot.enable_asr != asr_on or slot.enable_ocr != ocr_on:
@@ -906,7 +917,7 @@ class AppState:
                         )
                     continue
                 # Stream URL changed (e.g. mirror failover) -> cleanly reset buffer and restart!
-            if slot and slot.circuit_open and slot.stream_url == url:
+            if slot and slot.circuit_open and slot.stream_url == url and cid not in force_set:
                 continue
 
             ov = overrides.get(cid) or {}
@@ -924,7 +935,7 @@ class AppState:
                 dom_roi=ov.get("dom_roi"),
                 enable_asr=asr_on,
                 enable_ocr=ocr_on,
-                force_restart=bool(slot and slot.stream_url != url),
+                force_restart=bool(cid in force_set or (slot and slot.stream_url != url)),
             )
             await asyncio.sleep(0.35)
 
@@ -2175,7 +2186,8 @@ class AppState:
 
     def build_state_payload(self) -> dict[str, Any]:
         visible = self.get_visible_tiles()
-        for t in self.tiles.values():
+        tiles_snap = list(self.tiles.values())
+        for t in tiles_snap:
             self._apply_module_states(t)
         consensus = self.fusion.compute_top_consensus(visible, self.settings, include_non_live=self.demo_active)
         return {
@@ -2218,7 +2230,7 @@ class AppState:
                     "prop_firms": t.prop_firms,
                     "live_title": t.live_title,
                 }
-                for t in sorted(self.tiles.values(), key=lambda x: (-int(x.is_live or x.is_replay_test), -x.subscribers))
+                for t in sorted(tiles_snap, key=lambda x: (-int(x.is_live or x.is_replay_test), -x.subscribers))
             ],
         }
 
@@ -2252,7 +2264,7 @@ class AppState:
                 "gc_red_day", "es_wait", "cl_long", "nq_bull",
                 "nq_bear", "es_wait", "nq_bull", "gc_red_day",
             ]
-            top_tiles = sorted(self.tiles.values(), key=lambda x: -x.subscribers)[:count]
+            top_tiles = sorted(list(self.tiles.values()), key=lambda x: -x.subscribers)[:count]
             # Support empty default GitHub catalog seamlessly by creating clean generic synthetic slots!
             if len(top_tiles) < count:
                 demo_insts = ["NQ", "NQ", "NQ", "ES", "GC", "ES", "CL", "NQ", "NQ", "ES", "NQ", "GC"]
@@ -2281,8 +2293,10 @@ class AppState:
                     top_tiles.append(t)
                     existing_ids.add(cid)
             self.demo_active = True
+            force_restart_cids: set[str] = set()
             for idx, t in enumerate(top_tiles):
                 sc = scenarios[idx % len(scenarios)]
+                new_demo_url = f"demo://{sc}"
                 # M01: Stash real channel URL/metadata before switching to synthetic Demo so stop_demo_mode
                 # restores original URL even when offline=True, and NEVER leaks live positions into Demo!
                 if not t.channel_id.startswith("demo_slot_") and t.channel_id not in self._demo_stashed_tiles:
@@ -2298,7 +2312,7 @@ class AppState:
                 t.is_replay_test = True
                 t.is_live = True
                 t.source_kind = "synthetic"
-                t.active_stream_url = f"demo://{sc}"
+                t.active_stream_url = new_demo_url
                 t.status = "WATCHING"
                 t.status_light = "yellow"
                 t.direction = "FLAT"
@@ -2322,9 +2336,23 @@ class AppState:
                 self.ocr.debouncer.clear(t.channel_id)
                 self._last_tick_ts.pop(t.channel_id, None)
                 self._active_screen_conflict.pop(t.channel_id, None)
-                if t.channel_id in self.streams:
-                    self.streams[t.channel_id].reset()
-            await self._sync_workers_locked()
+                # NEVER wipe init_segment on an already-running worker with the same demo URL unless restarting it!
+                # Otherwise new/reloaded browsers wait forever for ftyp+moov and loop WS 4408 timeouts.
+                existing_slot = self.supervisor.slots.get(t.channel_id)
+                buf = self.streams.get(t.channel_id)
+                reuse_healthy_stream = bool(
+                    existing_slot
+                    and existing_slot.proc
+                    and existing_slot.proc.returncode is None
+                    and existing_slot.stream_url == new_demo_url
+                    and buf is not None
+                    and bool(buf.init_segment)
+                )
+                if not reuse_healthy_stream:
+                    if buf is not None:
+                        buf.reset()
+                    force_restart_cids.add(t.channel_id)
+            await self._sync_workers_locked(force_restart_cids=force_restart_cids)
             await self.broadcast_state()
             return {"demo_active": True, "slots_started": len(top_tiles)}
 
@@ -2366,7 +2394,7 @@ class AppState:
             self.demo_active = True
             for cid in list(self.supervisor.slots.keys()):
                 await self.supervisor.stop_slot(cid)
-            for t in self.tiles.values():
+            for t in list(self.tiles.values()):
                 t.is_replay_test = False
                 t.is_live = False
                 t.pinned = False
@@ -2423,57 +2451,65 @@ class AppState:
     async def stop_demo_mode(self) -> dict[str, Any]:
         async with self._sync_lock:
             self.demo_active = False
-            for t in self.tiles.values():
+            demo_tiles = [
+                t for t in list(self.tiles.values())
+                if t.source_kind in ("synthetic", "replay") or t.is_replay_test
+            ]
+            # Stop all synthetic/replay workers concurrently so stopping 12 streams finishes in <0.5s instead of ~4s!
+            if demo_tiles:
+                await asyncio.gather(
+                    *(self.supervisor.stop_slot(t.channel_id) for t in demo_tiles),
+                    return_exceptions=True,
+                )
+            for t in demo_tiles:
                 # Only stop synthetic/replay tiles — NEVER kill user's real custom live streams!
-                if t.source_kind in ("synthetic", "replay") or t.is_replay_test:
-                    self._bump_tile_revision(t.channel_id)
-                    stashed = self._demo_stashed_tiles.pop(t.channel_id, None)
-                    t.is_replay_test = False
-                    t.direction = "FLAT"
-                    t.direction_bias = "FLAT"
-                    t.position_size = "FLAT"
-                    self._clear_active_position_fields(t, clear_all_positions=True)
-                    t.account_type = "unknown"
-                    t.is_sim_or_replay = False
-                    t.chart_timeframe = None
-                    t.chart_clock = None
-                    t.vlm_last_summary = None
-                    t.vlm_updated_utc = None
-                    t.in_trade_while_red = False
-                    t.conflicts = []
-                    self.fusion.clear_channel_context(t.channel_id)
-                    self._latest_ocr.pop(t.channel_id, None)
-                    self._last_worker_ocr_ts.pop(t.channel_id, None)
-                    self._manual_ocr_watermark.pop(t.channel_id, None)
-                    self.ocr.debouncer.clear(t.channel_id)
-                    self._last_tick_ts.pop(t.channel_id, None)
-                    self._active_screen_conflict.pop(t.channel_id, None)
-                    await self.supervisor.stop_slot(t.channel_id)
-                    t.worker = WorkerHealth()
-                    if t.channel_id in self.streams:
-                        self.streams[t.channel_id].reset()
-                    if stashed:
-                        # M01: Restore original channel URL/platform cleanly even in offline mode (never leave `demo://`!)
-                        t.active_stream_url = stashed["active_stream_url"]
-                        t.active_platform = stashed["active_platform"]
-                        t.live_title = stashed["live_title"]
-                        t.stream_start_utc = stashed["stream_start_utc"]
-                        if stashed["active_platform"] == "custom" and stashed["is_live"]:
-                            t.is_live = True
-                            t.source_kind = "live"
-                            t.status = "WATCHING"
-                            t.status_light = "yellow"
-                        else:
-                            t.is_live = False
-                            t.source_kind = "unknown"
-                            t.status = "OFFLINE"
-                            t.status_light = "grey"
+                self._bump_tile_revision(t.channel_id)
+                stashed = self._demo_stashed_tiles.pop(t.channel_id, None)
+                t.is_replay_test = False
+                t.direction = "FLAT"
+                t.direction_bias = "FLAT"
+                t.position_size = "FLAT"
+                self._clear_active_position_fields(t, clear_all_positions=True)
+                t.account_type = "unknown"
+                t.is_sim_or_replay = False
+                t.chart_timeframe = None
+                t.chart_clock = None
+                t.vlm_last_summary = None
+                t.vlm_updated_utc = None
+                t.in_trade_while_red = False
+                t.conflicts = []
+                self.fusion.clear_channel_context(t.channel_id)
+                self._latest_ocr.pop(t.channel_id, None)
+                self._last_worker_ocr_ts.pop(t.channel_id, None)
+                self._manual_ocr_watermark.pop(t.channel_id, None)
+                self.ocr.debouncer.clear(t.channel_id)
+                self._last_tick_ts.pop(t.channel_id, None)
+                self._active_screen_conflict.pop(t.channel_id, None)
+                t.worker = WorkerHealth()
+                if t.channel_id in self.streams:
+                    self.streams[t.channel_id].reset()
+                if stashed:
+                    # M01: Restore original channel URL/platform cleanly even in offline mode (never leave `demo://`!)
+                    t.active_stream_url = stashed["active_stream_url"]
+                    t.active_platform = stashed["active_platform"]
+                    t.live_title = stashed["live_title"]
+                    t.stream_start_utc = stashed["stream_start_utc"]
+                    if stashed["active_platform"] == "custom" and stashed["is_live"]:
+                        t.is_live = True
+                        t.source_kind = "live"
+                        t.status = "WATCHING"
+                        t.status_light = "yellow"
                     else:
                         t.is_live = False
                         t.source_kind = "unknown"
-                        t.active_stream_url = None
                         t.status = "OFFLINE"
                         t.status_light = "grey"
+                else:
+                    t.is_live = False
+                    t.source_kind = "unknown"
+                    t.active_stream_url = None
+                    t.status = "OFFLINE"
+                    t.status_light = "grey"
             for cid in [k for k in list(self.tiles.keys()) if k.startswith("demo_slot_")]:
                 self.tiles.pop(cid, None)
                 self.streams.pop(cid, None)
@@ -2619,41 +2655,42 @@ async def api_get_settings():
 
 @app.put("/api/settings")
 async def api_update_settings(new_settings: UserSettings):
-    old_model = state.settings.whisper_model
-    old_mode = state.settings.analysis_mode
-    old_tz = state.settings.target_timezone
-    old_mods = (
-        state.settings.enable_asr,
-        state.settings.enable_ocr,
-        state.settings.asr_scope,
-        state.settings.ocr_scope,
-    )
-    # Preserve stored secret API key if frontend sends back masked placeholder (`sk-••••1234`)
-    if is_masked_api_key(new_settings.ai.api_key):
-        if new_settings.ai.provider == state.settings.ai.provider:
-            new_settings.ai.api_key = state.settings.ai.api_key
-        else:
-            new_settings.ai.api_key = ""
-    new_settings.locale_initialized = True
-    state.settings = state.store.save_settings(new_settings)
-    if new_settings.whisper_model != old_model:
-        state.asr.set_model(new_settings.whisper_model)
-    if new_settings.analysis_mode != old_mode:
-        await state.supervisor.broadcast_analysis_mode(new_settings.analysis_mode)
-    new_mods = (
-        new_settings.enable_asr,
-        new_settings.enable_ocr,
-        new_settings.asr_scope,
-        new_settings.ocr_scope,
-    )
-    if new_mods != old_mods or new_settings.analysis_mode != old_mode:
-        await state.broadcast_module_states()
-    if new_settings.target_timezone != old_tz:
-        state._refresh_schedule()
-    state.sync_ai_warmup_state(auto_start=True)
-    await state.sync_workers_to_visible()
-    await state.broadcast_state()
-    return state.sanitized_settings_dict()
+    async with state._settings_lock:
+        old_model = state.settings.whisper_model
+        old_mode = state.settings.analysis_mode
+        old_tz = state.settings.target_timezone
+        old_mods = (
+            state.settings.enable_asr,
+            state.settings.enable_ocr,
+            state.settings.asr_scope,
+            state.settings.ocr_scope,
+        )
+        # Preserve stored secret API key if frontend sends back masked placeholder (`sk-••••1234`)
+        if is_masked_api_key(new_settings.ai.api_key):
+            if new_settings.ai.provider == state.settings.ai.provider:
+                new_settings.ai.api_key = state.settings.ai.api_key
+            else:
+                new_settings.ai.api_key = ""
+        new_settings.locale_initialized = True
+        state.settings = state.store.save_settings(new_settings)
+        if new_settings.whisper_model != old_model:
+            state.asr.set_model(new_settings.whisper_model)
+        if new_settings.analysis_mode != old_mode:
+            await state.supervisor.broadcast_analysis_mode(new_settings.analysis_mode)
+        new_mods = (
+            new_settings.enable_asr,
+            new_settings.enable_ocr,
+            new_settings.asr_scope,
+            new_settings.ocr_scope,
+        )
+        if new_mods != old_mods or new_settings.analysis_mode != old_mode:
+            await state.broadcast_module_states()
+        if new_settings.target_timezone != old_tz:
+            state._refresh_schedule()
+        state.sync_ai_warmup_state(auto_start=True)
+        await state.sync_workers_to_visible()
+        await state.broadcast_state()
+        return state.sanitized_settings_dict()
 
 
 # ---- V3 Pluggable AI Engine Hub, VLM Chart Inspection & Live Desk AI Chat ----
@@ -2780,7 +2817,7 @@ async def api_mute_slot(channel_id: str, muted: bool = Query(...), solo: bool = 
 
 @app.post("/api/slots/mute_all")
 async def api_mute_all():
-    for t in state.tiles.values():
+    for t in list(state.tiles.values()):
         t.muted_ui = True
     await state.broadcast_state()
     return {"ok": True}
@@ -3402,6 +3439,23 @@ async def api_resolve_prediction(pred_id: str, request: Request):
     return {"ok": True, "oracle": state.store.get_oracle_leaderboard(scope=scope, source_filter=source)}
 
 
+async def _probe_new_custom_channel(platform: str, url: str, name: str) -> dict[str, Any] | None:
+    """Fast live-status check for newly added YouTube/Twitch/Kick channels so offline/404 URLs don't crash-loop."""
+    if state.offline or platform not in ("youtube", "twitch", "kick"):
+        return None
+    try:
+        client = _get_shared_client()
+        if platform == "youtube":
+            coro = probe_youtube_live(client, url)
+        elif platform == "twitch":
+            coro = probe_twitch_live(client, name, url)
+        else:
+            coro = probe_kick_live(client, name, url)
+        return await asyncio.wait_for(coro, timeout=4.5)
+    except Exception:
+        return None
+
+
 @app.post("/api/channels/custom")
 async def api_add_custom_channel(req: CustomChannelCreate):
     cid = f"ch_custom_{uuid.uuid4().hex[:8]}"
@@ -3421,29 +3475,62 @@ async def api_add_custom_channel(req: CustomChannelCreate):
         "enabled": True,
         "pinned": True,
     }
+    probe = await _probe_new_custom_channel(req.platform, req.url, req.name)
+    is_live = True
+    is_upcoming = False
+    live_title: str | None = None
+    stream_url = req.url
+    stream_start_utc: str | None = None
+    if state.offline and req.platform in ("youtube", "twitch", "kick"):
+        is_live = False
+    elif isinstance(probe, dict):
+        if probe.get("is_live"):
+            is_live = True
+            stream_url = str(probe.get("url") or req.url)
+            live_title = probe.get("title") or None
+            stream_start_utc = probe.get("start_timestamp_utc")
+        else:
+            err_lc = str(probe.get("error") or "").lower()
+            yt_bot_with_cookies = (
+                req.platform == "youtube"
+                and bool(state.settings.cookies_from_browser)
+                and any(tok in err_lc for tok in ("bot", "consent", "sign in", "login_required"))
+            )
+            if yt_bot_with_cookies:
+                is_live = True
+            else:
+                is_live = False
+                is_upcoming = bool(probe.get("is_upcoming"))
+                live_title = probe.get("title") or None
+                stream_start_utc = probe.get("start_timestamp_utc")
+
     state.store.add_custom_channel(ch)
     state._upsert_override(cid, pinned=True, enabled=True)
     # Custom live URLs are real `live` channels — NEVER mislabeled as `is_replay_test=True`!
-    state.tiles[cid] = TileState(
-        channel_id=cid,
-        channel_name=req.name,
-        active_host_name=req.name,
-        subscribers=req.subscribers,
-        pinned=True,
-        is_live=True,
-        is_replay_test=False,
-        source_kind="live",
-        active_platform=req.platform,
-        platforms=[req.platform],
-        active_stream_url=req.url,
-        language=req.language,
-        prop_firms=req.prop_firms,
-        instrument=(req.default_instruments or ["NQ"])[0],
-        status="WATCHING",
-        status_light="yellow",
-    )
-    state.streams.setdefault(cid, ChannelFMP4Buffer())
-    await state.sync_workers_to_visible()
+    async with state._sync_lock:
+        state.tiles[cid] = TileState(
+            channel_id=cid,
+            channel_name=req.name,
+            active_host_name=req.name,
+            subscribers=req.subscribers,
+            pinned=True,
+            is_live=is_live,
+            is_upcoming=is_upcoming,
+            is_replay_test=False,
+            source_kind="live" if is_live else "unknown",
+            active_platform=req.platform,
+            platforms=[req.platform],
+            active_stream_url=stream_url if is_live else req.url,
+            live_title=live_title,
+            stream_start_utc=stream_start_utc,
+            language=req.language,
+            prop_firms=req.prop_firms,
+            instrument=(req.default_instruments or ["NQ"])[0],
+            status="WATCHING" if is_live else "OFFLINE",
+            status_light="yellow" if is_live else "grey",
+        )
+        state.streams.setdefault(cid, ChannelFMP4Buffer())
+        await state._sync_workers_locked()
     await state.broadcast_state()
     return ch
 
@@ -3455,11 +3542,12 @@ async def api_delete_custom_channel(channel_id: str):
     deleted = state.store.delete_custom_channel(channel_id)
     if not deleted and channel_id not in state.tiles:
         raise HTTPException(404, "Custom channel not found")
-    await state.supervisor.stop_slot(channel_id)
-    state.tiles.pop(channel_id, None)
-    state.streams.pop(channel_id, None)
-    state._overrides_cache.pop(channel_id, None)
-    state.fusion.clear_channel_context(channel_id)
+    async with state._sync_lock:
+        await state.supervisor.stop_slot(channel_id)
+        state.tiles.pop(channel_id, None)
+        state.streams.pop(channel_id, None)
+        state._overrides_cache.pop(channel_id, None)
+        state.fusion.clear_channel_context(channel_id)
     await state.broadcast_state()
     return {"ok": True, "deleted": channel_id}
 
@@ -3526,7 +3614,7 @@ async def api_reset_scorecard(
     source_filter: str = Query("live", pattern="^(live|replay|synthetic|unknown|all)$"),
 ):
     state.store.reset_current_session_stats(source_filter=source_filter)
-    for t in state.tiles.values():
+    for t in list(state.tiles.values()):
         if source_filter == "all" or t.source_kind == source_filter:
             t.conflicts = []
             t.in_trade_while_red = False
@@ -3562,9 +3650,12 @@ async def internal_push_fmp4(channel_id: str, request: Request):
         raise HTTPException(404, "Unknown channel")
     buf = state.streams.setdefault(channel_id, ChannelFMP4Buffer())
     buf.reset()
-    async for chunk in request.stream():
-        if chunk:
-            buf.feed(chunk)
+    try:
+        async for chunk in request.stream():
+            if chunk:
+                buf.feed(chunk)
+    except ClientDisconnect:
+        return {"ok": True, "disconnected": True}
     return {"ok": True}
 
 

@@ -784,6 +784,124 @@ class TestV3ReviewRegressions(unittest.TestCase):
                 orch_mod.state = orig_global
                 s.store.close()
 
+    def test_v35_qa_regressions_demo_stop_init_segment_and_client_disconnect(self):
+        """
+        Verify P0/P1 fixes discovered during M4 1,000-op stress audit:
+        1. stop_demo_mode() never raises RuntimeError when self.tiles mutates during await stop_slot().
+        2. Re-invoking start_demo_mode() preserves init_segment on healthy matching workers (never causes WS 4408 loop).
+        3. internal_push_fmp4() handles Starlette ClientDisconnect cleanly without ASGI 500 tracebacks.
+        """
+        import backend.orchestrator as orch_mod
+        from starlette.requests import ClientDisconnect
+
+        with tempfile.TemporaryDirectory() as td:
+            s = self._make_isolated_state(td)
+            orig_global = orch_mod.state
+            orch_mod.state = s
+            try:
+                async def _run():
+                    # 1. stop_demo_mode concurrent tile dict mutation safety
+                    t1 = TileState(
+                        channel_id="demo_slot_01",
+                        channel_name="Demo Desk #1",
+                        active_host_name="Demo Trader #1",
+                        is_live=True,
+                        is_replay_test=True,
+                        source_kind="synthetic",
+                        active_stream_url="demo://nq_bull",
+                        status="WATCHING",
+                        status_light="yellow",
+                    )
+                    s.tiles[t1.channel_id] = t1
+                    s.streams[t1.channel_id] = orch_mod.ChannelFMP4Buffer()
+                    s.demo_active = True
+
+                    orig_stop_slot = s.supervisor.stop_slot
+
+                    async def _mutating_stop_slot(cid: str):
+                        # Simulate concurrent custom channel add/remove while awaiting stop_slot
+                        s.tiles["ch_custom_race"] = TileState(
+                            channel_id="ch_custom_race",
+                            channel_name="Race",
+                            active_host_name="Race",
+                        )
+                        await orig_stop_slot(cid)
+
+                    s.supervisor.stop_slot = _mutating_stop_slot  # type: ignore[assignment]
+                    res = await s.stop_demo_mode()
+                    self.assertFalse(res["demo_active"])
+                    self.assertNotIn("demo_slot_01", s.tiles)
+                    self.assertIn("ch_custom_race", s.tiles)
+
+                    # 2. start_demo_mode preserves init_segment when healthy worker with same URL is already running
+                    s.tiles.clear()
+                    s.streams.clear()
+                    cid = "demo_slot_01"
+                    buf = orch_mod.ChannelFMP4Buffer()
+                    buf.init_segment = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x08moov"
+                    buf.init_version = 1
+                    buf._init_event.set()
+                    s.streams[cid] = buf
+                    s.tiles[cid] = TileState(
+                        channel_id=cid,
+                        channel_name="Demo Desk #1",
+                        active_host_name="Demo Trader #1",
+                        subscribers=180000,
+                        is_live=True,
+                        is_replay_test=True,
+                        source_kind="synthetic",
+                        active_stream_url="demo://nq_bull",
+                    )
+
+                    class _FakeProc:
+                        returncode = None
+                        pid = 99999
+
+                    from backend.supervisor import ManagedSlot
+
+                    s.supervisor.slots[cid] = ManagedSlot(
+                        channel_id=cid,
+                        stream_url="demo://nq_bull",
+                        platform="custom",
+                        size_tier="hero",
+                        language="en",
+                        is_replay_test=True,
+                        proc=_FakeProc(),  # type: ignore[arg-type]
+                    )
+
+                    restarted_calls: list[tuple[str, bool]] = []
+
+                    async def _spy_sync(force_restart_cids=None):
+                        restarted_calls.append(("sync", cid in (force_restart_cids or set())))
+
+                    s._sync_workers_locked = _spy_sync  # type: ignore[assignment]
+                    await s.start_demo_mode(count=1)
+                    # Healthy matching stream MUST retain its init_segment and not force-restart unnecessarily
+                    self.assertTrue(bool(s.streams[cid].init_segment))
+                    self.assertEqual(restarted_calls[-1], ("sync", False))
+
+                    # If init_segment was missing, start_demo_mode MUST request force_restart so worker emits ftyp+moov!
+                    s.streams[cid].init_segment = b""
+                    await s.start_demo_mode(count=1)
+                    self.assertEqual(restarted_calls[-1], ("sync", True))
+
+                    # 3. internal_push_fmp4 handles ClientDisconnect cleanly without raising
+                    class _DisconnectingReq:
+                        headers = {"x-proppulse-internal": orch_mod.INTERNAL_SECRET}
+
+                        async def stream(self):
+                            yield b""
+                            raise ClientDisconnect()
+
+                    disc_resp = await orch_mod.internal_push_fmp4(cid, _DisconnectingReq())  # type: ignore[arg-type]
+                    self.assertTrue(disc_resp.get("ok"))
+                    self.assertTrue(disc_resp.get("disconnected"))
+
+                asyncio.run(_run())
+            finally:
+                orch_mod.state = orig_global
+                s.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

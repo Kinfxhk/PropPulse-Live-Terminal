@@ -158,12 +158,8 @@ export const ScorecardPanel: React.FC<Props> = ({
       !window.confirm(
         bi(
           lang,
-          bi(
-          lang,
           `確定要清空本次開機的「${lbl}」觀察紀錄、預言紀錄、發言與判斷流水？此操作無法復原。`,
           `Clear all "${lbl}" observed trades, predictions, speech & signal logs for this session? This cannot be undone.`
-        ),
-          `Clear all "${lbl}" observed logs, predictions, speech & judgments for this session? This cannot be undone.`
         )
       )
     ) {

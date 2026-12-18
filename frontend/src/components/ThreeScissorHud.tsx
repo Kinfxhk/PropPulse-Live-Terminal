@@ -100,8 +100,13 @@ export const ThreeScissorHud: React.FC<Props> = ({ tiles, enabled, tileElementMa
         const rect = (videoBox || el).getBoundingClientRect();
         if (rect.bottom < 0 || rect.top > vh || rect.width < 120 || rect.height < 80) continue;
 
-        const size = tile.size_tier === "hero" ? 84 : 58;
-        const x = Math.round(rect.right - size - 8);
+        const size = tile.size_tier === "hero" ? 80 : 54;
+        // Avoid overlapping right-side DOM BUY/SELL panel when dom_roi occupies bottom-right!
+        const dom = tile.overlay.dom_roi;
+        const domOccupiesBottomRight = Boolean(dom && dom.length === 4 && dom[0] + dom[2] > 0.62 && dom[1] + dom[3] > 0.50);
+        const x = domOccupiesBottomRight
+          ? Math.round(rect.left + Math.max(8, (rect.width - size) * 0.5))
+          : Math.round(rect.right - size - 8);
         const yFromTop = Math.round(rect.bottom - size - 8);
         const yGl = vh - yFromTop - size;
         if (x < 0 || yGl < 0 || x + size > vw || yGl + size > vh) continue;

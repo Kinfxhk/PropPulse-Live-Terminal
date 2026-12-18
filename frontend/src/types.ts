@@ -456,6 +456,9 @@ export interface MemoryInfo {
   cap_ratio_pct?: number;
   swap_percent?: number;
   shed_level?: number;
+  ram_shed_level?: number;
+  playback_shed_level?: number;
+  worst_dropped_pct?: number;
   probe_method?: string;
 }
 
