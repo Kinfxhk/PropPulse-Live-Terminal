@@ -586,11 +586,23 @@ class FusionEngine:
         """
         chips: list[str] = []
 
+        def _clip_chip(text: str, max_len: int = 56) -> str:
+            s = str(text or "").strip()
+            if len(s) <= max_len:
+                return s
+            cut = s[: max_len - 1].rstrip()
+            # Never leave an unclosed parenthesis when clipping a conflict chip!
+            if cut.count("(") > cut.count(")"):
+                cut = cut.rsplit("(", 1)[0].rstrip()
+            if cut.count("（") > cut.count("）"):
+                cut = cut.rsplit("（", 1)[0].rstrip()
+            return f"{cut}…"
+
         # Channel 1: Direct Screen-vs-Speech Ground-Truth Contradictions (highest authority!)
         screen_contradictions = [c for c in direct_contradictions if "screen_ocr" in c.sources]
         if screen_contradictions:
             reasons = [c.reason for c in screen_contradictions]
-            chips.extend([f"！ {r[:32]}" for r in reasons[:2]])
+            chips.extend([f"！ {_clip_chip(r)}" for r in reasons[:2]])
             return CongruenceInfo(
                 score=18,
                 level="LOW",
@@ -605,7 +617,7 @@ class FusionEngine:
                 score=None,
                 level="！",
                 display_text="！ 語意矛盾無法判定",
-                evidence_chips=[f"！ {r[:32]}" for r in reasons[:2]],
+                evidence_chips=[f"！ {_clip_chip(r)}" for r in reasons[:2]],
                 conflict_reason="; ".join(reasons),
             )
 
@@ -677,7 +689,7 @@ class FusionEngine:
             chips.append("不對稱嘴角拉扯")
         if float(face_info.get("cheek_flush_delta") or 0.0) > 4.5:
             penalty += 10
-            chips.append(f"臉頰潮紅(+{float(face_info.get('cheek_flush_delta')):.1f}a*)")
+            chips.append(f"臉頰潮紅(+{float(face_info.get('cheek_flush_delta')):.1f})")
         if float(face_info.get("gaze_aversion") or 0.0) > 0.58:
             penalty += 10
             chips.append("視線明顯偏離")

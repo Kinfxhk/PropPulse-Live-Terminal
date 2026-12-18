@@ -28,7 +28,20 @@ import websockets
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "demo_output" / "ui_audit_themes"
 OUT.mkdir(parents=True, exist_ok=True)
-CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+def _detect_chrome_binary() -> str:
+    env_bin = os.environ.get("CHROME_BIN") or os.environ.get("GOOGLE_CHROME_BIN")
+    if env_bin and os.path.exists(env_bin):
+        return env_bin
+    mac_path = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if os.path.exists(mac_path):
+        return mac_path
+    for cand in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    raise FileNotFoundError(
+        "Chrome/Chromium binary not found. Set CHROME_BIN=/path/to/chrome or install Google Chrome / Chromium."
+    )
 PORT = 18791
 CDP_PORT = 19241
 
@@ -110,7 +123,7 @@ async def main():
 
         chrome = subprocess.Popen(
             [
-                CHROME, "--headless=new", f"--remote-debugging-port={CDP_PORT}",
+                _detect_chrome_binary(), "--headless=new", f"--remote-debugging-port={CDP_PORT}",
                 f"--user-data-dir={tmp_chrome}", "--window-size=1440,900",
                 "--force-device-scale-factor=1", "--hide-scrollbars",
                 "--no-first-run", "--no-default-browser-check", "--mute-audio",

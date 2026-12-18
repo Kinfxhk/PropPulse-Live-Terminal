@@ -16,8 +16,22 @@ REQ_HASH="$(shasum -a 256 requirements.txt | awk '{print $1}')"
 if [ ! -x ".venv/bin/python" ] || [ ! -f ".venv/.deps_hash" ] || [ "$(cat .venv/.deps_hash 2>/dev/null || true)" != "$REQ_HASH" ]; then
   if [ ! -x ".venv/bin/python" ]; then
     echo "[PropPulse] Creating Python virtual environment (3.10–3.12)..."
-    PY_BIN="$(command -v python3.12 || command -v python3.11 || command -v python3.10 || command -v python3)"
-    "$PY_BIN" -c 'import sys; assert (3, 10) <= sys.version_info[:2] <= (3, 12), f"Unsupported Python {sys.version}"'
+    PY_BIN="${PROPPULSE_PYTHON:-$(command -v python3.12 || command -v python3.11 || command -v python3.10 || command -v python3 || true)}"
+    if [ -z "$PY_BIN" ] || ! [ -x "$PY_BIN" ]; then
+      echo "[PropPulse] ERROR: Python 3.10–3.12 not found on PATH." >&2
+      echo "  Install Python 3.12 via Homebrew (brew install python@3.12), apt/pyenv, or uv (uv python install 3.12)," >&2
+      echo "  or pass an explicit binary: PROPPULSE_PYTHON=/path/to/python3.12 ./start.sh" >&2
+      exit 1
+    fi
+    PY_VER="$("$PY_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")' 2>/dev/null || echo "unknown")"
+    if ! "$PY_BIN" -c 'import sys; raise SystemExit(0 if (3, 10) <= sys.version_info[:2] <= (3, 12) else 1)'; then
+      echo "[PropPulse] ERROR: Unsupported Python ${PY_VER} at ${PY_BIN} (PropPulse requires Python 3.10–3.12 for MediaPipe/NumPy wheels)." >&2
+      echo "  Fix options:" >&2
+      echo "    • macOS:  brew install python@3.12" >&2
+      echo "    • Linux:  uv python install 3.12   (or install python3.12 via your package manager)" >&2
+      echo "    • Custom: PROPPULSE_PYTHON=/path/to/python3.12 ./start.sh" >&2
+      exit 1
+    fi
     "$PY_BIN" -m venv .venv
   fi
   echo "[PropPulse] Installing/syncing Python dependencies..."
@@ -26,7 +40,8 @@ if [ ! -x ".venv/bin/python" ] || [ ! -f ".venv/.deps_hash" ] || [ "$(cat .venv/
 fi
 
 if [ ! -f "data/traders_catalog.json" ]; then
-  .venv/bin/python scripts/build_catalog.py
+  mkdir -p data
+  printf '{\n  "traders": [],\n  "channels": []\n}\n' > data/traders_catalog.json
 fi
 
 if [ ! -f "models/mediapipe/face_landmarker.task" ] || [ ! -f "models/mediapipe/pose_landmarker_lite.task" ] || [ ! -f "models/mediapipe/hand_landmarker.task" ]; then

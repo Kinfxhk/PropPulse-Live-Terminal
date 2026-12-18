@@ -15,10 +15,18 @@ if errorlevel 1 (
 )
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [PropPulse] Creating Python virtual environment...
-    py -3.12 -m venv .venv 2>nul || py -3.11 -m venv .venv 2>nul || python -m venv .venv
+    echo [PropPulse] Creating Python virtual environment (3.10-3.12)...
+    py -3.12 -m venv .venv 2>nul || py -3.11 -m venv .venv 2>nul || py -3.10 -m venv .venv 2>nul || python -m venv .venv
     if errorlevel 1 (
-        echo [PropPulse] ERROR: Failed to create Python 3.10-3.12 venv.
+        echo [PropPulse] ERROR: Failed to create Python 3.10-3.12 venv. Install Python 3.12 from https://www.python.org/downloads/
+        pause
+        exit /b 1
+    )
+    .venv\Scripts\python.exe -c "import sys; raise SystemExit(0 if (3,10) <= sys.version_info[:2] <= (3,12) else 1)"
+    if errorlevel 1 (
+        echo [PropPulse] ERROR: Unsupported Python version detected. PropPulse requires Python 3.10-3.12 for MediaPipe/NumPy wheels.
+        echo   Install Python 3.12 (winget install Python.Python.3.12), remove .venv, and re-run start.bat.
+        rmdir /s /q .venv
         pause
         exit /b 1
     )
@@ -31,8 +39,8 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 if not exist "data\traders_catalog.json" (
-    .venv\Scripts\python.exe scripts\build_catalog.py
-    if errorlevel 1 exit /b 1
+    if not exist "data" mkdir data
+    > data\traders_catalog.json echo {"traders": [], "channels": []}
 )
 
 if not exist "models\mediapipe\face_landmarker.task" (

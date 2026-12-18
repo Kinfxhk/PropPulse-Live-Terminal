@@ -18,7 +18,22 @@ async function req<T>(url: string, init?: RequestInit & { timeoutMs?: number }):
     const res = await fetch(url, { ...init, signal: ctrl.signal });
     if (!res.ok) {
       const txt = await res.text().catch(() => res.statusText);
-      throw new Error(`${res.status} ${txt}`);
+      let friendly = txt || res.statusText || `HTTP ${res.status}`;
+      try {
+        const parsed = JSON.parse(txt);
+        if (parsed && typeof parsed === "object") {
+          if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+            friendly = parsed.detail.trim();
+          } else if (Array.isArray(parsed.detail) && parsed.detail[0]?.msg) {
+            friendly = String(parsed.detail[0].msg);
+          } else if (typeof parsed.error === "string" && parsed.error.trim()) {
+            friendly = parsed.error.trim();
+          }
+        }
+      } catch {
+        // non-JSON response body
+      }
+      throw new Error(friendly);
     }
     return await res.json();
   } finally {

@@ -136,6 +136,7 @@ export default function App() {
   const setInitialFeed = useTerminalStore((s) => s.setInitialFeed);
   const pushUtterance = useTerminalStore((s) => s.pushUtterance);
   const pushJudgment = useTerminalStore((s) => s.pushJudgment);
+  const clearSyntheticFeed = useTerminalStore((s) => s.clearSyntheticFeed);
   const setWsConnected = useTerminalStore((s) => s.setWsConnected);
   const bumpSyncSignal = useTerminalStore((s) => s.bumpSyncSignal);
   const setHighlightedId = useTerminalStore((s) => s.setHighlightedId);
@@ -257,6 +258,8 @@ export default function App() {
             pushJudgment(msg.data);
           } else if (msg.type === "sync_all_client_video") {
             bumpSyncSignal();
+          } else if (msg.type === "clear_synthetic_feed") {
+            clearSyntheticFeed();
           }
         } catch {
           // ignore
@@ -292,7 +295,7 @@ export default function App() {
       window.clearTimeout(toastTimerRef.current);
       wsRef.current?.close();
     };
-  }, [loadBootstrap, applySnapshot, pushUtterance, pushJudgment, setWsConnected, bumpSyncSignal]);
+  }, [loadBootstrap, applySnapshot, pushUtterance, pushJudgment, clearSyntheticFeed, setWsConnected, bumpSyncSignal]);
 
   const handleUpdateSettings = useCallback(
     async (patch: Partial<UserSettings>): Promise<boolean> => {
@@ -496,12 +499,19 @@ export default function App() {
       const trimmed = raw.trim();
       const looksJson = file.name.toLowerCase().endsWith(".json") || trimmed.startsWith("{") || trimmed.startsWith("[");
       if (looksJson) {
-        const parsed = JSON.parse(trimmed);
+        let parsed: any;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          throw new Error(bi(lang, "JSON 檔案格式無效，請檢查語法是否完整", "Invalid JSON file syntax — please check the file contents"));
+        }
         if (parsed && !Array.isArray(parsed) && (parsed.kind === "proppulse_workspace_backup" || parsed.settings || parsed.overrides)) {
           await api.restoreFullBackup(parsed);
         } else {
           const list = Array.isArray(parsed) ? parsed : parsed?.channels;
-          if (!Array.isArray(list)) throw new Error("Invalid JSON");
+          if (!Array.isArray(list)) {
+            throw new Error(bi(lang, "JSON 結構不符（需為頻道清單或工作區備份）", "Unsupported JSON structure (expected channel list or workspace backup)"));
+          }
           await api.importChannels(list);
         }
       } else {

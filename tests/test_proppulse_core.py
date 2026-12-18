@@ -1545,6 +1545,48 @@ class TestPropPulseCore(unittest.TestCase):
         )
         self.assertEqual([x["language"] for x in parsed_lines], ["en", "auto", "yue"])
 
+    def test_35_user_review_fixes_port_conflict_dedup_and_flush(self):
+        from backend.fusion_engine import FusionEngine
+        from backend.models_schema import ConflictDetail
+        from backend.orchestrator import _detect_listen_port
+
+        # 1. B3: `--port` CLI flag takes priority over default/env PROPPULSE_PORT
+        self.assertEqual(_detect_listen_port(["backend.orchestrator:app", "--port", "18765"], env_port="8765"), 18765)
+        self.assertEqual(_detect_listen_port(["backend.orchestrator:app", "--port=19001"], env_port="8765"), 19001)
+        self.assertEqual(_detect_listen_port(["backend.orchestrator:app"], env_port="9123"), 9123)
+        self.assertEqual(_detect_listen_port([], env_port="bad"), 8765)
+
+        # 2. #4.3: Conflict chip never clips mid-parenthesis (`(LONG` without `)`)
+        fe = FusionEngine()
+        cong = fe.evaluate_congruence(
+            face_info={"face_detected": True, "calibrated": True},
+            action_info={},
+            voice_stress_pct=10.0,
+            parsed_speech=None,
+            direct_contradictions=[
+                ConflictDetail(
+                    field="direction",
+                    reason="口頭強調未下單/空倉，但畫面 OCR 顯示持倉 +3 (LONG)",
+                    sources=["speech", "screen_ocr"],
+                )
+            ],
+        )
+        self.assertTrue(cong.evidence_chips)
+        chip = cong.evidence_chips[0]
+        self.assertEqual(chip.count("("), chip.count(")"))
+        self.assertIn("+3 (LONG)", chip)
+
+        # 3. #4.8: Cheek flush chip omits cryptic CIELAB `a*` suffix
+        cong_flush = fe.evaluate_congruence(
+            face_info={"face_detected": True, "calibrated": True, "cheek_flush_delta": 5.8},
+            action_info={},
+            voice_stress_pct=0.0,
+            parsed_speech=None,
+            direct_contradictions=[],
+        )
+        self.assertTrue(any("臉頰潮紅(+5.8)" in c for c in cong_flush.evidence_chips))
+        self.assertFalse(any("a*" in c for c in cong_flush.evidence_chips))
+
 
 if __name__ == "__main__":
     unittest.main()

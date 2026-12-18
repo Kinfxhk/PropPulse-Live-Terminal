@@ -331,7 +331,7 @@ export const TopConsensusBar: React.FC<Props> = ({
             <Zap className="h-3.5 w-3.5" />
             <span>
               {anyLagging
-                ? `${maxLag.toFixed(1)}s${maxLagSimulated ? (lang === "en" ? "sim" : "模") : ""}`
+                ? `${maxLag.toFixed(1)}s${maxLagSimulated ? bi(lang, " 模", " sim") : ""}`
                 : bi(lang, "追最新", "Sync")}
             </span>
           </button>
@@ -793,7 +793,7 @@ export const TopConsensusBar: React.FC<Props> = ({
                 title={bi(
                   lang,
                   `${instDisplayName}（共 ${inst.total_traders} 台）· ${inTradeTip} · 觀望 ${inst.flat_count} · 待核 ${inst.uncertain_count}${inst.verdict_note ? ` · ${inst.verdict_note}` : ""}`,
-                  `${instDisplayName} (${inst.total_traders} desks) · ${inTradeTip} · Flat ${inst.flat_count} · Uncertain ${inst.uncertain_count}${inst.verdict_note ? ` · ${tServerText(lang, inst.verdict_note)}` : ""}`
+                  `${instDisplayName} (${inst.total_traders} ${inst.total_traders === 1 ? "desk" : "desks"}) · ${inTradeTip} · Flat ${inst.flat_count} · Uncertain ${inst.uncertain_count}${inst.verdict_note ? ` · ${tServerText(lang, inst.verdict_note)}` : ""}`
                 )}
               >
                 <span className="font-semibold">{inst.instrument}</span>

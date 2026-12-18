@@ -399,6 +399,7 @@ export interface UtteranceItem {
   conflict_reason: string | null;
   speaker_source?: string | null;
   speaker_confidence?: number | null;
+  source_kind?: SourceKind;
 }
 
 export interface JudgmentItem {
@@ -417,6 +418,7 @@ export interface JudgmentItem {
   commentary: string;
   metrics: string[];
   is_alert: boolean;
+  source_kind?: SourceKind;
 }
 
 export interface ChannelSummary {

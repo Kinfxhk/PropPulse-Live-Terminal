@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import struct
+import sys
 import tempfile
 import time
 import uuid
@@ -83,7 +84,37 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = ROOT / "frontend" / "dist"
-PORT = int(os.environ.get("PROPPULSE_PORT", "8765"))
+
+
+def _detect_listen_port(argv: list[str] | None = None, env_port: str | None = None) -> int:
+    """Resolve actual listening port from CLI (`--port N` / `--port=N`) before falling back to `PROPPULSE_PORT`."""
+    args = sys.argv[1:] if argv is None else argv
+    for i, arg in enumerate(args):
+        if arg == "--port" and i + 1 < len(args):
+            try:
+                p = int(args[i + 1])
+                if 1 <= p <= 65535:
+                    return p
+            except ValueError:
+                pass
+        elif arg.startswith("--port="):
+            try:
+                p = int(arg.split("=", 1)[1])
+                if 1 <= p <= 65535:
+                    return p
+            except ValueError:
+                pass
+    raw_env = os.environ.get("PROPPULSE_PORT", "8765") if env_port is None else env_port
+    try:
+        p = int(raw_env)
+        if 1 <= p <= 65535:
+            return p
+    except ValueError:
+        pass
+    return 8765
+
+
+PORT = _detect_listen_port()
 INTERNAL_SECRET = os.environ.get("PROPPULSE_INTERNAL_SECRET") or secrets.token_hex(16)
 
 MAX_FMP4_BOX_BYTES = 16 * 1024 * 1024
@@ -1242,7 +1273,7 @@ class AppState:
             if lip is not None:
                 metrics.append(f"唇張力 {int(float(lip) * 100)}%")
             if flush is not None and abs(float(flush)) >= 0.8:
-                metrics.append(f"潮紅 {float(flush):+.1f}a*")
+                metrics.append(f"潮紅 {float(flush):+.1f}")
             if isinstance(euler, (list, tuple)) and len(euler) >= 2:
                 metrics.append(f"頭姿 Y:{float(euler[1]):+.0f}° P:{float(euler[0]):+.0f}°")
 
@@ -1252,11 +1283,28 @@ class AppState:
                 else:
                     parts.append("已鎖定人臉，正累積個人基準線（暫標「！」不猜測）。")
             elif tile.congruence.level == "HIGH":
-                parts.append(f"臉部與聲線穩定、符合個人基準，判定「{tile.congruence.display_text}」（{'、'.join(tile.congruence.evidence_chips[:2])}）。")
+                chips_txt = "、".join(tile.congruence.evidence_chips[:2])
+                parts.append(
+                    f"臉部與聲線穩定、符合個人基準，判定「{tile.congruence.display_text}」"
+                    + (f"（{chips_txt}）。" if chips_txt else "。")
+                )
             elif tile.congruence.level == "MEDIUM":
-                parts.append(f"偵測臉部/聲學緊繃偏移，判定「{tile.congruence.display_text}」（{'、'.join(tile.congruence.evidence_chips[:3])}）。")
+                chips_txt = "、".join(tile.congruence.evidence_chips[:3])
+                parts.append(
+                    f"偵測臉部/聲學緊繃偏移，判定「{tile.congruence.display_text}」"
+                    + (f"（{chips_txt}）。" if chips_txt else "。")
+                )
             else:
-                parts.append(f"多通道訊號顯著偏移，判定「{tile.congruence.display_text}」（{'、'.join(tile.congruence.evidence_chips[:3])}）。")
+                # Avoid duplicating conflict text already emitted below in `！ 衝突警示：...`
+                non_conflict_chips = [
+                    c for c in tile.congruence.evidence_chips[:3]
+                    if not (tile.conflicts and str(c).strip().startswith(("！", "!")))
+                ]
+                chips_txt = "、".join(non_conflict_chips)
+                parts.append(
+                    f"多通道訊號顯著偏移，判定「{tile.congruence.display_text}」"
+                    + (f"（{chips_txt}）。" if chips_txt else "。")
+                )
         else:
             metrics.append("無開Cam/遮擋")
             parts.append("畫面未偵測有效人臉（標記「！」不猜測臉部），持續依語音與圖表監察。")
@@ -2431,6 +2479,7 @@ class AppState:
                 self.streams.pop(cid, None)
             await self._sync_workers_locked()
             await self.broadcast_state()
+            await self.broadcast_payload({"type": "clear_synthetic_feed"})
         await self.run_discovery_cycle()
         return {"demo_active": False}
 
@@ -2498,9 +2547,20 @@ app = FastAPI(title="PropPulse Live Terminal", version="3.5.1", lifespan=lifespa
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_cors_origins(),
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
+
+
+@app.middleware("http")
+async def _sync_actual_listen_port(request: Request, call_next):
+    # Ensure workers always call back to the actual listening port even when started via `uvicorn --port` without PROPPULSE_PORT!
+    if request.url.hostname in ("127.0.0.1", "localhost", "::1") and request.url.port:
+        p = int(request.url.port)
+        if 1 <= p <= 65535 and state.supervisor.orchestrator_port != p:
+            state.supervisor.orchestrator_port = p
+    return await call_next(request)
 
 
 # ---- Core API ----
@@ -2517,12 +2577,17 @@ async def api_health():
 
 @app.get("/api/bootstrap")
 async def api_bootstrap():
+    speech_rows = state.store.get_utterances(limit=100)
+    judgment_rows = state.store.get_judgments(limit=100)
+    if not state.demo_active:
+        speech_rows = [r for r in speech_rows if r.get("source_kind") != "synthetic"]
+        judgment_rows = [r for r in judgment_rows if r.get("source_kind") != "synthetic"]
     return {
         "hardware": hardware_profile(),
         "instruments": state.fusion.normalizer.instruments,
         "state": state.build_state_payload(),
-        "speech_feed": state.store.get_utterances(limit=100),
-        "judgments": state.store.get_judgments(limit=100),
+        "speech_feed": speech_rows,
+        "judgments": judgment_rows,
         "scorecard": state.store.get_scorecard("session"),
     }
 

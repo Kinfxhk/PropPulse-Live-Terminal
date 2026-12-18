@@ -352,7 +352,12 @@ export const SettingsDrawer: React.FC<Props> = ({
       const trimmed = raw.trim();
       const looksJson = file.name.toLowerCase().endsWith(".json") || trimmed.startsWith("{") || trimmed.startsWith("[");
       if (looksJson) {
-        const parsed = JSON.parse(trimmed);
+        let parsed: any;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          throw new Error(bi(lang, "JSON 檔案格式無效，請檢查語法是否完整", "Invalid JSON file syntax — please check the file contents"));
+        }
         if (parsed && !Array.isArray(parsed) && (parsed.kind === "proppulse_workspace_backup" || parsed.settings || parsed.overrides)) {
           const res = await api.restoreFullBackup(parsed);
           setBulkStatus(
@@ -364,7 +369,9 @@ export const SettingsDrawer: React.FC<Props> = ({
           );
         } else {
           const list = Array.isArray(parsed) ? parsed : parsed?.channels;
-          if (!Array.isArray(list)) throw new Error("Invalid JSON: expected { channels: [...] } or workspace backup");
+          if (!Array.isArray(list)) {
+            throw new Error(bi(lang, "JSON 結構不符（需為頻道清單或工作區備份）", "Unsupported JSON structure (expected channel list or workspace backup)"));
+          }
           const res = await api.importChannels(list);
           setBulkStatus(
             bi(

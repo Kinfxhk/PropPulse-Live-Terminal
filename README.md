@@ -163,7 +163,7 @@ Workload: **1× Hero `1080p60`** + **10× Medium/Compact `720p30`** + **1× Visi
   - macOS: `brew install ffmpeg`
   - Ubuntu / Debian: `sudo apt install ffmpeg`
   - Windows: `winget install Gyan.FFmpeg`
-- **Node.js 18+** (Node 22+ recommended for frontend TypeScript unit tests & Vite build)
+- **Node.js 20+** (Node 22+ recommended for frontend TypeScript unit tests & Vite build)
 
 ### Launch · 一鍵啟動
 

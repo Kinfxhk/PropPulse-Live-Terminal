@@ -1118,7 +1118,7 @@ const TraderTileInner: React.FC<Props> = ({
               <Zap className="h-2.5 w-2.5 shrink-0" />
               <span>
                 {totalLag !== null
-                  ? `${totalLag.toFixed(1)}s${isSimDrift ? bi(lang, "模", "s") : ""}`
+                  ? `${totalLag.toFixed(1)}s${isSimDrift ? bi(lang, " 模", " sim") : ""}`
                   : `${bi(lang, "緩", "Buf ")}${clientLag.toFixed(1)}s`}
               </span>
             </button>

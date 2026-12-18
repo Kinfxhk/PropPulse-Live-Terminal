@@ -22,6 +22,7 @@ interface TerminalStore {
   setInitialFeed: (speech: UtteranceItem[], judgments: JudgmentItem[]) => void;
   pushUtterance: (u: UtteranceItem) => void;
   pushJudgment: (j: JudgmentItem) => void;
+  clearSyntheticFeed: () => void;
   setWsConnected: (connected: boolean) => void;
   bumpSyncSignal: () => void;
   setHighlightedId: (cid: string | null) => void;
@@ -119,10 +120,21 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
         nextIds.length !== state.visibleIds.length ||
         nextIds.some((id, idx) => id !== state.visibleIds[idx]);
 
+      const demoStopped = Boolean(state.snapshot?.demo_active) && !snap.demo_active;
       return {
         snapshot: snap,
         tilesById: mapChanged ? nextById : state.tilesById,
         visibleIds: idsChanged ? nextIds : state.visibleIds,
+        ...(demoStopped
+          ? {
+              speechItems: state.speechItems.filter(
+                (u) => u.source_kind !== "synthetic" && !String(u.channel_id || "").startsWith("demo_slot_")
+              ),
+              judgments: state.judgments.filter(
+                (j) => j.source_kind !== "synthetic" && !String(j.channel_id || "").startsWith("demo_slot_")
+              ),
+            }
+          : {}),
       };
     }),
 
@@ -137,6 +149,15 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   setInitialFeed: (speech, judgments) => set({ speechItems: speech, judgments }),
   pushUtterance: (u) => set((s) => ({ speechItems: [u, ...s.speechItems].slice(0, 200) })),
   pushJudgment: (j) => set((s) => ({ judgments: [j, ...s.judgments].slice(0, 200) })),
+  clearSyntheticFeed: () =>
+    set((s) => ({
+      speechItems: s.speechItems.filter(
+        (u) => u.source_kind !== "synthetic" && !String(u.channel_id || "").startsWith("demo_slot_")
+      ),
+      judgments: s.judgments.filter(
+        (j) => j.source_kind !== "synthetic" && !String(j.channel_id || "").startsWith("demo_slot_")
+      ),
+    })),
   setWsConnected: (connected) =>
     set((s) => ({ wsConnected: connected, wsHasConnectedOnce: s.wsHasConnectedOnce || connected })),
   bumpSyncSignal: () => set((s) => ({ syncSignal: s.syncSignal + 1 })),
