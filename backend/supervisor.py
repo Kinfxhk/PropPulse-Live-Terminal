@@ -84,9 +84,30 @@ class StreamSupervisor:
         self._lock = asyncio.Lock()
         self._watchdog_task: asyncio.Task | None = None
         self.global_shed_level: int = 0  # 0=normal, 1=80%, 2=90%, 3=95%
+        self.playback_shed_level: int = 0
         self._last_shed_change_ts: float = 0.0
+        self._last_pb_shed_ts: float = 0.0
+        self._playback_health: dict[str, dict[str, float]] = {}  # channel_id -> {fps, dropped_pct, stalls, ts}
         self.last_memory_snapshot: dict[str, Any] = {}
         self._win_job = WindowsKillJob()
+
+    def report_playback_health(
+        self,
+        channel_id: str,
+        *,
+        rendered_fps: float | None = None,
+        dropped_pct: float | None = None,
+        stall_count: int = 0,
+    ) -> None:
+        """Ingest real browser playback quality telemetry so shedding reacts to frame drops, not only RAM."""
+        if rendered_fps is None and dropped_pct is None and stall_count <= 0:
+            return
+        self._playback_health[channel_id] = {
+            "fps": float(rendered_fps) if rendered_fps is not None else 30.0,
+            "dropped_pct": float(dropped_pct) if dropped_pct is not None else 0.0,
+            "stalls": float(stall_count),
+            "ts": time.monotonic(),
+        }
 
     def start_watchdog(self) -> None:
         if self._watchdog_task is None or self._watchdog_task.done():
@@ -433,6 +454,41 @@ class StreamSupervisor:
                 else:
                     new_shed = cur_shed
 
+                # Video-First Playback Distress Shedding: react to real dropped frames / low FPS even when RAM is free!
+                worst_drop = 0.0
+                worst_fps = 60.0
+                distressed_cids: set[str] = set()
+                for h_cid, h in list(self._playback_health.items()):
+                    if (now_m - h["ts"]) > 15.0 or h_cid not in self.slots:
+                        self._playback_health.pop(h_cid, None)
+                        continue
+                    worst_drop = max(worst_drop, h["dropped_pct"])
+                    if h["fps"] > 0.5:
+                        worst_fps = min(worst_fps, h["fps"])
+                    if h["dropped_pct"] >= 6.0 or (0.5 < h["fps"] < 22.0):
+                        distressed_cids.add(h_cid)
+
+                if worst_drop >= 14.0 or (0.5 < worst_fps < 17.0):
+                    cand_pb = 2
+                elif worst_drop >= 6.0 or (0.5 < worst_fps < 23.0):
+                    cand_pb = 1
+                elif self.playback_shed_level > 0 and (worst_drop > 2.5 or (0.5 < worst_fps < 27.0)):
+                    cand_pb = self.playback_shed_level
+                else:
+                    cand_pb = 0
+
+                if cand_pb > self.playback_shed_level:
+                    new_pb_shed = cand_pb
+                    self._last_pb_shed_ts = now_m
+                elif cand_pb < self.playback_shed_level and (now_m - self._last_pb_shed_ts) >= 12.0:
+                    new_pb_shed = cand_pb
+                    self._last_pb_shed_ts = now_m
+                else:
+                    new_pb_shed = self.playback_shed_level
+
+                pb_changed = new_pb_shed != self.playback_shed_level
+                self.playback_shed_level = new_pb_shed
+
                 self.last_memory_snapshot = {
                     "total_gb": snap.total_gb,
                     "reclaimable_gb": snap.reclaimable_gb,
@@ -440,11 +496,14 @@ class StreamSupervisor:
                     "ram_cap_gb": ram_cap,
                     "cap_ratio_pct": round(ratio * 100.0, 1),
                     "swap_percent": snap.swap_percent,
-                    "shed_level": new_shed,
+                    "shed_level": max(new_shed, new_pb_shed),
+                    "ram_shed_level": new_shed,
+                    "playback_shed_level": new_pb_shed,
+                    "worst_dropped_pct": round(worst_drop, 1),
                     "probe_method": snap.probe_method,
                 }
 
-                shed_changed = new_shed != self.global_shed_level
+                shed_changed = (new_shed != self.global_shed_level) or pb_changed
                 self.global_shed_level = new_shed
 
                 for cid, slot in list(self.slots.items()):
@@ -454,7 +513,13 @@ class StreamSupervisor:
                         continue
                     rss_mb = await asyncio.to_thread(self._tree_rss_mb, proc.pid)
                     slot.rss_mb = round(rss_mb, 1)
-                    slot.degraded_level = new_shed
+                    # Video-First Hierarchy: shed compact/medium tiles BEFORE touching Hero unless Hero itself drops!
+                    if slot.size_tier == "hero":
+                        eff_slot_shed = new_shed if (new_pb_shed < 2 or cid not in distressed_cids) else max(new_shed, 1)
+                    else:
+                        eff_slot_shed = max(new_shed, new_pb_shed)
+                    slot_shed_changed = (eff_slot_shed != slot.degraded_level) or shed_changed
+                    slot.degraded_level = eff_slot_shed
 
                     # Telemetry stall watchdog (catches frozen FFmpeg TCP sockets!)
                     stalled = (now_m - slot.last_telemetry_ts) > STALL_TIMEOUT_S
@@ -477,8 +542,8 @@ class StreamSupervisor:
                     elif rss_mb > WORKER_SOFT_RSS_MB:
                         await self.send_command(cid, {"cmd": "GC_TRIM"})
 
-                    if shed_changed:
-                        if new_shed >= 3:
+                    if slot_shed_changed:
+                        if eff_slot_shed >= 3:
                             await self.send_command(cid, {"cmd": "SET_ANALYSIS_MODE", "analysis_mode": "watch_only", "cv_fps": 0.0})
                         else:
                             await self.send_command(
@@ -486,8 +551,8 @@ class StreamSupervisor:
                                 {
                                     "cmd": "SET_ANALYSIS_MODE",
                                     "analysis_mode": self.get_analysis_mode(),
-                                    "cv_fps": self._compute_target_cv_fps(slot.size_tier, new_shed),
-                                    "degraded_level": new_shed,
+                                    "cv_fps": self._compute_target_cv_fps(slot.size_tier, eff_slot_shed),
+                                    "degraded_level": eff_slot_shed,
                                 },
                             )
             except asyncio.CancelledError:

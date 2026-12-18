@@ -65,6 +65,12 @@ HUD_CONTOUR_IDX = [
     152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
     33, 133, 362, 263, 1, 61, 291, 13, 14, 70, 105, 336, 296,
 ]
+# Structured semantic contours for broadcast-grade Brow / Eye / Iris / Lip rendering (0 ms extra CV cost!)
+CONTOUR_LEFT_BROW = (70, 63, 105, 66, 107)
+CONTOUR_RIGHT_BROW = (336, 296, 334, 293, 300)
+CONTOUR_LEFT_EYE = (33, 160, 158, 133, 153, 144)
+CONTOUR_RIGHT_EYE = (362, 385, 387, 263, 373, 380)
+CONTOUR_OUTER_LIP = (61, 40, 37, 0, 267, 270, 291, 321, 314, 17, 84, 91)
 
 
 def _dist(pts: np.ndarray, a: int, b: int) -> float:
@@ -612,6 +618,48 @@ class PersonFaceSlot:
 
         hud_pts = [[round(float(pts_full_norm[i, 0]), 4), round(float(pts_full_norm[i, 1]), 4)] for i in HUD_CONTOUR_IDX if i < len(pts_full_norm)]
 
+        # Structured Brow / Eye / Iris / Lip contours + exact eye-line tilt angle for broadcast reticle & 3x Face Scope
+        def _extract_poly(idxs: tuple[int, ...]) -> list[list[float]]:
+            return [[round(float(pts_full_norm[i, 0]), 4), round(float(pts_full_norm[i, 1]), 4)] for i in idxs if i < len(pts_full_norm)]
+
+        n_lm = len(pts_full_norm)
+        if n_lm > 473:
+            l_iris = [round(float(pts_full_norm[468, 0]), 4), round(float(pts_full_norm[468, 1]), 4)]
+            r_iris = [round(float(pts_full_norm[473, 0]), 4), round(float(pts_full_norm[473, 1]), 4)]
+        elif n_lm > 362:
+            l_iris = [round(float((pts_full_norm[33, 0] + pts_full_norm[133, 0]) * 0.5), 4), round(float((pts_full_norm[33, 1] + pts_full_norm[133, 1]) * 0.5), 4)]
+            r_iris = [round(float((pts_full_norm[362, 0] + pts_full_norm[263, 0]) * 0.5), 4), round(float((pts_full_norm[362, 1] + pts_full_norm[263, 1]) * 0.5), 4)]
+        else:
+            l_iris, r_iris = [], []
+
+        eye_tilt_deg = 0.0
+        if l_iris and r_iris:
+            dx_e = (r_iris[0] - l_iris[0]) * float(frame_w)
+            dy_e = (r_iris[1] - l_iris[1]) * float(frame_h)
+            if abs(dx_e) > 2.0:
+                eye_tilt_deg = round(math.degrees(math.atan2(dy_e, dx_e)), 1)
+
+        brow_raise = bool(
+            micro_applicable
+            and not side_profile
+            and ((bs.get("browInnerUp", 0.0) + bs.get("browOuterUpLeft", 0.0) + bs.get("browOuterUpRight", 0.0)) / 3.0 >= 0.34)
+        )
+        eye_wide = bool(
+            micro_applicable
+            and not side_profile
+            and ((bs.get("eyeWideLeft", 0.0) + bs.get("eyeWideRight", 0.0)) * 0.5 >= 0.28)
+        )
+
+        face_contours = {
+            "left_brow": _extract_poly(CONTOUR_LEFT_BROW),
+            "right_brow": _extract_poly(CONTOUR_RIGHT_BROW),
+            "left_eye": _extract_poly(CONTOUR_LEFT_EYE),
+            "right_eye": _extract_poly(CONTOUR_RIGHT_EYE),
+            "left_iris": l_iris,
+            "right_iris": r_iris,
+            "outer_lip": _extract_poly(CONTOUR_OUTER_LIP),
+        }
+
         self.last_result = {
             "slot_id": self.slot_id,
             "face_detected": True,
@@ -621,6 +669,10 @@ class PersonFaceSlot:
             "calibrated": calibrated,
             "face_bbox": face_bbox,
             "face_points_2d": hud_pts,
+            "face_contours": face_contours,
+            "eye_tilt_deg": eye_tilt_deg,
+            "brow_raise": brow_raise,
+            "eye_wide": eye_wide,
             "head_euler_deg": [pitch, yaw, roll],
             "gaze_vec": [gaze_x, gaze_y],
             "ear": ear,

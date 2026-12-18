@@ -165,6 +165,40 @@ RE_HEDGING_WORDS = re.compile(
     r"(?:\b(?:technically|on\s+my\s+other\s+account|actually\s+i\s+took|kind\s+of\s+in)\b|另一個戶口)",
     re.IGNORECASE,
 )
+# Bilingual speech disfluency detectors (self-corrections / retractions + restarts / stutters, 0 extra RAM)
+RE_SELF_CORRECTION = re.compile(
+    r"(?:\b(?:no\s+wait|wait\s+no|actually\s+no|no\s+actually|never\s*mind|scratch\s+that|"
+    r"i\s+mean[,\s—-]+no|i\s+made\b[^.!?]{0,18}\bno\b|i\s+make\b[^.!?]{0,18}\bno\b|"
+    r"i(?:'m| am)\s+(?:in|long|short)\b[^.!?]{0,18}\b(?:no|wait|actually\s+i(?:'m| am)\s+not|flat)|"
+    r"sorry\s+no|not\s+long[,\s]+short|not\s+short[,\s]+long)\b|"
+    r"(?:唔係唔係|等陣唔係|唔係[，,\s]*其實|講錯咗|講錯了|我係話唔係|收返|唔係做多|唔係做空|其實冇入場|其實我冇))",
+    re.IGNORECASE,
+)
+RE_WORD_RESTART = re.compile(
+    r"(?:\b([a-z]{1,8})(?:[\-–—,\.\s]+)\1\b|\b([a-z]{2,8}\s+[a-z]{2,8})\s+(?:[\-–—,\.]\s*)?\2\b|"
+    r"(我|其實|即係|就係|咁|呢個|佢)\s*[，,、…\.\-—\s]{0,2}\3)",
+    re.IGNORECASE,
+)
+RE_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+RE_LATIN_WORD = re.compile(r"[A-Za-z0-9']+")
+
+
+def detect_speech_disfluencies(text: str, language: str = "en") -> dict[str, Any]:
+    """
+    Lightweight bilingual disfluency & cadence metrics (<0.1ms, 0 extra models):
+    - `self_corrections`: mid-sentence retractions / verbal pivots ('I make... no', 'no wait', '唔係唔係')
+    - `restarts`: immediate stutters / repeated phrase restarts ('I- I', 'you could... you could', '我…我')
+    - `word_count`: unified EN word + CJK semantic-word estimate for `speech_rate_wps`
+    """
+    s = (text or "").strip()
+    if not s:
+        return {"self_corrections": 0, "restarts": 0, "word_count": 0.0}
+    sc_hits = len(RE_SELF_CORRECTION.findall(s))
+    rs_hits = len(RE_WORD_RESTART.findall(s))
+    latin_n = len(RE_LATIN_WORD.findall(s))
+    cjk_n = len(RE_CJK_CHAR.findall(s))
+    wc = round(latin_n + cjk_n * 0.58, 1)
+    return {"self_corrections": sc_hits, "restarts": rs_hits, "word_count": wc}
 # Supports 1–4 digits AND decimal CFD lots (`2.5 lots`), while rejecting `10 ES points`!
 RE_SIZE = re.compile(
     r"(?:(?<!\d\.)\b(\d{1,4}(?:\.\d{1,2})?)\s*(?:contracts?|cts?|minis?|micros?|lots?|"

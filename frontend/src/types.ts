@@ -129,7 +129,19 @@ export interface WorkerHealth {
   circuit_open: boolean;
   degraded_level: number;
   cv_fps: number;
+  playback_fps?: number | null;
+  dropped_pct?: number | null;
+  frame_time_p95_ms?: number | null;
+  stall_count?: number;
   error: string | null;
+}
+
+export interface PlaybackMetrics {
+  renderedFps: number;
+  droppedPct: number;
+  frameTimeP95Ms: number;
+  bufferSec: number;
+  stallCount: number;
 }
 
 export interface SubHostState {
@@ -163,6 +175,16 @@ export interface SubHostState {
   last_quote: string | null;
 }
 
+export interface FaceContours {
+  left_brow?: number[][];
+  right_brow?: number[][];
+  left_eye?: number[][];
+  right_eye?: number[][];
+  left_iris?: number[];
+  right_iris?: number[];
+  outer_lip?: number[][];
+}
+
 export interface OverlayTelemetry {
   pts_ms: number;
   frame_w: number;
@@ -174,6 +196,10 @@ export interface OverlayTelemetry {
   face_detected: boolean;
   face_bbox: number[] | null;
   face_points_2d: number[][];
+  face_contours?: FaceContours;
+  eye_tilt_deg?: number | null;
+  brow_raise?: boolean;
+  eye_wide?: boolean;
   head_euler_deg: number[] | null;
   gaze_vec: number[] | null;
   ear: number | null;
@@ -196,7 +222,16 @@ export interface OverlayTelemetry {
     hand_gesture?: string | null;
   };
   voice_f0_hz: number | null;
+  voice_baseline_f0_hz?: number | null;
+  voice_pitch_delta_pct?: number | null;
+  voice_dbfs?: number | null;
   voice_stress_pct: number | null;
+  quiet_pauses_30s?: number;
+  speech_rate_wps?: number | null;
+  self_corrections_60s?: number;
+  restarts_60s?: number;
+  speaker_listening_mode?: boolean;
+  active_speaker_label?: string | null;
   ocr_snippet: string | null;
 }
 

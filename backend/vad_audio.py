@@ -304,9 +304,15 @@ class SileroAudioSegmenter:
         self._speaker_centroids: list[np.ndarray] = []  # Up to 4 distinct speakers for multi-host streams!
         self._env_lock = threading.Lock()
         self._speech_env_ring: deque[tuple[int, float]] = deque(maxlen=80)  # ~10s at 8 Hz (125ms bins)
+        self._quiet_pause_pts: deque[int] = deque(maxlen=60)  # PTS of >=250ms silent drops (< -40 dBFS) during speech
+        self._had_recent_speech_pts: int = -10000
 
         self.latest_f0: float | None = None
         self.latest_stress: float | None = None
+        self.latest_dbfs: float | None = None
+        self.latest_pitch_delta_pct: float | None = None
+        self.latest_quiet_pauses_30s: int = 0
+        self.latest_speaker_match: str = "uncalibrated"
         self.dropped_non_speech_chunks: int = 0
 
     def reset_baselines(self) -> None:
@@ -317,8 +323,22 @@ class SileroAudioSegmenter:
         self._voiced_buf.clear()
         self._pre_roll.clear()
         self._silence_chunks = 0
+        self._quiet_pause_pts.clear()
+        self._had_recent_speech_pts = -10000
+        self.latest_f0 = None
+        self.latest_stress = None
+        self.latest_dbfs = None
+        self.latest_pitch_delta_pct = None
+        self.latest_quiet_pauses_30s = 0
+        self.latest_speaker_match = "uncalibrated"
         with self._env_lock:
             self._speech_env_ring.clear()
+
+    @property
+    def baseline_f0_hz(self) -> float | None:
+        if len(self._baseline_f0) < 6:
+            return None
+        return round(float(np.median(self._baseline_f0)), 1)
 
     def get_recent_speech_envelope(self, window_ms: int = 2600) -> list[tuple[int, float]]:
         """Thread-safe 8 Hz (125ms) rolling speech-energy envelope for Audio-Visual Lip-Sync correlation."""
@@ -414,10 +434,21 @@ class SileroAudioSegmenter:
         raw = raw_pcm16[:n_even]
         arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
-        f0, stress, clicks, fill_chime = estimate_voice_prosody_and_events(arr, self._baseline_f0)
+        rms_full = float(np.sqrt(np.mean(arr * arr)))
+        dbfs = round(max(-60.0, min(0.0, float(20.0 * np.log10(max(rms_full, 1e-4))))), 1)
+        self.latest_dbfs = dbfs
+
+        # Protect primary host F0 baseline from being polluted when another speaker was just detected!
+        f0_buf = self._baseline_f0 if self.latest_speaker_match != "other" else list(self._baseline_f0)
+        f0, stress, clicks, fill_chime = estimate_voice_prosody_and_events(arr, f0_buf)
         if f0 is not None:
             self.latest_f0 = f0
             self.latest_stress = stress
+            base_hz = self.baseline_f0_hz
+            if base_hz and base_hz >= 55.0:
+                self.latest_pitch_delta_pct = round(((f0 - base_hz) / base_hz) * 100.0, 1)
+            else:
+                self.latest_pitch_delta_pct = 0.0
 
         prob = self._speech_prob(arr)
         is_speech = prob >= self.speech_threshold
@@ -440,7 +471,11 @@ class SileroAudioSegmenter:
                     self._voiced_buf.extend(pr)
             self._voiced_buf.extend(raw)
             self._silence_chunks = 0
+            self._had_recent_speech_pts = pts_ms
         else:
+            # Track quiet hesitation intervals (<= -40 dBFS for >= 250ms inside or right after active speech)
+            if dbfs <= -40.0 and (pts_ms - self._had_recent_speech_pts) <= 1200 and self._silence_chunks == 0:
+                self._quiet_pause_pts.append(pts_ms)
             if self._voiced_buf:
                 if self._silence_chunks < self.hangover_chunks:
                     self._voiced_buf.extend(raw)
@@ -448,8 +483,12 @@ class SileroAudioSegmenter:
             else:
                 self._pre_roll.append(raw)
                 # Count energetic non-speech chunks rejected by Silero VAD (music/hum)
-                if float(np.sqrt(np.mean(arr * arr))) >= 0.012:
+                if rms_full >= 0.012:
                     self.dropped_non_speech_chunks += 1
+
+        while self._quiet_pause_pts and (pts_ms - self._quiet_pause_pts[0]) > 30000:
+            self._quiet_pause_pts.popleft()
+        self.latest_quiet_pauses_30s = len(self._quiet_pause_pts)
 
         flushed = None
         dur_s = len(self._voiced_buf) / (AUDIO_SR * 2)
@@ -466,9 +505,11 @@ class SileroAudioSegmenter:
                 self._voiced_buf.clear()
             self._silence_chunks = 0
             spk_match, spk_sim, spk_cluster, spk_fp = self._check_speaker(payload)
+            self.latest_speaker_match = spk_match
             flushed = {
                 "pcm16": payload,
                 "pts_ms": seg_pts,
+                "duration_s": round(len(payload) / (AUDIO_SR * 2), 2),
                 "stress_pct": self.latest_stress or 0.0,
                 "speaker_match": spk_match,
                 "speaker_sim": spk_sim,
@@ -481,6 +522,10 @@ class SileroAudioSegmenter:
             "fill_chime": fill_chime,
             "speech_prob": round(prob, 3),
             "f0_hz": f0,
+            "baseline_f0_hz": self.baseline_f0_hz,
+            "pitch_delta_pct": self.latest_pitch_delta_pct,
+            "dbfs": dbfs,
+            "quiet_pauses_30s": self.latest_quiet_pauses_30s,
             "stress_pct": stress,
             "flushed_segment": flushed,
         }

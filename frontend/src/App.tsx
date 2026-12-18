@@ -304,12 +304,33 @@ export default function App() {
     [patchSettingsOptimistic, notifyError]
   );
 
-  const handleReportClientLag = useCallback((channelId: string, lagSec: number) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "client_lag", channel_id: channelId, buffer_lag_s: lagSec }));
-    }
-  }, []);
+  const handleReportClientLag = useCallback(
+    (
+      channelId: string,
+      lagSec: number,
+      metrics?: { renderedFps: number; droppedPct: number; frameTimeP95Ms: number; stallCount: number }
+    ) => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: "client_lag",
+            channel_id: channelId,
+            buffer_lag_s: lagSec,
+            ...(metrics
+              ? {
+                  playback_fps: metrics.renderedFps,
+                  dropped_pct: metrics.droppedPct,
+                  frame_time_p95_ms: metrics.frameTimeP95Ms,
+                  stall_count: metrics.stallCount,
+                }
+              : {}),
+          })
+        );
+      }
+    },
+    []
+  );
 
   const handleSyncAll = useCallback(async () => {
     bumpSyncSignal();

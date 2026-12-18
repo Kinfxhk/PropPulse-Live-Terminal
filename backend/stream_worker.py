@@ -46,7 +46,12 @@ if str(ROOT) not in sys.path:
 
 from backend.action_order_detector import ActionOrderDetector
 from backend.face_live_adapter import FaceLiveAdapter
-from backend.platform_hw import detect_ffmpeg_bin, detect_ffmpeg_hwaccel_flags, detect_ytdlp_bin
+from backend.platform_hw import (
+    detect_ffmpeg_bin,
+    detect_ffmpeg_hw_h264_encoder,
+    detect_ffmpeg_hwaccel_flags,
+    detect_ytdlp_bin,
+)
 from backend.pyav_ingest import is_hls_stream_url, run_pyav_single_ingest
 from backend.vad_audio import AUDIO_SR, SileroAudioSegmenter
 
@@ -348,6 +353,7 @@ class StreamWorker:
                     "channel_id": self.channel_id,
                     "language": self.language,
                     "pts_ms": seg["pts_ms"],
+                    "duration_s": seg.get("duration_s", 0.0),
                     "voice_stress_pct": seg["stress_pct"],
                     "speaker_match": seg.get("speaker_match", "uncalibrated"),
                     "speaker_cluster_id": seg.get("speaker_cluster_id", 0),
@@ -552,7 +558,11 @@ class StreamWorker:
             "ocr": ocr_payload,
             "ocr_captured_mono_s": ocr_mono_snap if ocr_mono_snap > 0 else None,
             "voice_f0_hz": self._audio_seg.latest_f0,
+            "voice_baseline_f0_hz": self._audio_seg.baseline_f0_hz,
+            "voice_pitch_delta_pct": self._audio_seg.latest_pitch_delta_pct,
+            "voice_dbfs": self._audio_seg.latest_dbfs,
             "voice_stress_pct": self._audio_seg.latest_stress,
+            "quiet_pauses_30s": self._audio_seg.latest_quiet_pauses_30s,
         })
 
     def _compute_wall_iso(self, media_s: float) -> str | None:
@@ -683,20 +693,29 @@ class StreamWorker:
             flags.extend(["-i", target_url])
             return flags
 
+        hw_enc_name, hw_enc_flags = detect_ffmpeg_hw_h264_encoder()
+        self._ingest_engine = f"ffmpeg_{hw_enc_name}"
         has_split_audio = bool(a_url and a_url != v_url)
         fmp4_cmd = _base_net_flags(True, v_url)
         if has_split_audio:
             fmp4_cmd.extend(["-i", a_url, "-map", "0:v:0", "-map", "1:a:0?"])
         else:
             fmp4_cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"])
-        fmp4_cmd.extend([
-            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-            "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
-            "-r", "30", "-vf", "scale='min(960,iw)':-2", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
-            "-c:a", "aac", "-b:a", "96k",
-            "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-            "pipe:1",
-        ])
+        if hw_enc_name == "h264_vaapi":
+            fmp4_cmd.extend([
+                *hw_enc_flags, "-r", "30", "-g", "30", "-keyint_min", "30",
+                "-c:a", "aac", "-b:a", "96k",
+                "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "pipe:1",
+            ])
+        else:
+            fmp4_cmd.extend([
+                *hw_enc_flags,
+                "-r", "30", "-vf", "scale='min(1280,iw)':-2", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
+                "-c:a", "aac", "-b:a", "96k",
+                "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "pipe:1",
+            ])
 
         spawn_cv_fps = max(1.0, min(8.0, self.cv_fps if self.cv_fps > 0 else 2.0))
         cv_cmd = _base_net_flags(True, v_url) + [

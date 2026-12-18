@@ -1179,6 +1179,76 @@ class TestPropPulseCore(unittest.TestCase):
                 orch.store._db.execute("DELETE FROM tracking_judgments WHERE channel_id = ?", (cid,))
                 orch.store._db.commit()
 
+    def test_v33_video_first_atomic_fmp4_overflow_disfluency_and_hw_encoder(self):
+        import av
+        import io
+        import numpy as np
+        from backend.fusion_engine import detect_speech_disfluencies
+        from backend.orchestrator import ChannelFMP4Buffer
+        from backend.platform_hw import detect_ffmpeg_hw_h264_encoder
+        from backend.pyav_ingest import _AtomicFragmentQueue, _QueueSinkStream
+        from backend.vad_audio import AUDIO_SR, SileroAudioSegmenter
+
+        # 1. Exact reproduction of 65+/overflow backpressure: _AtomicFragmentQueue MUST NEVER corrupt MP4 boxes!
+        out_q = _AtomicFragmentQueue(max_fragments=12)
+        sink = _QueueSinkStream(out_q)
+        oc = av.open(sink, mode="w", format="mp4", options={"movflags": "frag_keyframe+empty_moov+default_base_moof", "frag_duration": "250000"})
+        sv = oc.add_stream("h264", rate=30)
+        sv.cctx.width, sv.cctx.height, sv.cctx.pix_fmt = 320, 180, "yuv420p"
+        sv.cctx.options = {"g": "15", "keyint_min": "15", "tune": "zerolatency", "preset": "ultrafast"}
+        for i in range(180):
+            vf = av.VideoFrame.from_ndarray(np.full((180, 320, 3), (i * 5) % 255, dtype=np.uint8), format="bgr24")
+            for p in sv.encode(vf):
+                oc.mux(p)
+        for p in sv.encode():
+            oc.mux(p)
+        oc.close()
+        sink.close()
+
+        buf = ChannelFMP4Buffer()
+        chunks = []
+        while True:
+            c = out_q.get(timeout=0.05)
+            if c is None:
+                break
+            chunks.append(c)
+            buf.feed(c)
+        self.assertGreater(out_q.dropped_fragments, 0)
+        self.assertTrue(len(buf.init_segment) > 100)
+        self.assertEqual(len(buf._buf), 0)  # Zero half-sliced box bytes!
+        ic = av.open(io.BytesIO(b"".join(chunks)), format="mp4")
+        dec_frames = sum(1 for _ in ic.decode(video=0))
+        ic.close()
+        self.assertGreaterEqual(dec_frames, 60)
+
+        # 2. Bilingual speech disfluency & cadence metrics (self-corrections + restarts)
+        d_en = detect_speech_disfluencies("I make... no wait, I- I actually didn't enter, you could you could wait.", language="en")
+        self.assertGreaterEqual(d_en["self_corrections"], 1)
+        self.assertGreaterEqual(d_en["restarts"], 2)
+        self.assertGreater(d_en["word_count"], 10.0)
+
+        d_zh = detect_speech_disfluencies("我入場—唔係唔係，其實其實我仲觀望緊", language="zh")
+        self.assertGreaterEqual(d_zh["self_corrections"], 1)
+        self.assertGreaterEqual(d_zh["restarts"], 1)
+
+        # 3. Acoustic dBFS + quiet hesitation pause counter (<= -40 dBFS surrounded by speech)
+        seg = SileroAudioSegmenter(speech_threshold=0.2)
+        t = np.arange(4000, dtype=np.float32) / AUDIO_SR
+        tone = (np.sin(2 * np.pi * 160.0 * t) * 0.25 * 32767.0).astype(np.int16).tobytes()
+        silent = np.zeros(4000, dtype=np.int16).tobytes()
+        r1 = seg.push_chunk(tone, pts_ms=250)
+        self.assertIsNotNone(r1["dbfs"])
+        self.assertGreater(r1["dbfs"], -25.0)
+        seg._had_recent_speech_pts = 250
+        r2 = seg.push_chunk(silent, pts_ms=500)
+        self.assertLessEqual(r2["dbfs"], -40.0)
+        self.assertGreaterEqual(r2["quiet_pauses_30s"], 1)
+
+        # 4. Cross-platform HW H.264 encoder detection returns a valid verified codec name & flags
+        enc_name, enc_flags = detect_ffmpeg_hw_h264_encoder()
+        self.assertIn(enc_name, ("h264_videotoolbox", "h264_nvenc", "h264_amf", "h264_qsv", "h264_vaapi", "libx264"))
+        self.assertIn("-c:v", enc_flags)
+
 
 if __name__ == "__main__":
     unittest.main()

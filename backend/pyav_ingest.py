@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import io
 import queue
+import struct
 import threading
 import time
+from collections import deque
 from typing import Callable
 from urllib.parse import urlparse
 
@@ -24,6 +26,7 @@ import httpx
 import numpy as np
 
 AUDIO_SR = 16000
+MAX_SINK_BOX_BYTES = 16 * 1024 * 1024
 
 
 def is_hls_stream_url(url: str) -> bool:
@@ -52,12 +55,73 @@ def parse_adts_header(raw: bytes) -> tuple[int, int, int] | None:
     return (aot, sr_idx, ch_cfg)
 
 
-class _QueueSinkStream(io.RawIOBase):
-    """Writable file-like sink streaming PyAV fMP4 muxer bytes into a bounded queue."""
+class _AtomicFragmentQueue:
+    """
+    Bounded ISO-BMFF fragment queue that NEVER corrupts MP4 boxes under backpressure:
+    - Init segments (`ftyp` + `moov`) are pinned and NEVER dropped.
+    - Media items are complete atomic (`moof` + `mdat`) fragments.
+    - When full, drops ONLY the oldest non-init complete fragment so downstream
+      `ChannelFMP4Buffer` & browser MSE NEVER encounter sliced/corrupted boxes!
+    """
 
-    def __init__(self, out_q: queue.Queue[bytes | None], flush_threshold: int = 16384) -> None:
+    def __init__(self, max_fragments: int = 48) -> None:
+        self.max_fragments = max(4, int(max_fragments))
+        self._cond = threading.Condition()
+        self._items: deque[tuple[bool, bytes]] = deque()  # (is_init, payload)
+        self._closed = False
+        self.dropped_fragments: int = 0
+
+    def put_fragment(self, payload: bytes, *, is_init: bool = False) -> None:
+        if not payload:
+            return
+        with self._cond:
+            if self._closed:
+                return
+            if not is_init and len(self._items) >= self.max_fragments:
+                # Evict oldest non-init complete fragment; NEVER evict ftyp+moov init!
+                evicted = False
+                for idx, (item_init, _) in enumerate(self._items):
+                    if not item_init:
+                        del self._items[idx]
+                        self.dropped_fragments += 1
+                        evicted = True
+                        break
+                if not evicted:
+                    # Queue only contains init segments (rare) -> allow append cleanly
+                    pass
+            self._items.append((is_init, payload))
+            self._cond.notify()
+
+    def get(self, timeout: float = 0.5) -> bytes | None:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while not self._items:
+                if self._closed:
+                    return None
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise queue.Empty()
+                self._cond.wait(timeout=rem)
+            _, payload = self._items.popleft()
+            return payload
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+class _QueueSinkStream(io.RawIOBase):
+    """
+    ISO-BMFF box-aware writable sink streaming PyAV fMP4 muxer output as atomic
+    `ftyp+moov` init segments and complete `moof+mdat` fragments (zero mid-box slicing!).
+    """
+
+    def __init__(self, out_q: _AtomicFragmentQueue, flush_threshold: int = 16384) -> None:
         self._q = out_q
         self._buf = bytearray()
+        self._init_boxes: list[bytes] = []
+        self._pending_moof: bytes = b""
         self._flush_threshold = flush_threshold
         self._closed = False
 
@@ -69,40 +133,54 @@ class _QueueSinkStream(io.RawIOBase):
             return 0
         raw = bytes(b)
         self._buf.extend(raw)
-        if len(self._buf) >= self._flush_threshold:
-            self._emit_buf()
+        self._drain_complete_boxes()
         return len(raw)
 
-    def _emit_buf(self) -> None:
-        if not self._buf:
-            return
-        chunk = bytes(self._buf)
-        self._buf.clear()
-        if self._q.full():
-            try:
-                self._q.get_nowait()
-            except queue.Empty:
-                pass
-        try:
-            self._q.put_nowait(chunk)
-        except queue.Full:
-            pass
+    def _drain_complete_boxes(self) -> None:
+        while len(self._buf) >= 8:
+            box_size = struct.unpack(">I", self._buf[0:4])[0]
+            box_type = bytes(self._buf[4:8])
+            if box_size == 1:
+                if len(self._buf) < 16:
+                    break
+                box_size = struct.unpack(">Q", self._buf[8:16])[0]
+                if box_size < 16 or box_size > MAX_SINK_BOX_BYTES:
+                    self._buf.clear()
+                    self._pending_moof = b""
+                    return
+            elif box_size < 8 or box_size > MAX_SINK_BOX_BYTES:
+                self._buf.clear()
+                self._pending_moof = b""
+                return
+
+            if len(self._buf) < box_size:
+                break
+            box = bytes(self._buf[:box_size])
+            del self._buf[:box_size]
+
+            if box_type == b"ftyp":
+                self._init_boxes = [box]
+                self._pending_moof = b""
+            elif box_type == b"moov":
+                init_seg = b"".join(self._init_boxes + [box]) if self._init_boxes else box
+                self._init_boxes.clear()
+                self._q.put_fragment(init_seg, is_init=True)
+            elif box_type == b"moof":
+                self._pending_moof = box
+            elif box_type == b"mdat":
+                if self._pending_moof:
+                    self._q.put_fragment(self._pending_moof + box, is_init=False)
+                    self._pending_moof = b""
+            # Standalone trailer/metadata boxes (mfra/free/sidx) skipped cleanly without breaking pairing
 
     def flush(self) -> None:
-        self._emit_buf()
+        self._drain_complete_boxes()
 
     def close(self) -> None:
         if not self._closed:
-            self._emit_buf()
+            self._drain_complete_boxes()
             self._closed = True
-            try:
-                self._q.put_nowait(None)
-            except queue.Full:
-                try:
-                    self._q.get_nowait()
-                    self._q.put_nowait(None)
-                except Exception:
-                    pass
+            self._q.close()
         super().close()
 
 
@@ -200,12 +278,12 @@ def run_pyav_single_ingest(
             in_c.close()
             return (False, 0, f"aac_probe_failed:{str(exc)[:80]}")
 
-    out_q: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
+    out_q = _AtomicFragmentQueue(max_fragments=48)
     sink = _QueueSinkStream(out_q, flush_threshold=4096)
     post_stop = threading.Event()
 
     # Decoupled 1-slot drop-oldest CV worker thread:
-    # MediaPipe Face/Pose/Hand (~80-180ms) NEVER blocks zero-copy H.264/AAC fMP4 muxing -> steady 30 FPS!
+    # MediaPipe Face/Pose/Hand (~80-180ms) NEVER blocks video decode or P0 fMP4 muxing!
     cv_lock = threading.Lock()
     cv_event = threading.Event()
     cv_slot: list[tuple[np.ndarray, int, float] | None] = [None]
@@ -233,6 +311,127 @@ def run_pyav_single_ingest(
             cv_slot[0] = (bgr_arr, pts_i, rel_s)
         cv_event.set()
 
+    # P1/P2 Video-First Decoupled H.264 Decode Thread (ZERO decode/BGR work on P0 mux loop!)
+    v_dec_q: queue.Queue[tuple[str, bytes, bool, int | None, int | None, float] | None] = queue.Queue(maxsize=120)
+    frames_emitted_box = [0]
+    v_extradata = bytes(in_v.codec_context.extradata) if in_v.codec_context.extradata else None
+    v_time_base = in_v.time_base
+
+    def _v_decode_consumer() -> None:
+        dec_v = None
+        try:
+            dec_v = av.CodecContext.create("h264", "r")
+            if v_extradata:
+                dec_v.extradata = v_extradata
+            dec_v.thread_type = "SLICE"
+            if is_live:
+                dec_v.skip_frame = "NONREF"
+        except Exception:
+            dec_v = None
+
+        last_dec_s = -10.0
+        waiting_kf = True
+        while not stop_event.is_set() and not post_stop.is_set():
+            try:
+                item = v_dec_q.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            kind, raw_b, is_kf, p_pts, p_dts, rel_s = item
+            if kind == "RESET":
+                last_dec_s = -10.0
+                waiting_kf = True
+                if dec_v is not None:
+                    try:
+                        dec_v.flush_buffers()
+                    except Exception:
+                        pass
+                continue
+            if kind == "HEARTBEAT":
+                frames_emitted_box[0] += 1
+                _enqueue_cv(np.empty((0, 0, 3), dtype=np.uint8), int(rel_s * 1000), rel_s)
+                continue
+            if dec_v is None:
+                continue
+            if waiting_kf:
+                if not is_kf:
+                    continue
+                waiting_kf = False
+            mode_now = get_analysis_mode()
+            if is_ad_break() or mode_now == "watch_only":
+                continue
+            target_fps = get_cv_fps() if mode_now == "full" else 0.5
+            interval = 1.0 / max(0.35, target_fps)
+            if mode_now != "full" and not is_kf:
+                continue
+            try:
+                pk = av.Packet(raw_b)
+                pk.pts = p_pts
+                pk.dts = p_dts
+                if v_time_base:
+                    pk.time_base = v_time_base
+                for frame in dec_v.decode(pk):
+                    if stop_event.is_set() or post_stop.is_set():
+                        break
+                    if rel_s - last_dec_s >= interval * 0.90:
+                        last_dec_s = rel_s
+                        bgr = frame.to_ndarray(format="bgr24")
+                        frames_emitted_box[0] += 1
+                        _enqueue_cv(bgr, int(rel_s * 1000), rel_s)
+            except Exception:
+                waiting_kf = True
+
+    t_vdec = threading.Thread(target=_v_decode_consumer, daemon=True)
+    t_vdec.start()
+
+    # P1 Video-First Decoupled AAC Decode + Silero VAD Thread (ZERO audio decode/VAD on P0 mux loop!)
+    a_dec_q: queue.Queue[tuple[bytes, int] | None] = queue.Queue(maxsize=96)
+    a_extradata = bytes(in_a.codec_context.extradata) if (in_a is not None and in_a.codec_context.extradata) else None
+    a_sr = int(getattr(in_a.codec_context, "sample_rate", 48000) or 48000) if in_a is not None else 48000
+
+    def _a_decode_consumer() -> None:
+        if in_a is None:
+            return
+        dec_a = None
+        resamp = None
+        try:
+            dec_a = av.CodecContext.create("aac", "r")
+            if a_extradata:
+                dec_a.extradata = a_extradata
+            dec_a.sample_rate = a_sr
+            resamp = av.AudioResampler(format="s16", layout="mono", rate=AUDIO_SR)
+        except Exception:
+            dec_a = None
+            resamp = None
+        pcm_accum = bytearray()
+        pcm_chunk_bytes = int(AUDIO_SR * 0.25) * 2
+        while not stop_event.is_set() and not post_stop.is_set():
+            try:
+                aitem = a_dec_q.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if aitem is None:
+                break
+            if dec_a is None or resamp is None or is_ad_break() or get_analysis_mode() == "watch_only":
+                continue
+            raw_a, a_pts_ms = aitem
+            try:
+                apk = av.Packet(raw_a)
+                for aframe in dec_a.decode(apk):
+                    for rf in resamp.resample(aframe):
+                        pcm_accum.extend(rf.to_ndarray().tobytes())
+                        while len(pcm_accum) >= pcm_chunk_bytes:
+                            chunk = bytes(pcm_accum[:pcm_chunk_bytes])
+                            del pcm_accum[:pcm_chunk_bytes]
+                            on_audio_pcm(chunk, a_pts_ms)
+            except Exception:
+                pass
+
+    t_adec = threading.Thread(target=_a_decode_consumer, daemon=True) if in_a is not None else None
+    if t_adec is not None:
+        t_adec.start()
+
     def _fmp4_poster() -> None:
         url = f"{orchestrator_url}/internal/stream/{channel_id}/fmp4"
         try:
@@ -256,7 +455,6 @@ def run_pyav_single_ingest(
 
     out_c = None
     aac_bsf = None
-    frames_emitted = 0
     setup_fallback_reason: str | None = None
     try:
         try:
@@ -276,25 +474,14 @@ def run_pyav_single_ingest(
             if needs_adts_bsf and in_a is not None and out_a is not None and adts_asc is not None:
                 out_a.codec_context.extradata = adts_asc
                 aac_bsf = av.BitStreamFilterContext("aac_adtstoasc", in_a)
-            resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO_SR) if in_a else None
         except Exception as exc:
             setup_fallback_reason = f"pyav_mux_setup_failed:{str(exc)[:100]}"
             return (False, 0, setup_fallback_reason)
 
         adts_verified = not needs_adts_bsf
-        # Skip non-reference B-frame decoding on live broadcasts (~35-45% lower H.264 decode CPU, zero mux impact!)
-        # Use SLICE threading (0 frame-delay) instead of AUTO frame-threading which buffers frames on short clips.
-        try:
-            in_v.codec_context.thread_type = "SLICE"
-            if is_live:
-                in_v.codec_context.skip_frame = "NONREF"
-        except Exception:
-            pass
         on_engine_ready("pyav_copy")
 
         streams_to_demux = [in_v, in_a] if in_a else [in_v]
-        pcm_accum = bytearray()
-        pcm_chunk_bytes = int(AUDIO_SR * 0.25) * 2
         got_first_keyframe = False
         base_v_dts: int | None = None
         base_a_dts: int | None = None
@@ -303,8 +490,9 @@ def run_pyav_single_ingest(
         last_v_dts_out = -1
         last_a_dts_out = -1
 
-        last_decoded_pts_s = -10.0
+        last_heartbeat_s = -10.0
         last_sink_flush_s = -10.0
+        v_tap_drop_until_kf = False
         wall_start = time.monotonic()
         first_media_s: float | None = None
         last_media_s = 0.0
@@ -338,37 +526,29 @@ def run_pyav_single_ingest(
                 ad_paused = is_ad_break()
 
                 if is_vid:
+                    is_kf = bool(pkt.is_keyframe)
                     if not got_first_keyframe:
-                        if not pkt.is_keyframe:
+                        if not is_kf:
                             continue
                         got_first_keyframe = True
 
-                    # Decode native frame for CV ONLY when needed & dispatch to non-blocking 1-slot CV thread!
-                    # Important: pkt.decode() reads original encoded payload before pkt.dts/pts/stream are mutated for mux.
+                    # Non-blocking raw packet tap for background H.264 decode + CV (P0 mux NEVER waits!)
                     if not ad_paused and mode != "watch_only":
-                        target_fps = get_cv_fps() if mode == "full" else 0.5
-                        interval = 1.0 / max(0.35, target_fps)
-                        should_decode = (mode == "full") or pkt.is_keyframe
-                        if should_decode:
+                        if v_tap_drop_until_kf and is_kf:
+                            v_tap_drop_until_kf = False
+                        if not v_tap_drop_until_kf and (mode == "full" or is_kf):
                             try:
-                                for frame in pkt.decode():
-                                    f_pts = float(frame.pts) * tb if frame.pts is not None else raw_pts_s
-                                    f_rel = max(0.0, f_pts - (first_media_s or 0.0))
-                                    if f_rel - last_decoded_pts_s >= interval * 0.90:
-                                        last_decoded_pts_s = f_rel
-                                        bgr = frame.to_ndarray(format="bgr24")
-                                        frames_emitted += 1
-                                        _enqueue_cv(bgr, int(f_rel * 1000), f_rel)
-                            except Exception:
-                                pass
-                    else:
-                        # Still count heartbeat in watch_only mode so supervisor knows stream is alive
-                        if pkt.is_keyframe and (media_s - last_decoded_pts_s >= 1.5):
-                            last_decoded_pts_s = media_s
-                            frames_emitted += 1
-                            _enqueue_cv(np.empty((0, 0, 3), dtype=np.uint8), pts_ms, media_s)
+                                v_dec_q.put_nowait(("PKT", bytes(pkt), is_kf, pkt.pts, pkt.dts, media_s))
+                            except queue.Full:
+                                v_tap_drop_until_kf = True
+                    elif is_kf and (media_s - last_heartbeat_s >= 1.5):
+                        last_heartbeat_s = media_s
+                        try:
+                            v_dec_q.put_nowait(("HEARTBEAT", b"", True, None, None, media_s))
+                        except queue.Full:
+                            pass
 
-                    # Rebase DTS/PTS monotonically from 0 for clean MSE playback & seamless looping
+                    # P0 VIDEO-FIRST: Rebase DTS/PTS monotonically & immediately mux zero-copy fMP4!
                     if base_v_dts is None:
                         base_v_dts = pkt.dts
                     new_dts = (pkt.dts - base_v_dts) + loop_v_offset
@@ -380,9 +560,8 @@ def run_pyav_single_ingest(
                     last_v_dts_out = new_dts
                     pkt.stream = out_v
                     try:
-                        was_kf = bool(pkt.is_keyframe)
                         out_c.mux(pkt)
-                        if was_kf or frames_emitted <= 2 or (media_s - last_sink_flush_s >= 0.16):
+                        if is_kf or (media_s - last_sink_flush_s >= 0.16):
                             sink.flush()
                             last_sink_flush_s = media_s
                     except Exception:
@@ -391,22 +570,23 @@ def run_pyav_single_ingest(
                 elif in_a is not None and out_a is not None and pkt.stream == in_a:
                     if not got_first_keyframe:
                         continue
-                    if not ad_paused and mode != "watch_only" and resampler is not None:
+
+                    raw_a_bytes = bytes(pkt)
+                    # Non-blocking raw AAC tap for background decode + Silero VAD (P0 audio NEVER waits!)
+                    if not ad_paused and mode != "watch_only":
+                        if a_dec_q.full():
+                            try:
+                                a_dec_q.get_nowait()
+                            except queue.Empty:
+                                pass
                         try:
-                            for aframe in pkt.decode():
-                                for rf in resampler.resample(aframe):
-                                    pcm_bytes = rf.to_ndarray().tobytes()
-                                    pcm_accum.extend(pcm_bytes)
-                                    while len(pcm_accum) >= pcm_chunk_bytes:
-                                        chunk = bytes(pcm_accum[:pcm_chunk_bytes])
-                                        del pcm_accum[:pcm_chunk_bytes]
-                                        on_audio_pcm(chunk, pts_ms)
-                        except Exception:
+                            a_dec_q.put_nowait((raw_a_bytes, pts_ms))
+                        except queue.Full:
                             pass
 
                     # M5: Verify first live ADTS header matches AAC-LC (aot==2) and valid sr/ch; bail to FFmpeg if mismatch!
                     if not adts_verified:
-                        hdr = parse_adts_header(bytes(pkt))
+                        hdr = parse_adts_header(raw_a_bytes)
                         if hdr is not None:
                             aot, sr_i, ch_c = hdr
                             expected_asc = ((2 << 11) | (sr_i << 7) | (ch_c << 3)).to_bytes(2, "big")
@@ -442,7 +622,7 @@ def run_pyav_single_ingest(
                         try:
                             was_kf = bool(mpkt.is_keyframe)
                             out_c.mux(mpkt)
-                            if was_kf or frames_emitted <= 2 or (media_s - last_sink_flush_s >= 0.20):
+                            if was_kf or (media_s - last_sink_flush_s >= 0.20):
                                 sink.flush()
                                 last_sink_flush_s = media_s
                         except Exception:
@@ -464,8 +644,13 @@ def run_pyav_single_ingest(
                     base_v_dts = None
                     base_a_dts = None
                     first_media_s = None
-                    last_decoded_pts_s = -10.0
+                    last_heartbeat_s = -10.0
                     last_sink_flush_s = -10.0
+                    v_tap_drop_until_kf = False
+                    try:
+                        v_dec_q.put_nowait(("RESET", b"", True, None, None, 0.0))
+                    except queue.Full:
+                        pass
                     wall_start = time.monotonic() - last_media_s
                     continue
                 except Exception:
@@ -473,7 +658,18 @@ def run_pyav_single_ingest(
             break
     finally:
         post_stop.set()
+        try:
+            v_dec_q.put_nowait(None)
+        except queue.Full:
+            pass
+        try:
+            a_dec_q.put_nowait(None)
+        except queue.Full:
+            pass
         cv_event.set()
+        t_vdec.join(timeout=1.0)
+        if t_adec is not None:
+            t_adec.join(timeout=1.0)
         t_cv.join(timeout=1.0)
         if aac_bsf is not None:
             try:
@@ -493,4 +689,4 @@ def run_pyav_single_ingest(
             pass
         t_post.join(timeout=1.5)
 
-    return (True, frames_emitted, "pyav_copy")
+    return (True, frames_emitted_box[0], "pyav_copy")

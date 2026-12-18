@@ -6,7 +6,10 @@ import {
   EyeOff,
   Headphones,
   Pin,
+  Radio,
   RefreshCw,
+  RotateCcw,
+  ScanFace,
   Sparkles,
   Volume2,
   VolumeX,
@@ -14,7 +17,8 @@ import {
 } from "lucide-react";
 import { api, fmtCountdown, fmtSubs } from "../api";
 import { bi, tServerText, type UILang } from "../i18n";
-import type { TileState, UserSettings } from "../types";
+import type { PlaybackMetrics, TileState, UserSettings } from "../types";
+import { FaceScopePanel } from "./FaceScopePanel";
 import { TrackingOverlay2D } from "./TrackingOverlay2D";
 
 interface Props {
@@ -28,7 +32,7 @@ interface Props {
   isFocusedHero?: boolean;
   onToggleMute: (channelId: string) => void;
   onSolo: (channelId: string) => void;
-  onReportClientLag: (channelId: string, lagSec: number) => void;
+  onReportClientLag: (channelId: string, lagSec: number, metrics?: PlaybackMetrics) => void;
   onFocusTile: (channelId: string) => void;
   onNotifyError?: (msg: string) => void;
   syncSignal: number;
@@ -125,10 +129,20 @@ const TraderTileInner: React.FC<Props> = ({
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
   const videoBoxRef = useRef<HTMLDivElement | null>(null);
   const [showDetails, setShowDetails] = useState(false);
+  const [showFaceScope, setShowFaceScope] = useState(false);
+  const [slowMoActive, setSlowMoActive] = useState(false);
+  const [playbackMetrics, setPlaybackMetrics] = useState<PlaybackMetrics | undefined>(undefined);
   const [overrideBusy, setOverrideBusy] = useState(false);
   const [vlmBusy, setVlmBusy] = useState(false);
 
   const lastProgressRef = useRef<{ ct: number; ts: number }>({ ct: -1, ts: Date.now() });
+  const autoSoftCatchupRef = useRef<boolean>(settings.auto_soft_catchup);
+  autoSoftCatchupRef.current = settings.auto_soft_catchup;
+  const slowMoReplayRef = useRef<boolean>(false);
+  const slowMoTargetEndRef = useRef<number>(0);
+  const stallCountRef = useRef<number>(0);
+  const frameDeltasRef = useRef<number[]>([]);
+  const qualityPrevRef = useRef<{ ts: number; total: number; dropped: number } | null>(null);
 
   const isLive = tile.is_live || tile.is_replay_test;
   const showOverlay = settings.global_overlay_enabled && tile.overlay_enabled && isLive;
@@ -265,11 +279,21 @@ const TraderTileInner: React.FC<Props> = ({
               const end = video.buffered.end(lastIdx);
               const latestStart = video.buffered.start(lastIdx);
               const start = video.buffered.start(0);
-              if (video.currentTime < latestStart - 0.05 || end - video.currentTime > 5.0) {
-                video.currentTime = Math.max(latestStart, end - 0.35);
+              // Respect user's auto_soft_catchup toggle & active 0.5x slow-mo replay!
+              // Only force-jump if currentTime fell behind evicted range, or (when catchup ON) lag > 8.5s (with healthy 1.2s cushion).
+              if (video.currentTime < latestStart - 0.05) {
+                video.currentTime = Math.max(latestStart, end - 1.2);
+                if (slowMoReplayRef.current) {
+                  slowMoReplayRef.current = false;
+                  setSlowMoActive(false);
+                  video.playbackRate = 1.0;
+                }
+              } else if (autoSoftCatchupRef.current && !slowMoReplayRef.current && end - video.currentTime > 8.5) {
+                video.currentTime = Math.max(latestStart, end - 1.2);
               }
-              if (end - start > 14 && video.currentTime - start > 8) {
-                sb.remove(start, Math.max(start, video.currentTime - 3));
+              // Keep >= 9s tail buffer so 1-click 0.5x 6s Slow-Mo Replay works instantaneously!
+              if (!slowMoReplayRef.current && end - start > 24 && video.currentTime - start > 15) {
+                sb.remove(start, Math.max(start, video.currentTime - 9));
                 return;
               }
             }
@@ -403,18 +427,92 @@ const TraderTileInner: React.FC<Props> = ({
     }
   }, [muted, audioVolume, isLive, mseActive]);
 
-  // Reset playbackRate immediately if user disables auto_soft_catchup
+  // Reset playbackRate immediately if user disables auto_soft_catchup (without breaking active 0.5x replay)
   useEffect(() => {
     const v = videoRef.current;
-    if (!settings.auto_soft_catchup && v && v.playbackRate !== 1.0) {
+    if (!settings.auto_soft_catchup && !slowMoReplayRef.current && v && v.playbackRate !== 1.0) {
       v.playbackRate = 1.0;
     }
   }, [settings.auto_soft_catchup]);
 
-  // Real frame-progress watchdog + client MSE buffer lag + Level 1 Auto Soft-Catchup
+  // Collect real inter-frame render times (for P95 frame-time telemetry) via requestVideoFrameCallback
+  useEffect(() => {
+    if (!isLive || !mseActive) return;
+    const v = videoRef.current as (HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: (now: number) => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    }) | null;
+    if (!v || typeof v.requestVideoFrameCallback !== "function") return;
+    let active = true;
+    let lastNow = 0;
+    let rvfcId = 0;
+    const onFrame = (now: number) => {
+      if (!active) return;
+      if (lastNow > 0 && !document.hidden) {
+        const dt = now - lastNow;
+        if (dt > 1 && dt < 500) {
+          const arr = frameDeltasRef.current;
+          arr.push(dt);
+          if (arr.length > 60) arr.shift();
+        }
+      }
+      lastNow = now;
+      rvfcId = v.requestVideoFrameCallback!(onFrame);
+    };
+    rvfcId = v.requestVideoFrameCallback(onFrame);
+    return () => {
+      active = false;
+      if (rvfcId && typeof v.cancelVideoFrameCallback === "function") {
+        v.cancelVideoFrameCallback(rvfcId);
+      }
+    };
+  }, [isLive, mseActive]);
+
+  const exitSlowMoReplay = useCallback(() => {
+    slowMoReplayRef.current = false;
+    setSlowMoActive(false);
+    const v = videoRef.current;
+    if (v) {
+      v.playbackRate = 1.0;
+      const t = getSafeLiveEdgeTime(v, 0.85);
+      if (t !== null) {
+        try {
+          v.currentTime = t;
+        } catch {
+          // ignore
+        }
+      }
+      if (v.paused && v.readyState >= 2) v.play().catch(() => {});
+    }
+  }, []);
+
+  const triggerSlowMoReplay = useCallback(() => {
+    const v = videoRef.current;
+    if (!v || !v.buffered || v.buffered.length === 0) return;
+    const lastIdx = v.buffered.length - 1;
+    const bStart = v.buffered.start(lastIdx);
+    const bEnd = v.buffered.end(lastIdx);
+    if (bEnd - bStart < 1.2) return;
+    const targetStart = Math.max(bStart + 0.08, bEnd - 6.0);
+    slowMoTargetEndRef.current = bEnd;
+    slowMoReplayRef.current = true;
+    setSlowMoActive(true);
+    try {
+      v.currentTime = targetStart;
+      v.playbackRate = 0.5;
+      if (v.paused && v.readyState >= 2) v.play().catch(() => {});
+    } catch {
+      slowMoReplayRef.current = false;
+      setSlowMoActive(false);
+    }
+  }, []);
+
+  // Real frame-progress watchdog + real playback FPS / drop-rate / P95 monitor + gentle Soft-Catchup
   useEffect(() => {
     if (!isLive) return;
     lastProgressRef.current = { ct: -1, ts: Date.now() };
+    qualityPrevRef.current = null;
+    stallCountRef.current = 0;
     const id = window.setInterval(() => {
       const v = videoRef.current;
       if (!v || v.buffered.length === 0) return;
@@ -425,6 +523,7 @@ const TraderTileInner: React.FC<Props> = ({
         lastProgressRef.current = { ct, ts: now };
         setStreamStalled(false);
       } else if (!document.hidden && mseActive && now - lastProgressRef.current.ts > 5500) {
+        if (!streamStalled) stallCountRef.current += 1;
         setStreamStalled(true);
       }
 
@@ -433,21 +532,59 @@ const TraderTileInner: React.FC<Props> = ({
       const end = v.buffered.end(lastIdx);
       const lag = Math.max(0, end - ct);
       setClientLag(Number(lag.toFixed(2)));
-      onReportClientLag(tile.channel_id, lag);
+
+      // Measure real browser rendered FPS, dropped-frame %, and P95 frame time!
+      let metrics: PlaybackMetrics | undefined;
+      const q = typeof v.getVideoPlaybackQuality === "function" ? v.getVideoPlaybackQuality() : null;
+      if (q && !document.hidden) {
+        const prev = qualityPrevRef.current;
+        if (prev && now - prev.ts >= 700) {
+          const dtS = (now - prev.ts) / 1000;
+          const dTotal = Math.max(0, q.totalVideoFrames - prev.total);
+          const dDrop = Math.max(0, q.droppedVideoFrames - prev.dropped);
+          const fps = Number((dTotal / dtS).toFixed(1));
+          const dropPct = dTotal > 0 ? Number(((dDrop / dTotal) * 100).toFixed(1)) : 0;
+          const deltas = frameDeltasRef.current;
+          let p95 = fps > 1 ? Number((1000 / fps).toFixed(1)) : 0;
+          if (deltas.length >= 5) {
+            const sorted = [...deltas].sort((a, b) => a - b);
+            p95 = Number(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))].toFixed(1));
+          }
+          metrics = {
+            renderedFps: fps,
+            droppedPct: dropPct,
+            frameTimeP95Ms: p95,
+            bufferSec: Number(lag.toFixed(2)),
+            stallCount: stallCountRef.current,
+          };
+          setPlaybackMetrics(metrics);
+        }
+        qualityPrevRef.current = { ts: now, total: q.totalVideoFrames, dropped: q.droppedVideoFrames };
+      }
+
+      onReportClientLag(tile.channel_id, lag, metrics);
+
+      // Auto-finish 0.5x slow-mo replay cleanly once it passes the replay window target
+      if (slowMoReplayRef.current) {
+        if (ct >= slowMoTargetEndRef.current - 0.15 || ct >= end - 0.35) {
+          exitSlowMoReplay();
+        }
+        return;
+      }
 
       if (settings.auto_soft_catchup) {
-        if (lag > 5.5) {
-          v.currentTime = Math.max(latestStart, end - 0.35);
+        if (lag > 8.5) {
+          v.currentTime = Math.max(latestStart, end - 1.2);
           v.playbackRate = 1.0;
-        } else if (lag > 2.2) {
-          v.playbackRate = 1.08;
-        } else if (lag < 0.75 && v.playbackRate !== 1.0) {
+        } else if (lag > 2.5) {
+          v.playbackRate = 1.06;
+        } else if (lag < 1.0 && v.playbackRate !== 1.0) {
           v.playbackRate = 1.0;
         }
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [isLive, mseActive, tile.channel_id, settings.auto_soft_catchup, onReportClientLag]);
+  }, [isLive, mseActive, streamStalled, tile.channel_id, settings.auto_soft_catchup, onReportClientLag, exitSlowMoReplay]);
 
   const handleInstantSync = async () => {
     const v = videoRef.current;
@@ -930,6 +1067,34 @@ const TraderTileInner: React.FC<Props> = ({
             {showOverlay ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
           </button>
 
+          {isLive && (
+            <button
+              type="button"
+              onClick={() => setShowFaceScope((v) => !v)}
+              aria-pressed={showFaceScope}
+              className="pp-icon-btn"
+              title={bi(lang, "開/關 3× 主播人臉放大鏡＋音高/改口聲學面板", "Toggle 3× Face-Cam Magnifier & Voice Pitch/Disfluency Scope")}
+            >
+              <ScanFace className="h-3.5 w-3.5" />
+            </button>
+          )}
+
+          {isLive && (
+            <button
+              type="button"
+              onClick={slowMoActive ? exitSlowMoReplay : triggerSlowMoReplay}
+              aria-pressed={slowMoActive}
+              className="pp-icon-btn"
+              title={
+                slowMoActive
+                  ? bi(lang, "結束慢鏡並返回即時直播", "Exit 0.5× replay and return to live edge")
+                  : bi(lang, "0.5× 慢鏡即時重播剛才 6 秒畫面（零磁碟錄影）", "0.5× slow-motion instant replay of last 6s MSE buffer")
+              }
+            >
+              {slowMoActive ? <Radio className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" />}
+            </button>
+          )}
+
           {!isCompact && isLive && (
             <button
               type="button"
@@ -1005,7 +1170,7 @@ const TraderTileInner: React.FC<Props> = ({
             )}
             <TrackingOverlay2D tile={tile} lang={lang} enabled={showOverlay} videoRef={videoRef} />
 
-            {/* Clean Broadcast Timecode Pill */}
+            {/* Clean Broadcast Timecode + True Playback FPS Pill */}
             <div className="pp-mono pointer-events-none absolute left-1.5 top-1.5 z-20 flex items-center gap-1.5 rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-neutral-100 ring-1 ring-white/15">
               <span>{streamDateTimeText}</span>
               {totalLag !== null ? (
@@ -1023,10 +1188,39 @@ const TraderTileInner: React.FC<Props> = ({
                 </span>
               ) : (
                 <span className="text-neutral-400">
-                  {bi(lang, `緩${clientLag.toFixed(1)}s·上游未知`, `Buf ${clientLag.toFixed(1)}s · upstream ?`)}
+                  {bi(lang, `緩${clientLag.toFixed(1)}s`, `Buf ${clientLag.toFixed(1)}s`)}
+                </span>
+              )}
+              {playbackMetrics && playbackMetrics.renderedFps > 0 && (
+                <span
+                  style={{
+                    color:
+                      playbackMetrics.droppedPct >= 6 || playbackMetrics.renderedFps < 22
+                        ? "#ff827a"
+                        : playbackMetrics.droppedPct >= 2 || playbackMetrics.renderedFps < 27
+                        ? "#ffc267"
+                        : "#56d79b",
+                  }}
+                >
+                  {playbackMetrics.renderedFps.toFixed(0)}fps
+                  {playbackMetrics.droppedPct >= 1 ? ` · ${playbackMetrics.droppedPct.toFixed(0)}%d` : ""}
                 </span>
               )}
             </div>
+
+            {/* Active 0.5x Slow-Mo Instant Replay Banner */}
+            {slowMoActive && (
+              <div className="pp-mono absolute bottom-2 left-2 z-20 flex items-center gap-1.5 rounded bg-cyan-950/95 px-2 py-0.5 text-[10px] font-semibold text-cyan-100 ring-1 ring-cyan-400/60">
+                <span>0.5× {bi(lang, "慢鏡回放中", "SLOW-MO REPLAY")} · -{clientLag.toFixed(1)}s</span>
+                <button
+                  type="button"
+                  onClick={exitSlowMoReplay}
+                  className="rounded bg-cyan-300 px-1.5 py-px text-[9.5px] font-bold text-cyan-950 hover:bg-white"
+                >
+                  {bi(lang, "返回直播", "Back to Live")}
+                </button>
+              </div>
+            )}
 
             {/* Frozen Frame / Stalled Video Watchdog Pill */}
             {streamStalled && !tile.worker.circuit_open && (
@@ -1403,6 +1597,18 @@ const TraderTileInner: React.FC<Props> = ({
           >
             {lang === "en" ? tile.last_utterance.replace(/^\[旁白\/來賓\]/, "[Guest/VO]") : tile.last_utterance}
           </div>
+        )}
+
+        {isLive && (showFaceScope || (showDetails && tile.overlay.face_detected)) && (
+          <FaceScopePanel
+            tile={tile}
+            lang={lang}
+            videoRef={videoRef}
+            playback={playbackMetrics}
+            slowMoActive={slowMoActive}
+            onTriggerSlowMo={triggerSlowMoReplay}
+            onExitSlowMo={exitSlowMoReplay}
+          />
         )}
 
         {showDetails && (

@@ -150,6 +150,10 @@ class WorkerHealth(BaseModel):
     circuit_open: bool = False
     degraded_level: int = 0  # 0=full, 1=reduced_fps, 2=audio_ocr_only, 3=watch_only
     cv_fps: float = 0.0
+    playback_fps: float | None = None
+    dropped_pct: float | None = None
+    frame_time_p95_ms: float | None = None
+    stall_count: int = 0
     error: str | None = None
 
 
@@ -195,6 +199,10 @@ class OverlayTelemetry(BaseModel):
     face_detected: bool = False
     face_bbox: list[float] | None = None
     face_points_2d: list[list[float]] = Field(default_factory=list)
+    face_contours: dict[str, Any] = Field(default_factory=dict)
+    eye_tilt_deg: float | None = None
+    brow_raise: bool = False
+    eye_wide: bool = False
     head_euler_deg: list[float] | None = None
     gaze_vec: list[float] | None = None
     ear: float | None = None
@@ -210,7 +218,16 @@ class OverlayTelemetry(BaseModel):
     hand_points_2d: list[list[list[float]]] = Field(default_factory=list)
     motion_metrics: dict[str, Any] = Field(default_factory=dict)
     voice_f0_hz: float | None = None
+    voice_baseline_f0_hz: float | None = None
+    voice_pitch_delta_pct: float | None = None
+    voice_dbfs: float | None = None
     voice_stress_pct: float | None = None
+    quiet_pauses_30s: int = 0
+    speech_rate_wps: float | None = None
+    self_corrections_60s: int = 0
+    restarts_60s: int = 0
+    speaker_listening_mode: bool = False
+    active_speaker_label: str | None = None
     ocr_snippet: str | None = None
 
 

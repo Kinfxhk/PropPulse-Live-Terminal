@@ -266,6 +266,72 @@ def detect_ffmpeg_hwaccel() -> str | None:
     return name
 
 
+def _probe_hw_encoder_runtime(ffmpeg: str, enc: str, extra_in: list[str], extra_enc: list[str]) -> bool:
+    """Actually execute a tiny 1-frame FFmpeg H.264 encode test so broken GPU drivers fall back cleanly."""
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error",
+        *extra_in,
+        "-f", "lavfi", "-i", "color=c=black:s=256x144:d=0.1:r=30",
+        "-frames:v", "1", "-c:v", enc, *extra_enc,
+        "-f", "null", "-",
+    ]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4.0)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+@lru_cache(maxsize=1)
+def detect_ffmpeg_hw_h264_encoder() -> tuple[str, tuple[str, ...]]:
+    """
+    Cross-platform hardware H.264 encoder auto-detection with 1-frame runtime verification:
+    - macOS: `h264_videotoolbox` (Apple Silicon / Intel)
+    - Windows: `h264_nvenc` (NVIDIA), `h264_amf` (AMD), `h264_qsv` (Intel)
+    - Linux: `h264_nvenc` (NVIDIA), `h264_vaapi` (AMD/Intel)
+    - Fallback: CPU `libx264` ultrafast zerolatency
+    Returns `(encoder_name, encoder_output_flags)`.
+    """
+    cpu_fallback = (
+        "libx264",
+        ("-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p"),
+    )
+    ffmpeg = detect_ffmpeg_bin()
+    if not ffmpeg:
+        return cpu_fallback
+    try:
+        out = subprocess.check_output([ffmpeg, "-hide_banner", "-encoders"], text=True, stderr=subprocess.DEVNULL, timeout=3.0)
+    except Exception:
+        return cpu_fallback
+
+    if IS_MAC:
+        candidates: list[tuple[str, list[str], list[str]]] = [
+            ("h264_videotoolbox", [], ["-realtime", "true", "-b:v", "2200k", "-maxrate", "2800k", "-bufsize", "4400k", "-pix_fmt", "yuv420p"]),
+        ]
+    elif IS_WINDOWS:
+        candidates = [
+            ("h264_nvenc", [], ["-preset", "p1", "-tune", "ll", "-b:v", "2200k", "-pix_fmt", "yuv420p"]),
+            ("h264_amf", [], ["-usage", "ultralowlatency", "-b:v", "2200k", "-pix_fmt", "yuv420p"]),
+            ("h264_qsv", [], ["-preset", "veryfast", "-b:v", "2200k", "-pix_fmt", "yuv420p"]),
+        ]
+    else:
+        candidates = [
+            ("h264_nvenc", [], ["-preset", "p1", "-tune", "ll", "-b:v", "2200k", "-pix_fmt", "yuv420p"]),
+        ]
+        if Path("/dev/dri/renderD128").exists():
+            candidates.append(("h264_vaapi", ["-vaapi_device", "/dev/dri/renderD128"], ["-vf", "format=nv12,hwupload", "-b:v", "2200k"]))
+
+    for enc, ein, eout in candidates:
+        if enc in out:
+            if enc == "h264_vaapi":
+                # Keep VAAPI safe only if hwupload probe succeeds
+                if _probe_hw_encoder_runtime(ffmpeg, enc, ein, eout):
+                    return (enc, tuple(["-c:v", enc, *eout]))
+            elif _probe_hw_encoder_runtime(ffmpeg, enc, ein, eout):
+                return (enc, tuple(["-c:v", enc, *eout]))
+    return cpu_fallback
+
+
 @lru_cache(maxsize=1)
 def detect_asr_capability() -> dict[str, Any]:
     """Detect fastest stable local Whisper engine across macOS, Linux, and Windows."""
@@ -455,6 +521,7 @@ def hardware_profile() -> dict[str, Any]:
         "python": platform.python_version(),
         "ffmpeg": detect_ffmpeg_bin(),
         "ffmpeg_hwaccel": detect_ffmpeg_hwaccel(),
+        "ffmpeg_hw_encoder": detect_ffmpeg_hw_h264_encoder()[0],
         "yt_dlp": detect_ytdlp_bin(),
         "asr": detect_asr_capability(),
         "memory": {

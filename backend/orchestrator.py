@@ -40,7 +40,7 @@ from backend.discovery import (
     load_catalog,
     scan_all_channels,
 )
-from backend.fusion_engine import FusionEngine
+from backend.fusion_engine import FusionEngine, detect_speech_disfluencies
 from backend.llm_provider import (
     LOCAL_WARMUP_PROVIDERS,
     ai_chat_complete,
@@ -396,6 +396,7 @@ class AppState:
         self._tile_revision: dict[str, int] = {}
         self._manual_ocr_watermark: dict[str, float | None] = {}
         self._voicebooks: dict[str, SpeakerVoiceBook] = {}
+        self._disfluency_hist: dict[str, deque[tuple[float, int, int, float | None]]] = {}
         self._demo_stashed_tiles: dict[str, dict[str, Any]] = {}
         self._bg_tasks: list[asyncio.Task] = []
         self._ai_warmup_key: tuple[str, str, str] = ("", "", "")
@@ -621,6 +622,7 @@ class AppState:
         self._latest_action.pop(cid, None)
         self._pts_ring.pop(cid, None)
         self._voicebooks.pop(cid, None)
+        self._disfluency_hist.pop(cid, None)
         self.ocr.debouncer.clear(cid)
         self._last_tick_ts.pop(cid, None)
         self._active_screen_conflict.pop(cid, None)
@@ -980,6 +982,33 @@ class AppState:
             ocr_snip = ocr_raw.get("raw_text") or (
                 f"{ocr_raw.get('ticker') or ''} {ocr_raw.get('screen_position') or ''} {ocr_raw.get('pnl_text') or ''}".strip() or None
             )
+            # Rolling 60s disfluency counters & speaker listening-mode detection (protects primary host baseline!)
+            dhist = self._disfluency_hist.get(channel_id)
+            sc_60 = 0
+            rs_60 = 0
+            latest_wps = tile.overlay.speech_rate_wps
+            if dhist:
+                while dhist and (now_m - dhist[0][0]) > 60.0:
+                    dhist.popleft()
+                sc_60 = sum(x[1] for x in dhist)
+                rs_60 = sum(x[2] for x in dhist)
+                for item in reversed(dhist):
+                    if item[3] is not None:
+                        latest_wps = item[3]
+                        break
+
+            active_spk_sub = next((sh for sh in merged_subs if sh.speaking), None)
+            primary_sid = face.get("slot_id")
+            spk_listening = bool(
+                face.get("speaker_source") == "offcam_guest"
+                or (active_spk_sub is not None and primary_sid is not None and active_spk_sub.slot_id != primary_sid)
+            )
+            active_spk_lbl = (
+                active_spk_sub.label
+                if active_spk_sub is not None
+                else ("[旁白/來賓]" if face.get("speaker_source") == "offcam_guest" else None)
+            )
+
             tile.overlay = OverlayTelemetry(
                 pts_ms=int(ev.get("pts_ms", 0)),
                 webcam_roi=face.get("webcam_roi"),
@@ -989,6 +1018,10 @@ class AppState:
                 face_detected=bool(face.get("face_detected", False)),
                 face_bbox=face.get("face_bbox"),
                 face_points_2d=face.get("face_points_2d") or [],
+                face_contours=dict(face.get("face_contours") or {}),
+                eye_tilt_deg=face.get("eye_tilt_deg"),
+                brow_raise=bool(face.get("brow_raise", False)),
+                eye_wide=bool(face.get("eye_wide", False)),
                 head_euler_deg=face.get("head_euler_deg"),
                 gaze_vec=face.get("gaze_vec"),
                 ear=face.get("ear"),
@@ -1004,7 +1037,16 @@ class AppState:
                 hand_points_2d=act.get("hand_points_2d") or [],
                 motion_metrics=dict(act.get("motion_metrics") or {}),
                 voice_f0_hz=ev.get("voice_f0_hz"),
+                voice_baseline_f0_hz=ev.get("voice_baseline_f0_hz"),
+                voice_pitch_delta_pct=ev.get("voice_pitch_delta_pct"),
+                voice_dbfs=ev.get("voice_dbfs"),
                 voice_stress_pct=ev.get("voice_stress_pct"),
+                quiet_pauses_30s=int(ev.get("quiet_pauses_30s", 0) or 0),
+                speech_rate_wps=latest_wps,
+                self_corrections_60s=sc_60,
+                restarts_60s=rs_60,
+                speaker_listening_mode=spk_listening,
+                active_speaker_label=active_spk_lbl,
                 ocr_snippet=ocr_snip,
             )
 
@@ -1270,6 +1312,7 @@ class AppState:
         speaker_match: str = "uncalibrated",
         speaker_cluster_id: int = 0,
         voiceprint: np.ndarray | None = None,
+        duration_s: float = 0.0,
     ) -> dict[str, Any] | None:
         tile = self.tiles.get(channel_id)
         cleaned = (text or "").strip()
@@ -1383,6 +1426,21 @@ class AppState:
 
         low_conf = asr_confidence is not None and asr_confidence < 0.25
         parsed = self.fusion.parse_utterance(cleaned, language=language or tile.language)
+        disf = detect_speech_disfluencies(cleaned, language=language or tile.language)
+        if not is_other_speaker and not low_conf:
+            wps = round(disf["word_count"] / max(0.5, float(duration_s)), 1) if duration_s >= 0.4 else None
+            dhist = self._disfluency_hist.setdefault(channel_id, deque(maxlen=40))
+            dhist.append((now_m, int(disf["self_corrections"]), int(disf["restarts"]), wps))
+            while dhist and (now_m - dhist[0][0]) > 60.0:
+                dhist.popleft()
+            tile.overlay.self_corrections_60s = sum(x[1] for x in dhist)
+            tile.overlay.restarts_60s = sum(x[2] for x in dhist)
+            if wps is not None:
+                tile.overlay.speech_rate_wps = wps
+            tile.overlay.speaker_listening_mode = False
+        elif is_other_speaker:
+            tile.overlay.speaker_listening_mode = True
+            tile.overlay.active_speaker_label = "[旁白/來賓]"
         prev_screen_conflict = self._active_screen_conflict.get(channel_id, False)
 
         if not low_conf and not is_other_speaker:
@@ -3301,6 +3359,7 @@ async def internal_asr_chunk(
     channel_id: str = Query(...),
     language: str = Query("en"),
     pts_ms: int = Query(0),
+    duration_s: float = Query(0.0),
     voice_stress_pct: float = Query(0.0),
     speaker_match: str = Query("uncalibrated"),
     speaker_cluster_id: int = Query(0),
@@ -3310,6 +3369,7 @@ async def internal_asr_chunk(
     if channel_id not in state.tiles:
         raise HTTPException(404, "Unknown channel")
     pcm = await _read_bounded_body(request, MAX_ASR_BYTES)
+    eff_dur = duration_s if duration_s > 0.1 else round(len(pcm) / (16000.0 * 2.0), 2)
     vp_vec: np.ndarray | None = None
     if vp:
         try:
@@ -3331,6 +3391,7 @@ async def internal_asr_chunk(
             speaker_match=speaker_match,
             speaker_cluster_id=speaker_cluster_id,
             voiceprint=vp_vec,
+            duration_s=eff_dur,
         )
     return res
 
@@ -3463,6 +3524,26 @@ async def ws_telemetry(ws: WebSocket):
                         else:
                             t.latency.total_lag_s = None
                             t.latency.state = "unknown"
+                        # Real client playback FPS / drop-rate telemetry drives Video-First auto-shedding!
+                        pb_fps = msg.get("playback_fps")
+                        drop_pct = msg.get("dropped_pct")
+                        p95_ms = msg.get("frame_time_p95_ms")
+                        stalls = int(msg.get("stall_count", 0) or 0)
+                        if pb_fps is not None:
+                            t.worker.playback_fps = round(max(0.0, min(120.0, float(pb_fps))), 1)
+                        if drop_pct is not None:
+                            t.worker.dropped_pct = round(max(0.0, min(100.0, float(drop_pct))), 1)
+                        if p95_ms is not None:
+                            t.worker.frame_time_p95_ms = round(max(0.0, min(500.0, float(p95_ms))), 1)
+                        if stalls >= 0:
+                            t.worker.stall_count = stalls
+                        if pb_fps is not None or drop_pct is not None:
+                            state.supervisor.report_playback_health(
+                                cid,
+                                rendered_fps=t.worker.playback_fps,
+                                dropped_pct=t.worker.dropped_pct,
+                                stall_count=t.worker.stall_count,
+                            )
             except Exception:
                 pass
     except WebSocketDisconnect:

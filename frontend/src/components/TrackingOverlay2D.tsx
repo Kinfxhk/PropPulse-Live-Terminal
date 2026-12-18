@@ -46,6 +46,82 @@ function fitTextToWidth(ctx: CanvasRenderingContext2D, text: string, maxW: numbe
   return lo > 0 ? `${text.slice(0, lo)}…` : "…";
 }
 
+function drawCornerBrackets(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  arm: number
+) {
+  const a = Math.max(5, Math.min(arm, w * 0.28, h * 0.28));
+  ctx.beginPath();
+  // Top-left
+  ctx.moveTo(x, y + a);
+  ctx.lineTo(x, y);
+  ctx.lineTo(x + a, y);
+  // Top-right
+  ctx.moveTo(x + w - a, y);
+  ctx.lineTo(x + w, y);
+  ctx.lineTo(x + w, y + a);
+  // Bottom-right
+  ctx.moveTo(x + w, y + h - a);
+  ctx.lineTo(x + w, y + h);
+  ctx.lineTo(x + w - a, y + h);
+  // Bottom-left
+  ctx.moveTo(x + a, y + h);
+  ctx.lineTo(x, y + h);
+  ctx.lineTo(x, y + h - a);
+  ctx.stroke();
+}
+
+function drawPolyNorm(ctx: CanvasRenderingContext2D, pts: number[][], w: number, h: number, closed = false) {
+  if (!pts || pts.length < 2) return;
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0] * w, pts[0][1] * h);
+  for (let i = 1; i < pts.length; i++) {
+    ctx.lineTo(pts[i][0] * w, pts[i][1] * h);
+  }
+  if (closed) ctx.closePath();
+  ctx.stroke();
+}
+
+/** Adaptive 1€-style exponential smoothing for normalized 2D coordinates (snaps cleanly on camera cuts >0.16). */
+function smoothNumArr(prev: number[] | null | undefined, target: number[] | null | undefined, alpha: number): number[] | null {
+  if (!target || target.length === 0) return null;
+  if (!prev || prev.length !== target.length) return target.slice();
+  let maxD = 0;
+  for (let i = 0; i < target.length; i++) {
+    const d = Math.abs(target[i] - prev[i]);
+    if (d > maxD) maxD = d;
+  }
+  if (maxD > 0.16) return target.slice();
+  // Adaptive gain: faster response on intentional motion, rock-steady on micro jitter
+  const effA = Math.min(0.85, Math.max(alpha, maxD * 6.5));
+  return target.map((v, i) => prev[i] + (v - prev[i]) * effA);
+}
+
+function smoothPoly(prev: number[][] | undefined, target: number[][] | undefined, alpha: number): number[][] | undefined {
+  if (!target || target.length === 0) return target;
+  if (!prev || prev.length !== target.length) return target.map((p) => p.slice());
+  const out: number[][] = new Array(target.length);
+  for (let i = 0; i < target.length; i++) {
+    const tp = target[i];
+    const pp = prev[i];
+    if (!pp || pp.length < 2 || Math.hypot(tp[0] - pp[0], tp[1] - pp[1]) > 0.16) {
+      out[i] = tp.slice();
+    } else {
+      const d = Math.hypot(tp[0] - pp[0], tp[1] - pp[1]);
+      const effA = Math.min(0.85, Math.max(alpha, d * 7.0));
+      const row = tp.slice();
+      row[0] = pp[0] + (tp[0] - pp[0]) * effA;
+      row[1] = pp[1] + (tp[1] - pp[1]) * effA;
+      out[i] = row;
+    }
+  }
+  return out;
+}
+
 /**
  * DPR-scaled, PTS-Synchronized 2D Canvas Broadcast Telemetry HUD (Phase 2):
  * - Maintains a 30-frame PTS ring buffer of `OverlayTelemetry`
@@ -58,6 +134,18 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
   const ptsRingRef = useRef<OverlayTelemetry[]>([]);
   const tileRef = useRef<TileState>(tile);
   tileRef.current = tile;
+  const visibleRef = useRef(true);
+  const smoothRef = useRef<{
+    faceBox: number[] | null;
+    leftBrow?: number[][];
+    rightBrow?: number[][];
+    leftEye?: number[][];
+    rightEye?: number[][];
+    leftIris?: number[] | null;
+    rightIris?: number[] | null;
+    outerLip?: number[][];
+    posePts?: number[][];
+  }>({ faceBox: null });
 
   // Record incoming overlay telemetry snapshots into a bounded 30-frame PTS ring
   useEffect(() => {
@@ -90,6 +178,7 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
     (videoTimeMs: number | null = null) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
+      if (enabled && (!visibleRef.current || document.hidden)) return;
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
@@ -161,9 +250,12 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
         ctx.restore();
       }
 
-      // 3. Face BBox + Contour Landmarks + Gaze Vector
+      // 3. Broadcast Corner-Bracket Face Reticle + Semantic Brow/Eye/Iris/Lip Contours + Eye-Tilt Vector
+      const sm = smoothRef.current;
       if (ov.face_detected && ov.face_bbox && ov.face_bbox.length === 4) {
-        const [fx, fy, fw, fh] = ov.face_bbox;
+        const sBox = smoothNumArr(sm.faceBox, ov.face_bbox, 0.28) || ov.face_bbox;
+        sm.faceBox = sBox;
+        const [fx, fy, fw, fh] = sBox;
         const congColor =
           curTile.congruence.level === "HIGH"
             ? "#56d79b"
@@ -175,13 +267,98 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
 
         ctx.save();
         ctx.strokeStyle = congColor;
-        ctx.lineWidth = 1.4;
-        ctx.strokeRect(fx * w, fy * h, fw * w, fh * h);
+        ctx.lineWidth = 1.6;
+        drawCornerBrackets(ctx, fx * w, fy * h, fw * w, fh * h, Math.max(9, Math.min(20, fw * w * 0.22)));
 
-        ctx.fillStyle = congColor;
-        for (const pt of ov.face_points_2d || []) {
-          if (pt.length >= 2) {
-            ctx.fillRect(pt[0] * w - 0.8, pt[1] * h - 0.8, 1.8, 1.8);
+        const fc = ov.face_contours;
+        const hasSemantic = Boolean(fc && (fc.left_brow?.length || fc.left_eye?.length || fc.outer_lip?.length));
+        if (hasSemantic && fc) {
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          sm.leftBrow = smoothPoly(sm.leftBrow, fc.left_brow, 0.30);
+          sm.rightBrow = smoothPoly(sm.rightBrow, fc.right_brow, 0.30);
+          sm.leftEye = smoothPoly(sm.leftEye, fc.left_eye, 0.32);
+          sm.rightEye = smoothPoly(sm.rightEye, fc.right_eye, 0.32);
+          sm.outerLip = smoothPoly(sm.outerLip, fc.outer_lip, 0.35);
+          sm.leftIris = smoothNumArr(sm.leftIris, fc.left_iris, 0.34);
+          sm.rightIris = smoothNumArr(sm.rightIris, fc.right_iris, 0.34);
+
+          // Cyan brow arches
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = 1.6;
+          if (sm.leftBrow) drawPolyNorm(ctx, sm.leftBrow, w, h, false);
+          if (sm.rightBrow) drawPolyNorm(ctx, sm.rightBrow, w, h, false);
+
+          // Crisp white eye rings
+          ctx.strokeStyle = "rgba(248, 250, 252, 0.90)";
+          ctx.lineWidth = 1.15;
+          if (sm.leftEye) drawPolyNorm(ctx, sm.leftEye, w, h, true);
+          if (sm.rightEye) drawPolyNorm(ctx, sm.rightEye, w, h, true);
+
+          // Eye-line tilt axis + warm amber iris pupils + angle callout leader
+          if (sm.leftIris && sm.leftIris.length >= 2 && sm.rightIris && sm.rightIris.length >= 2) {
+            const lx = sm.leftIris[0] * w;
+            const ly = sm.leftIris[1] * h;
+            const rx = sm.rightIris[0] * w;
+            const ry = sm.rightIris[1] * h;
+            ctx.strokeStyle = "rgba(56, 189, 248, 0.75)";
+            ctx.lineWidth = 1.1;
+            ctx.beginPath();
+            ctx.moveTo(lx, ly);
+            ctx.lineTo(rx, ry);
+            ctx.stroke();
+
+            ctx.fillStyle = "#fbbf24";
+            ctx.beginPath();
+            ctx.arc(lx, ly, 2.0, 0, Math.PI * 2);
+            ctx.arc(rx, ry, 2.0, 0, Math.PI * 2);
+            ctx.fill();
+
+            if (typeof ov.eye_tilt_deg === "number" && Math.abs(ov.eye_tilt_deg) >= 3.0) {
+              const tiltLabel = `${ov.eye_tilt_deg > 0 ? "+" : ""}${ov.eye_tilt_deg.toFixed(0)}°`;
+              ctx.font = "700 8.5px ui-monospace, SFMono-Regular, monospace";
+              const tlw = ctx.measureText(tiltLabel).width;
+              const anchorX = Math.max(4, lx - tlw - 14);
+              const anchorY = Math.max(14, ly - 8);
+              ctx.strokeStyle = "rgba(56, 189, 248, 0.65)";
+              ctx.lineWidth = 0.9;
+              ctx.beginPath();
+              ctx.moveTo(lx, ly);
+              ctx.lineTo(anchorX + tlw + 4, anchorY - 2);
+              ctx.stroke();
+              ctx.fillStyle = "rgba(10, 12, 16, 0.84)";
+              ctx.fillRect(anchorX - 2, anchorY - 9, tlw + 6, 11);
+              ctx.fillStyle = "#38bdf8";
+              ctx.fillText(tiltLabel, anchorX + 1, anchorY - 0.5);
+            }
+          }
+
+          // Coral-pink closed lip contour
+          if (sm.outerLip) {
+            ctx.strokeStyle = "#fb7185";
+            ctx.lineWidth = 1.45;
+            drawPolyNorm(ctx, sm.outerLip, w, h, true);
+          }
+
+          // Brow-raise / eyes-wide callout pill right above brows
+          if (ov.brow_raise || ov.eye_wide) {
+            const cueTxt = ov.brow_raise && ov.eye_wide ? "▲ BROWS UP · WIDE" : ov.brow_raise ? "▲ BROWS UP" : "EYES WIDE";
+            ctx.font = "700 8.5px ui-monospace, SFMono-Regular, monospace";
+            const cwCue = ctx.measureText(cueTxt).width + 8;
+            const cxCue = Math.min(w - cwCue - 4, Math.max(4, fx * w));
+            const cyCue = Math.max(14, fy * h - 18);
+            ctx.fillStyle = "rgba(14, 116, 144, 0.90)";
+            ctx.fillRect(cxCue, cyCue - 9, cwCue, 11.5);
+            ctx.fillStyle = "#ecfeff";
+            ctx.fillText(cueTxt, cxCue + 4, cyCue - 0.5);
+          }
+        } else {
+          // Graceful fallback to dot contour when running against older telemetry snapshot
+          ctx.fillStyle = congColor;
+          for (const pt of ov.face_points_2d || []) {
+            if (pt.length >= 2) {
+              ctx.fillRect(pt[0] * w - 0.8, pt[1] * h - 0.8, 1.8, 1.8);
+            }
           }
         }
 
@@ -190,14 +367,14 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
           const cy = (fy + fh * 0.42) * h;
           const gx = cx + ov.gaze_vec[0] * Math.max(24, fw * w * 0.8);
           const gy = cy + ov.gaze_vec[1] * Math.max(24, fh * h * 0.8);
-          ctx.strokeStyle = "#6bb5ff";
-          ctx.lineWidth = 1.4;
+          ctx.strokeStyle = "rgba(107, 181, 255, 0.85)";
+          ctx.lineWidth = 1.3;
           ctx.beginPath();
           ctx.moveTo(cx, cy);
           ctx.lineTo(gx, gy);
           ctx.stroke();
           ctx.beginPath();
-          ctx.arc(gx, gy, 2.2, 0, Math.PI * 2);
+          ctx.arc(gx, gy, 2.0, 0, Math.PI * 2);
           ctx.fillStyle = "#6bb5ff";
           ctx.fill();
         }
@@ -208,7 +385,15 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
         if (ov.cheek_flush_delta !== null && Math.abs(ov.cheek_flush_delta) > 0.25) {
           metrics.push(`FLSH ${ov.cheek_flush_delta > 0 ? "+" : ""}${ov.cheek_flush_delta.toFixed(1)}`);
         }
-        if (ov.voice_stress_pct !== null && ov.voice_stress_pct > 0) {
+        if (ov.speaker_listening_mode) {
+          metrics.push("LISTENING");
+        } else if (ov.voice_f0_hz !== null) {
+          const dStr =
+            typeof ov.voice_pitch_delta_pct === "number" && Math.abs(ov.voice_pitch_delta_pct) >= 8
+              ? ` (${ov.voice_pitch_delta_pct > 0 ? "+" : ""}${Math.round(ov.voice_pitch_delta_pct)}%)`
+              : "";
+          metrics.push(`${Math.round(ov.voice_f0_hz)}Hz${dStr}`);
+        } else if (ov.voice_stress_pct !== null && ov.voice_stress_pct > 0) {
           metrics.push(`VOX +${Math.round(ov.voice_stress_pct)}%`);
         }
         if (ov.facs_aus && ov.facs_aus.length > 0) {
@@ -229,6 +414,8 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
           ctx.fillText(label, tx + 1, ty);
         }
         ctx.restore();
+      } else {
+        sm.faceBox = null;
       }
 
       // 3b. Additional Co-Host Face BBoxes + Labels on Multi-Host Studio Streams
@@ -286,12 +473,14 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
         ctx.restore();
       }
 
-      // 4. Upper-body Pose Skeleton Joints (color-coded by live motion/action state)
+      // 4. Upper-body Pose Skeleton Joints (60 FPS smoothed + color-coded by live motion/action state)
       const mm = ov.motion_metrics || {};
       if (ov.pose_points_2d && ov.pose_points_2d.length >= 2) {
+        const sPose = smoothPoly(sm.posePts, ov.pose_points_2d, 0.30) || ov.pose_points_2d;
+        sm.posePts = sPose;
         ctx.save();
         const byIdx: Record<number, [number, number]> = {};
-        for (const p of ov.pose_points_2d) {
+        for (const p of sPose) {
           if (p.length >= 3) byIdx[p[2]] = [p[0] * w, p[1] * h];
         }
         const pairs: [number, number][] = [
@@ -432,6 +621,17 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
       ro = new ResizeObserver(() => draw());
       ro.observe(parent);
     }
+    let io: IntersectionObserver | null = null;
+    if (canvas && typeof IntersectionObserver !== "undefined") {
+      io = new IntersectionObserver(
+        (entries) => {
+          visibleRef.current = Boolean(entries[0]?.isIntersecting);
+          if (visibleRef.current) draw();
+        },
+        { threshold: 0.05 }
+      );
+      io.observe(canvas);
+    }
     const onMeta = () => draw();
     if (v) v.addEventListener("loadedmetadata", onMeta);
 
@@ -449,6 +649,7 @@ export const TrackingOverlay2D: React.FC<Props> = ({ tile, enabled, lang = "zh",
     return () => {
       active = false;
       ro?.disconnect();
+      io?.disconnect();
       if (v) {
         v.removeEventListener("loadedmetadata", onMeta);
         if (rvfcId && typeof v.cancelVideoFrameCallback === "function") {
