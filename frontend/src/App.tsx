@@ -308,7 +308,14 @@ export default function App() {
     (
       channelId: string,
       lagSec: number,
-      metrics?: { renderedFps: number; droppedPct: number; frameTimeP95Ms: number; stallCount: number }
+      metrics?: {
+        renderedFps: number;
+        sourceFps?: number;
+        droppedPct: number;
+        frameTimeP95Ms: number;
+        stallCount: number;
+        visible?: boolean;
+      }
     ) => {
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -320,9 +327,11 @@ export default function App() {
             ...(metrics
               ? {
                   playback_fps: metrics.renderedFps,
+                  ...(metrics.sourceFps !== undefined ? { source_fps: metrics.sourceFps } : {}),
                   dropped_pct: metrics.droppedPct,
                   frame_time_p95_ms: metrics.frameTimeP95Ms,
                   stall_count: metrics.stallCount,
+                  visible: metrics.visible ?? true,
                 }
               : {}),
           })

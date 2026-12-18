@@ -72,6 +72,7 @@ from backend.models_schema import (
 )
 from backend.platform_hw import hardware_profile
 from backend.prediction_oracle import PredictionOracle
+from backend.pyav_ingest import moof_has_video_keyframe as _moof_has_video_keyframe
 from backend.screen_ocr import CrossPlatformScreenOCR
 from backend.storage import LocalStore, utc_now_iso
 from backend.supervisor import MAX_HARD_SLOTS, StreamSupervisor
@@ -185,63 +186,6 @@ def _validate_media_source_path(url_or_path: str) -> str:
     return s
 
 
-def _moof_has_video_keyframe(moof: bytes) -> bool:
-    """ISO 14496-12 check: does this moof's track 1 (video) start with an IDR sync sample?"""
-    pos = 8
-    n = len(moof)
-    while pos + 8 <= n:
-        sz = struct.unpack(">I", moof[pos : pos + 4])[0]
-        bt = moof[pos + 4 : pos + 8]
-        if sz < 8 or pos + sz > n:
-            break
-        if bt == b"traf":
-            tpos = pos + 8
-            tend = pos + sz
-            track_id: int | None = None
-            def_flags = 0
-            first_flags: int | None = None
-            while tpos + 8 <= tend:
-                tsz = struct.unpack(">I", moof[tpos : tpos + 4])[0]
-                tbt = moof[tpos + 4 : tpos + 8]
-                if tsz < 8 or tpos + tsz > tend:
-                    break
-                body = moof[tpos + 8 : tpos + tsz]
-                if tbt == b"tfhd" and len(body) >= 8:
-                    tf_flags = int.from_bytes(body[1:4], "big")
-                    track_id = struct.unpack(">I", body[4:8])[0]
-                    off = 8
-                    if tf_flags & 0x01:
-                        off += 8
-                    if tf_flags & 0x02:
-                        off += 4
-                    if tf_flags & 0x08:
-                        off += 4
-                    if tf_flags & 0x10:
-                        off += 4
-                    if (tf_flags & 0x20) and off + 4 <= len(body):
-                        def_flags = struct.unpack(">I", body[off : off + 4])[0]
-                elif tbt == b"trun" and len(body) >= 8:
-                    tr_flags = int.from_bytes(body[1:4], "big")
-                    off = 8
-                    if tr_flags & 0x001:
-                        off += 4
-                    if (tr_flags & 0x004) and off + 4 <= len(body):
-                        first_flags = struct.unpack(">I", body[off : off + 4])[0]
-                    elif tr_flags & 0x400:
-                        if tr_flags & 0x100:
-                            off += 4
-                        if tr_flags & 0x200:
-                            off += 4
-                        if off + 4 <= len(body):
-                            first_flags = struct.unpack(">I", body[off : off + 4])[0]
-                tpos += tsz
-            if track_id == 1:
-                eff = first_flags if first_flags is not None else def_flags
-                return (eff & 0x00010000) == 0
-        pos += sz
-    return False
-
-
 class ChannelFMP4Buffer:
     """
     Parses incoming fragmented MP4 stream into:
@@ -249,6 +193,7 @@ class ChannelFMP4Buffer:
     - Current IDR-aligned GOP micro-fragment cache (`_gop_cache`, capped at 48 frags / 10 MB) so any tab
       joining mid-GOP on 4-8s Twitch/YouTube streams decodes frame 1 in <150ms!
     - Live `moof + mdat` fragments dispatched as `(init_version, bytes)` to bounded subscriber queues
+      with per-subscriber IDR-aligned overload recovery (NEVER emits orphan non-IDR P/B-frames!).
     """
 
     def __init__(self) -> None:
@@ -260,6 +205,8 @@ class ChannelFMP4Buffer:
         self._buf = bytearray()
         self._pending_moof: bytes = b""
         self._subscribers: set[asyncio.Queue[tuple[int, bytes]]] = set()
+        self._sub_awaiting_kf: dict[asyncio.Queue[tuple[int, bytes]], bool] = {}
+        self._seen_real_kf: bool = False
         self._init_boxes: list[bytes] = []
         self._gop_cache: list[bytes] = []
         self._gop_cache_bytes: int = 0
@@ -277,6 +224,14 @@ class ChannelFMP4Buffer:
         self._gop_cache.clear()
         self._gop_cache_bytes = 0
         self._init_event.clear()
+        for q in list(self._subscribers):
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            if self._seen_real_kf:
+                self._sub_awaiting_kf[q] = True
 
     def feed(self, data: bytes) -> None:
         self.last_chunk_ts = time.monotonic()
@@ -319,6 +274,15 @@ class ChannelFMP4Buffer:
                 self.init_version += 1
                 self._gop_cache.clear()
                 self._gop_cache_bytes = 0
+                for q in list(self._subscribers):
+                    # Drain stale pre-init fragments so a subscriber NEVER pairs new init_segment with old fragments!
+                    while not q.empty():
+                        try:
+                            q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    if self._seen_real_kf:
+                        self._sub_awaiting_kf[q] = True
                 self._init_event.set()
             elif box_type == b"moof":
                 self._pending_moof = box
@@ -328,6 +292,8 @@ class ChannelFMP4Buffer:
                     self._pending_moof = b""
                     continue
                 is_kf = _moof_has_video_keyframe(self._pending_moof)
+                if is_kf:
+                    self._seen_real_kf = True
                 frag = self._pending_moof + box
                 self._pending_moof = b""
                 if is_kf:
@@ -336,24 +302,56 @@ class ChannelFMP4Buffer:
                 elif self._gop_cache and len(self._gop_cache) < 48 and (self._gop_cache_bytes + len(frag)) <= 10 * 1024 * 1024:
                     self._gop_cache.append(frag)
                     self._gop_cache_bytes += len(frag)
-                self._broadcast_fragment(self.init_version, frag)
+                self._broadcast_fragment(self.init_version, frag, is_kf=is_kf)
 
-    def _broadcast_fragment(self, init_ver: int, frag: bytes) -> None:
+    def _broadcast_fragment(self, init_ver: int, frag: bytes, *, is_kf: bool = False) -> None:
         item = (init_ver, frag)
         for q in list(self._subscribers):
+            if self._sub_awaiting_kf.get(q):
+                if not is_kf:
+                    continue
+                self._sub_awaiting_kf[q] = False
             if q.full():
-                try:
-                    q.get_nowait()  # Drop oldest fragment to guarantee ZERO buffer buildup
-                except asyncio.QueueEmpty:
-                    pass
+                # GOP-aligned overload recovery: evict oldest FULL GOP up to next IDR inside q!
+                backlog: list[tuple[int, bytes]] = []
+                while not q.empty():
+                    try:
+                        backlog.append(q.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                next_kf_idx: int | None = None
+                for idx in range(1, len(backlog)):
+                    if _moof_has_video_keyframe(backlog[idx][1]):
+                        next_kf_idx = idx
+                        break
+                if next_kf_idx is not None:
+                    for keep in backlog[next_kf_idx:]:
+                        try:
+                            q.put_nowait(keep)
+                        except asyncio.QueueFull:
+                            break
+                elif self._seen_real_kf:
+                    # Single GOP longer than subscriber queue -> drop stale GOP and recover strictly on IDR!
+                    if not is_kf:
+                        self._sub_awaiting_kf[q] = True
+                        continue
+                else:
+                    # Stream has no track-1 IDR metadata (e.g. audio-only/synthetic boxes) -> drop oldest fragment cleanly
+                    for keep in backlog[1:]:
+                        try:
+                            q.put_nowait(keep)
+                        except asyncio.QueueFull:
+                            break
             try:
                 q.put_nowait(item)
             except asyncio.QueueFull:
-                pass
+                self._sub_awaiting_kf[q] = True
 
-    def subscribe(self) -> asyncio.Queue[tuple[int, bytes]]:
-        q: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=24)
+    def subscribe(self, maxsize: int = 24) -> asyncio.Queue[tuple[int, bytes]]:
+        q: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=max(2, int(maxsize)))
         self._subscribers.add(q)
+        # If stream already emits real IDR keyframes and GOP cache is empty (e.g., mid-reset), wait for IDR!
+        self._sub_awaiting_kf[q] = bool(self._seen_real_kf and not self._gop_cache)
         return q
 
     def get_gop_snapshot(self) -> list[bytes]:
@@ -361,6 +359,7 @@ class ChannelFMP4Buffer:
 
     def unsubscribe(self, q: asyncio.Queue[tuple[int, bytes]]) -> None:
         self._subscribers.discard(q)
+        self._sub_awaiting_kf.pop(q, None)
 
 
 class AppState:
@@ -853,6 +852,15 @@ class AppState:
             tile.worker.restarts = slot.restarts if slot else 0
             tile.worker.degraded_level = slot.degraded_level if slot else 0
             tile.worker.cv_fps = float(ev.get("cv_fps", 0.0))
+            if ev.get("source_fps") is not None:
+                try:
+                    sf = round(float(ev["source_fps"]), 1)
+                    if 5.0 <= sf <= 120.0:
+                        tile.worker.source_fps = sf
+                        if slot is not None:
+                            slot.source_fps = sf
+                except Exception:
+                    pass
             tile.last_updated_utc = now_iso
             if ev.get("ingest_engine"):
                 tile.ingest_engine = str(ev["ingest_engine"])
@@ -3421,7 +3429,9 @@ async def api_stream_fmp4(channel_id: str):
             while True:
                 try:
                     frag_ver, frag = await asyncio.wait_for(q.get(), timeout=15.0)
-                    if frag_ver != sent_ver and buf.init_segment:
+                    if frag_ver != sent_ver:
+                        if frag_ver != buf.init_version or not buf.init_segment:
+                            continue
                         yield buf.init_segment
                         sent_ver = buf.init_version
                     yield frag
@@ -3476,8 +3486,10 @@ async def ws_stream_fmp4(ws: WebSocket, channel_id: str):
         while True:
             try:
                 frag_ver, frag = await asyncio.wait_for(q.get(), timeout=20.0)
-                if frag_ver != sent_ver and buf.init_segment:
-                    # Worker restarted and produced a new init segment — resend cleanly before fragments!
+                if frag_ver != sent_ver:
+                    if frag_ver != buf.init_version or not buf.init_segment:
+                        continue
+                    # Worker restarted and produced a new init segment — resend cleanly before matching IDR fragments!
                     await ws.send_bytes(buf.init_segment)
                     sent_ver = buf.init_version
                 await ws.send_bytes(frag)
@@ -3524,26 +3536,34 @@ async def ws_telemetry(ws: WebSocket):
                         else:
                             t.latency.total_lag_s = None
                             t.latency.state = "unknown"
-                        # Real client playback FPS / drop-rate telemetry drives Video-First auto-shedding!
+                        # Real client playback FPS / drop-rate / visibility telemetry drives Video-First auto-shedding!
                         pb_fps = msg.get("playback_fps")
+                        src_fps = msg.get("source_fps")
                         drop_pct = msg.get("dropped_pct")
                         p95_ms = msg.get("frame_time_p95_ms")
-                        stalls = int(msg.get("stall_count", 0) or 0)
-                        if pb_fps is not None:
-                            t.worker.playback_fps = round(max(0.0, min(120.0, float(pb_fps))), 1)
-                        if drop_pct is not None:
-                            t.worker.dropped_pct = round(max(0.0, min(100.0, float(drop_pct))), 1)
-                        if p95_ms is not None:
-                            t.worker.frame_time_p95_ms = round(max(0.0, min(500.0, float(p95_ms))), 1)
-                        if stalls >= 0:
-                            t.worker.stall_count = stalls
-                        if pb_fps is not None or drop_pct is not None:
-                            state.supervisor.report_playback_health(
-                                cid,
-                                rendered_fps=t.worker.playback_fps,
-                                dropped_pct=t.worker.dropped_pct,
-                                stall_count=t.worker.stall_count,
-                            )
+                        raw_stalls = msg.get("stall_count")
+                        visible = bool(msg.get("visible", True))
+                        if not visible:
+                            state.supervisor.report_playback_health(cid, visible=False)
+                        else:
+                            if pb_fps is not None:
+                                t.worker.playback_fps = round(max(0.0, min(120.0, float(pb_fps))), 1)
+                            if drop_pct is not None:
+                                t.worker.dropped_pct = round(max(0.0, min(100.0, float(drop_pct))), 1)
+                            if p95_ms is not None:
+                                t.worker.frame_time_p95_ms = round(max(0.0, min(500.0, float(p95_ms))), 1)
+                            if raw_stalls is not None:
+                                t.worker.stall_count = max(0, int(raw_stalls))
+                            if pb_fps is not None or drop_pct is not None:
+                                state.supervisor.report_playback_health(
+                                    cid,
+                                    rendered_fps=t.worker.playback_fps,
+                                    source_fps=float(src_fps) if src_fps is not None else t.worker.source_fps,
+                                    dropped_pct=t.worker.dropped_pct,
+                                    buffer_sec=t.latency.client_buffer_lag_s,
+                                    stall_count=t.worker.stall_count,
+                                    visible=True,
+                                )
             except Exception:
                 pass
     except WebSocketDisconnect:

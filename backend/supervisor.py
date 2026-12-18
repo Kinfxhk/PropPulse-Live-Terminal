@@ -62,8 +62,87 @@ class ManagedSlot:
     stopping: bool = False
     rss_mb: float = 0.0
     degraded_level: int = 0
+    source_fps: float | None = None
     last_error: str | None = None
     last_telemetry_ts: float = 0.0
+
+
+def evaluate_playback_shed(
+    health_by_cid: dict[str, dict[str, Any]],
+    *,
+    cur_pb_shed: int = 0,
+) -> tuple[int, set[str], float]:
+    """
+    Pure Video-First playback shedding classifier:
+    - Evaluates ONLY visible tiles (`visible=True`), ignoring hidden/offscreen or replay/seek slots.
+    - Uses `presented_fps / expected_fps` ratio + `dropped_pct` + sustained buffered stalls.
+    - Separates local CPU/GPU overload (`buffer_sec >= 1.2s` while frozen at `< 1 fps`, or drops)
+      from upstream network drought (`buffer_sec < 0.25s`, `0%` drops -> NEVER sheds healthy local AI).
+    - Never penalizes native 15fps/20fps streams with 0% drops (`ratio == 1.0` -> Level 0).
+    Returns `(cand_pb_shed in {0, 1, 2}, distressed_cids, worst_dropped_pct)`.
+    """
+    worst_drop = 0.0
+    distressed: set[str] = set()
+    any_severe = False
+    any_moderate = False
+    any_sticky = False
+
+    for cid, h in health_by_cid.items():
+        if not h.get("visible", True):
+            continue
+        exp_fps = max(5.0, float(h.get("expected_fps") or 30.0))
+        fps = max(0.0, float(h.get("fps", 0.0)))
+        drop_pct = max(0.0, float(h.get("dropped_pct", 0.0)))
+        buf_s = max(0.0, float(h.get("buffer_sec", 0.0)))
+        stall_delta = int(h.get("stall_delta", 0) or 0)
+        stalled_s = float(h.get("stalled_s", 0.0) or 0.0)
+
+        # Upstream network drought (empty buffer + no decoded drops): don't shed local AI!
+        if fps < 1.0 and buf_s < 0.25 and drop_pct < 3.0:
+            continue
+
+        worst_drop = max(worst_drop, drop_pct)
+        ratio = fps / exp_fps
+
+        buffered_freeze_severe = (fps < 1.0 and buf_s >= 1.2 and (stalled_s >= 6.0 or stall_delta >= 2))
+        buffered_freeze_mod = (fps < 1.0 and buf_s >= 1.2 and (stalled_s >= 2.5 or stall_delta >= 1))
+        has_buf_for_fps = buf_s >= 0.4
+
+        severe = (
+            drop_pct >= 14.0
+            or (has_buf_for_fps and fps >= 1.0 and ratio < 0.65)
+            or buffered_freeze_severe
+        )
+        moderate = (
+            drop_pct >= 6.0
+            or (has_buf_for_fps and fps >= 1.0 and ratio < 0.82)
+            or buffered_freeze_mod
+            or (stall_delta >= 1 and buf_s >= 1.2)
+        )
+        sticky = cur_pb_shed > 0 and (
+            drop_pct > 2.5
+            or (has_buf_for_fps and fps >= 1.0 and ratio < 0.92)
+            or buffered_freeze_mod
+        )
+
+        if severe:
+            any_severe = True
+            distressed.add(cid)
+        elif moderate:
+            any_moderate = True
+            distressed.add(cid)
+        elif sticky:
+            any_sticky = True
+
+    if any_severe:
+        cand = 2
+    elif any_moderate:
+        cand = 1
+    elif any_sticky:
+        cand = cur_pb_shed
+    else:
+        cand = 0
+    return (cand, distressed, round(worst_drop, 1))
 
 
 class StreamSupervisor:
@@ -87,7 +166,7 @@ class StreamSupervisor:
         self.playback_shed_level: int = 0
         self._last_shed_change_ts: float = 0.0
         self._last_pb_shed_ts: float = 0.0
-        self._playback_health: dict[str, dict[str, float]] = {}  # channel_id -> {fps, dropped_pct, stalls, ts}
+        self._playback_health: dict[str, dict[str, Any]] = {}  # channel_id -> playback health snapshot
         self.last_memory_snapshot: dict[str, Any] = {}
         self._win_job = WindowsKillJob()
 
@@ -96,17 +175,55 @@ class StreamSupervisor:
         channel_id: str,
         *,
         rendered_fps: float | None = None,
+        source_fps: float | None = None,
         dropped_pct: float | None = None,
+        buffer_sec: float | None = None,
         stall_count: int = 0,
+        visible: bool = True,
     ) -> None:
-        """Ingest real browser playback quality telemetry so shedding reacts to frame drops, not only RAM."""
+        """Ingest real browser playback telemetry (isolated from replay/seek/hidden tiles)."""
+        now_m = time.monotonic()
+        if not visible:
+            self._playback_health.pop(channel_id, None)
+            return
         if rendered_fps is None and dropped_pct is None and stall_count <= 0:
             return
+
+        slot = self.slots.get(channel_id)
+        slot_src_fps = slot.source_fps if (slot and slot.source_fps and slot.source_fps >= 5.0) else None
+        cli_src_fps = float(source_fps) if (source_fps is not None and source_fps >= 5.0) else None
+        # Prefer authoritative stream demuxer source_fps; fallback to client dTotal/dtS, then 30fps
+        expected_fps = slot_src_fps or cli_src_fps or 30.0
+
+        prev = self._playback_health.get(channel_id)
+        prev_stalls = int(prev.get("stall_count", 0)) if prev else stall_count
+        stall_events: list[float] = list(prev.get("stall_events") or []) if prev else []
+        stall_events = [t for t in stall_events if (now_m - t) <= 25.0]
+        if stall_count > prev_stalls:
+            for _ in range(min(5, stall_count - prev_stalls)):
+                stall_events.append(now_m)
+
+        fps_val = float(rendered_fps) if rendered_fps is not None else expected_fps
+        buf_val = float(buffer_sec) if buffer_sec is not None else 0.0
+        if fps_val < 1.0 and buf_val >= 1.2:
+            freeze_since = float(prev.get("freeze_since") or now_m) if prev else now_m
+            stalled_s = max(0.0, now_m - freeze_since)
+        else:
+            freeze_since = 0.0
+            stalled_s = 0.0
+
         self._playback_health[channel_id] = {
-            "fps": float(rendered_fps) if rendered_fps is not None else 30.0,
+            "fps": fps_val,
+            "expected_fps": round(expected_fps, 1),
             "dropped_pct": float(dropped_pct) if dropped_pct is not None else 0.0,
-            "stalls": float(stall_count),
-            "ts": time.monotonic(),
+            "buffer_sec": buf_val,
+            "stall_count": int(stall_count),
+            "stall_events": stall_events,
+            "stall_delta": len(stall_events),
+            "freeze_since": freeze_since,
+            "stalled_s": round(stalled_s, 1),
+            "visible": True,
+            "ts": now_m,
         }
 
     def start_watchdog(self) -> None:
@@ -454,28 +571,24 @@ class StreamSupervisor:
                 else:
                     new_shed = cur_shed
 
-                # Video-First Playback Distress Shedding: react to real dropped frames / low FPS even when RAM is free!
-                worst_drop = 0.0
-                worst_fps = 60.0
-                distressed_cids: set[str] = set()
+                # Video-First Playback Distress Shedding: source-FPS-relative, buffered-stall-aware, visibility-aware!
+                active_health: dict[str, dict[str, Any]] = {}
                 for h_cid, h in list(self._playback_health.items()):
-                    if (now_m - h["ts"]) > 15.0 or h_cid not in self.slots:
+                    if (now_m - float(h.get("ts", 0.0))) > 15.0 or h_cid not in self.slots:
                         self._playback_health.pop(h_cid, None)
                         continue
-                    worst_drop = max(worst_drop, h["dropped_pct"])
-                    if h["fps"] > 0.5:
-                        worst_fps = min(worst_fps, h["fps"])
-                    if h["dropped_pct"] >= 6.0 or (0.5 < h["fps"] < 22.0):
-                        distressed_cids.add(h_cid)
+                    # Refresh live stall duration if still frozen between ticks
+                    if h.get("freeze_since"):
+                        h["stalled_s"] = round(max(0.0, now_m - float(h["freeze_since"])), 1)
+                    # Prune expired stall events
+                    ev_ts = [t for t in (h.get("stall_events") or []) if (now_m - t) <= 25.0]
+                    h["stall_events"] = ev_ts
+                    h["stall_delta"] = len(ev_ts)
+                    active_health[h_cid] = h
 
-                if worst_drop >= 14.0 or (0.5 < worst_fps < 17.0):
-                    cand_pb = 2
-                elif worst_drop >= 6.0 or (0.5 < worst_fps < 23.0):
-                    cand_pb = 1
-                elif self.playback_shed_level > 0 and (worst_drop > 2.5 or (0.5 < worst_fps < 27.0)):
-                    cand_pb = self.playback_shed_level
-                else:
-                    cand_pb = 0
+                cand_pb, distressed_cids, worst_drop = evaluate_playback_shed(
+                    active_health, cur_pb_shed=self.playback_shed_level
+                )
 
                 if cand_pb > self.playback_shed_level:
                     new_pb_shed = cand_pb

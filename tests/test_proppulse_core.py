@@ -1249,6 +1249,149 @@ class TestPropPulseCore(unittest.TestCase):
         self.assertIn(enc_name, ("h264_videotoolbox", "h264_nvenc", "h264_amf", "h264_qsv", "h264_vaapi", "libx264"))
         self.assertIn("-c:v", enc_flags)
 
+    def test_v34_whole_relay_idr_overload_and_supervisor_playback_shed(self):
+        import asyncio
+        import av
+        import io
+        import numpy as np
+        from backend.orchestrator import ChannelFMP4Buffer
+        from backend.pyav_ingest import _AtomicFragmentQueue, _QueueSinkStream, moof_has_video_keyframe
+        from backend.supervisor import evaluate_playback_shed
+
+        # 1. Exact reviewer 18s / 540-frame 30fps (GOP=60 / 2s) stress test into 48-slot Stage-1 queue!
+        out_q = _AtomicFragmentQueue(max_fragments=48)
+        sink = _QueueSinkStream(out_q)
+        oc = av.open(sink, mode="w", format="mp4", options={"movflags": "frag_keyframe+empty_moov+default_base_moof", "frag_duration": "250000"})
+        sv = oc.add_stream("h264", rate=30)
+        sv.cctx.width, sv.cctx.height, sv.cctx.pix_fmt = 320, 180, "yuv420p"
+        sv.cctx.options = {"g": "60", "keyint_min": "60", "tune": "zerolatency", "preset": "ultrafast"}
+        for i in range(540):
+            vf = av.VideoFrame.from_ndarray(np.full((180, 320, 3), (i * 2) % 255, dtype=np.uint8), format="bgr24")
+            for p in sv.encode(vf):
+                oc.mux(p)
+        for p in sv.encode():
+            oc.mux(p)
+        oc.close()
+        sink.close()
+
+        chunks = []
+        while True:
+            c = out_q.get(timeout=0.05)
+            if c is None:
+                break
+            chunks.append(c)
+
+        self.assertGreater(out_q.dropped_fragments, 0)
+        self.assertGreaterEqual(len(chunks), 2)
+        # Item 0 MUST be pinned ftyp+moov init segment; item 1 MUST be IDR keyframe (0 leading non-IDR orphans!)
+        self.assertEqual(chunks[0][4:8], b"ftyp")
+        self.assertIn(b"moov", chunks[0])
+        self.assertTrue(moof_has_video_keyframe(chunks[1]), "First media fragment after overflow MUST be IDR!")
+
+        # Feed all surviving chunks into PyAV and confirm 100% intact GOP decoding (every surviving fragment decodes!)
+        ic = av.open(io.BytesIO(b"".join(chunks)), format="mp4")
+        dec_frames = sum(1 for _ in ic.decode(video=0))
+        ic.close()
+        # Surviving GOPs are multiples of 60 frames (at least 360+ frames from 48-slot queue with 0 broken leading P-frames)
+        self.assertGreaterEqual(dec_frames, 240)
+        self.assertEqual(dec_frames % 60, 0)
+
+        # 2. Stage-2 ChannelFMP4Buffer slow subscriber overload recovery MUST also resume strictly on IDR!
+        async def _check_stage2():
+            buf = ChannelFMP4Buffer()
+            buf.feed(chunks[0])
+            slow_q = buf.subscribe(maxsize=12)   # Overflow with GOP-level eviction
+            tiny_q = buf.subscribe(maxsize=4)    # Overflow shorter than 1 GOP -> latches awaiting_kf until IDR!
+            fast_q = buf.subscribe(maxsize=128)
+            for frag in chunks[1:]:
+                buf.feed(frag)
+            # Also push one final IDR fragment so tiny_q demonstrates clean recovery right after long-GOP drain!
+            buf.feed(chunks[1])
+            self.assertEqual(len(buf._buf), 0)
+            slow_items = []
+            while not slow_q.empty():
+                slow_items.append(slow_q.get_nowait())
+            tiny_items = []
+            while not tiny_q.empty():
+                tiny_items.append(tiny_q.get_nowait())
+            fast_items = []
+            while not fast_q.empty():
+                fast_items.append(fast_q.get_nowait())
+            self.assertGreater(len(slow_items), 0)
+            self.assertTrue(moof_has_video_keyframe(slow_items[0][1]), "Stage-2 slow subscriber MUST resume on IDR!")
+            self.assertGreater(len(tiny_items), 0)
+            self.assertTrue(moof_has_video_keyframe(tiny_items[0][1]), "Stage-2 tiny subscriber MUST recover on IDR!")
+            # Fast subscriber unaffected by slow subscriber overflow
+            self.assertEqual(len(fast_items), len(chunks))
+            # Slow subscriber stream + buf.init_segment MUST decode cleanly with zero errors!
+            ic2 = av.open(io.BytesIO(buf.init_segment + b"".join(x[1] for x in slow_items)), format="mp4")
+            dec2 = sum(1 for _ in ic2.decode(video=0))
+            ic2.close()
+            self.assertGreater(dec2, 0)
+            # Re-feeding a new ftyp+moov init segment MUST bump init_version, drain stale pre-init items, and resume on IDR!
+            ver_before = buf.init_version
+            buf.feed(chunks[1])
+            self.assertFalse(slow_q.empty())
+            buf.feed(chunks[0])  # new init
+            self.assertEqual(buf.init_version, ver_before + 1)
+            self.assertTrue(slow_q.empty(), "Stale pre-init fragments must be drained on new moov!")
+            # Non-IDR fragment right after new moov is skipped until real IDR arrives
+            non_idr_frag = next((c for c in chunks[2:] if not moof_has_video_keyframe(c)), None)
+            if non_idr_frag is not None:
+                buf.feed(non_idr_frag)
+                self.assertTrue(slow_q.empty())
+            buf.feed(chunks[1])  # IDR fragment
+            self.assertFalse(slow_q.empty())
+            v_new, frag_new = slow_q.get_nowait()
+            self.assertEqual(v_new, buf.init_version)
+            self.assertTrue(moof_has_video_keyframe(frag_new))
+            buf.unsubscribe(slow_q)
+            buf.unsubscribe(tiny_q)
+            buf.unsubscribe(fast_q)
+
+        asyncio.run(_check_stage2())
+
+        # 3. Supervisor evaluate_playback_shed decision table (source FPS, drops, buffered stalls, drought, visibility)
+        # Case A: Native 15fps stream with 0% drop -> Level 0 (NEVER false Level 2!)
+        lvl_a, dist_a, _ = evaluate_playback_shed({
+            "c15": {"fps": 15.0, "expected_fps": 15.0, "dropped_pct": 0.0, "buffer_sec": 1.8, "stall_delta": 0, "stalled_s": 0.0, "visible": True}
+        })
+        self.assertEqual(lvl_a, 0)
+        self.assertEqual(dist_a, set())
+
+        # Case B: 30fps stream dropping 20% (presented 24fps) -> Level 2
+        lvl_b, dist_b, wd_b = evaluate_playback_shed({
+            "c30": {"fps": 24.0, "expected_fps": 30.0, "dropped_pct": 20.0, "buffer_sec": 1.5, "stall_delta": 0, "stalled_s": 0.0, "visible": True}
+        })
+        self.assertEqual(lvl_b, 2)
+        self.assertIn("c30", dist_b)
+        self.assertEqual(wd_b, 20.0)
+
+        # Case C: 0fps + buffered stall (local CPU/GPU freeze) -> Level 1 (single stall) / Level 2 (sustained >=6s)
+        lvl_c1, dist_c1, _ = evaluate_playback_shed({
+            "cst": {"fps": 0.0, "expected_fps": 30.0, "dropped_pct": 0.0, "buffer_sec": 2.4, "stall_delta": 1, "stalled_s": 3.0, "visible": True}
+        })
+        self.assertEqual(lvl_c1, 1)
+        self.assertIn("cst", dist_c1)
+        lvl_c2, _, _ = evaluate_playback_shed({
+            "cst": {"fps": 0.0, "expected_fps": 30.0, "dropped_pct": 0.0, "buffer_sec": 2.4, "stall_delta": 2, "stalled_s": 6.5, "visible": True}
+        })
+        self.assertEqual(lvl_c2, 2)
+
+        # Case D: 0fps + empty buffer (upstream network drought) -> Level 0 (don't falsely shed healthy local AI!)
+        lvl_d, dist_d, _ = evaluate_playback_shed({
+            "cnet": {"fps": 0.0, "expected_fps": 30.0, "dropped_pct": 0.0, "buffer_sec": 0.05, "stall_delta": 1, "stalled_s": 3.0, "visible": True}
+        })
+        self.assertEqual(lvl_d, 0)
+        self.assertEqual(dist_d, set())
+
+        # Case E: Hidden / scrolled-off-screen tile -> Level 0 (ignored!)
+        lvl_e, dist_e, _ = evaluate_playback_shed({
+            "chid": {"fps": 0.0, "expected_fps": 30.0, "dropped_pct": 50.0, "buffer_sec": 2.0, "stall_delta": 3, "stalled_s": 10.0, "visible": False}
+        })
+        self.assertEqual(lvl_e, 0)
+        self.assertEqual(dist_e, set())
+
 
 if __name__ == "__main__":
     unittest.main()

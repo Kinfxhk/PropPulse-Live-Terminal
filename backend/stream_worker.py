@@ -240,6 +240,7 @@ class StreamWorker:
         self._is_simulated_drift: bool = False
         self._ad_break: bool = False
         self._ingest_engine: str = "init"
+        self._source_fps: float | None = None
 
         # Lazy MediaPipe initialization (saves ~150-250 MB/worker in watch_only & audio_ocr modes)
         self._face_adapter: FaceLiveAdapter | None = None
@@ -414,6 +415,7 @@ class StreamWorker:
                 "is_simulated_drift": self._is_simulated_drift,
                 "stream_wall_utc": self._compute_wall_iso(media_s),
                 "cv_fps": 0.0,
+                "source_fps": self._source_fps,
                 "face": {"face_detected": False, "calibrated": False},
                 "action": {
                     "state": "！",
@@ -433,6 +435,14 @@ class StreamWorker:
             bgr_small = cv2.resize(native_bgr, (CV_W, CV_H), interpolation=cv2.INTER_AREA)
         else:
             bgr_small = native_bgr
+
+        # Guard against PTS reset / local replay loop wraparound so CV/OCR/telemetry NEVER freeze!
+        if media_s + 0.5 < self._last_cv_run_t:
+            self._last_cv_run_t = -10.0
+        if media_s + 0.5 < self._last_snap_t:
+            self._last_snap_t = -10.0
+        if media_s + 0.5 < self._last_ocr_t:
+            self._last_ocr_t = -10.0
 
         if media_s - self._last_snap_t >= 5.0:
             self._last_snap_t = media_s
@@ -553,6 +563,7 @@ class StreamWorker:
             "is_simulated_drift": self._is_simulated_drift,
             "stream_wall_utc": self._compute_wall_iso(media_s),
             "cv_fps": round(self.cv_fps, 1) if run_cv else 0.0,
+            "source_fps": self._source_fps,
             "face": face_info,
             "action": action_info,
             "ocr": ocr_payload,
@@ -636,6 +647,7 @@ class StreamWorker:
                         on_video_frame=lambda bgr, pts_ms, m_s: self._handle_decoded_video_frame(bgr, pts_ms, m_s, is_local_file),
                         on_audio_pcm=self._handle_audio_pcm_chunk,
                         on_engine_ready=lambda eng: setattr(self, "_ingest_engine", eng),
+                        on_source_fps=lambda fps: setattr(self, "_source_fps", fps),
                     )
                 except Exception as exc:
                     handled, pyav_frames, reason = (False, 0, f"pyav_exception:{str(exc)[:100]}")
@@ -695,6 +707,7 @@ class StreamWorker:
 
         hw_enc_name, hw_enc_flags = detect_ffmpeg_hw_h264_encoder()
         self._ingest_engine = f"ffmpeg_{hw_enc_name}"
+        self._source_fps = 30.0
         has_split_audio = bool(a_url and a_url != v_url)
         fmp4_cmd = _base_net_flags(True, v_url)
         if has_split_audio:

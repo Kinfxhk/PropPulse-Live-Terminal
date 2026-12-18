@@ -18,6 +18,14 @@ import {
 import { api, fmtCountdown, fmtSubs } from "../api";
 import { bi, tServerText, type UILang } from "../i18n";
 import type { PlaybackMetrics, TileState, UserSettings } from "../types";
+import {
+  advanceStallState,
+  computePresentedPlaybackMetrics,
+  enqueueWsFmp4Chunk,
+  shouldReportPlaybackHealth,
+  type StallTrackerState,
+  type WsFmp4QueueState,
+} from "../playbackHealth";
 import { FaceScopePanel } from "./FaceScopePanel";
 import { TrackingOverlay2D } from "./TrackingOverlay2D";
 
@@ -135,14 +143,26 @@ const TraderTileInner: React.FC<Props> = ({
   const [overrideBusy, setOverrideBusy] = useState(false);
   const [vlmBusy, setVlmBusy] = useState(false);
 
-  const lastProgressRef = useRef<{ ct: number; ts: number }>({ ct: -1, ts: Date.now() });
   const autoSoftCatchupRef = useRef<boolean>(settings.auto_soft_catchup);
   autoSoftCatchupRef.current = settings.auto_soft_catchup;
   const slowMoReplayRef = useRef<boolean>(false);
   const slowMoTargetEndRef = useRef<number>(0);
-  const stallCountRef = useRef<number>(0);
+  const tileVisibleRef = useRef<boolean>(true);
+  const seekCooldownUntilRef = useRef<number>(0);
+  const stallTrackerRef = useRef<StallTrackerState>({
+    lastCt: -1,
+    lastProgressMs: Date.now(),
+    isStalled: false,
+    stallCount: 0,
+  });
   const frameDeltasRef = useRef<number[]>([]);
   const qualityPrevRef = useRef<{ ts: number; total: number; dropped: number } | null>(null);
+
+  const markSeekOrRateTransition = useCallback((cooldownMs = 2500) => {
+    seekCooldownUntilRef.current = Date.now() + cooldownMs;
+    qualityPrevRef.current = null;
+    frameDeltasRef.current = [];
+  }, []);
 
   const isLive = tile.is_live || tile.is_replay_test;
   const showOverlay = settings.global_overlay_enabled && tile.overlay_enabled && isLive;
@@ -233,12 +253,12 @@ const TraderTileInner: React.FC<Props> = ({
     const onSourceOpen = () => {
       if (closed) return;
       let sb: SourceBuffer | null = null;
-      const queue: Uint8Array[] = [];
+      const wsQState: WsFmp4QueueState = { queue: [], awaitingKf: false, droppedChunks: 0 };
       let appending = false;
 
       const pump = () => {
-        if (closed || !sb || appending || sb.updating || queue.length === 0 || ms.readyState !== "open") return;
-        const next = queue.shift()!;
+        if (closed || !sb || appending || sb.updating || wsQState.queue.length === 0 || ms.readyState !== "open") return;
+        const next = wsQState.queue.shift()!;
         appending = true;
         try {
           sb.appendBuffer(next as unknown as BufferSource);
@@ -283,6 +303,7 @@ const TraderTileInner: React.FC<Props> = ({
               // Only force-jump if currentTime fell behind evicted range, or (when catchup ON) lag > 8.5s (with healthy 1.2s cushion).
               if (video.currentTime < latestStart - 0.05) {
                 video.currentTime = Math.max(latestStart, end - 1.2);
+                markSeekOrRateTransition(2500);
                 if (slowMoReplayRef.current) {
                   slowMoReplayRef.current = false;
                   setSlowMoActive(false);
@@ -290,6 +311,7 @@ const TraderTileInner: React.FC<Props> = ({
                 }
               } else if (autoSoftCatchupRef.current && !slowMoReplayRef.current && end - video.currentTime > 8.5) {
                 video.currentTime = Math.max(latestStart, end - 1.2);
+                markSeekOrRateTransition(2500);
               }
               // Keep >= 9s tail buffer so 1-click 0.5x 6s Slow-Mo Replay works instantaneously!
               if (!slowMoReplayRef.current && end - start > 24 && video.currentTime - start > 15) {
@@ -320,14 +342,7 @@ const TraderTileInner: React.FC<Props> = ({
           if (!ensureSourceBuffer(chunk)) return;
           if (chunk.length === 0) return;
           setMseActive(true);
-          setStreamStalled(false);
-          if (queue.length > 64) {
-            // Preserve index 0 if it is the ftyp/moov init segment; drop oldest excess media fragment
-            const first = queue[0];
-            const isInit = first && first.length >= 8 && first[4] === 0x66 && first[5] === 0x74 && first[6] === 0x79 && first[7] === 0x70;
-            queue.splice(isInit ? 1 : 0, 1);
-          }
-          queue.push(chunk);
+          enqueueWsFmp4Chunk(wsQState, chunk, 64);
           pump();
         };
         ws.onerror = () => {
@@ -370,18 +385,53 @@ const TraderTileInner: React.FC<Props> = ({
     };
   }, [isLive, tile.worker.running, tile.worker.restarts, tile.active_stream_url, tile.channel_id, reconnectEpoch]);
 
-  // Snap to live edge when browser tab returns to foreground
+  // Track tile viewport visibility so scrolled-off-screen tiles NEVER trigger false playback shedding!
+  useEffect(() => {
+    const el = videoBoxRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        const nextVis = Boolean(entries[0]?.isIntersecting);
+        const prevVis = tileVisibleRef.current;
+        tileVisibleRef.current = nextVis;
+        if (prevVis && !nextVis) {
+          qualityPrevRef.current = null;
+          frameDeltasRef.current = [];
+          onReportClientLag(tile.channel_id, 0, {
+            renderedFps: 0,
+            droppedPct: 0,
+            frameTimeP95Ms: 0,
+            bufferSec: 0,
+            stallCount: stallTrackerRef.current.stallCount,
+            visible: false,
+          });
+        } else if (!prevVis && nextVis) {
+          markSeekOrRateTransition(2500);
+        }
+      },
+      { threshold: 0.05 }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [tile.channel_id, onReportClientLag, markSeekOrRateTransition]);
+
+  // Snap to live edge when browser tab returns to foreground (with 2.5s health cooldown!)
   useEffect(() => {
     if (!isLive) return;
     const onVis = () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        qualityPrevRef.current = null;
+        frameDeltasRef.current = [];
+        return;
+      }
+      markSeekOrRateTransition(2500);
       const v = videoRef.current;
       if (!v) return;
-      const t = getSafeLiveEdgeTime(v, 0.12);
+      const t = getSafeLiveEdgeTime(v, 0.85);
       if (t !== null) {
         try {
           v.currentTime = t;
-          v.playbackRate = 1.0;
+          if (!slowMoReplayRef.current) v.playbackRate = 1.0;
           if (v.paused) v.play().catch(() => {});
         } catch {
           // ignore
@@ -390,24 +440,25 @@ const TraderTileInner: React.FC<Props> = ({
     };
     document.addEventListener("visibilitychange", onVis);
     return () => document.removeEventListener("visibilitychange", onVis);
-  }, [isLive]);
+  }, [isLive, markSeekOrRateTransition]);
 
   // In-place live-edge seek on global Sync signal
   useEffect(() => {
     if (!syncSignal || !isLive) return;
     const v = videoRef.current;
     if (!v) return;
-    const t = getSafeLiveEdgeTime(v, 0.12);
+    const t = getSafeLiveEdgeTime(v, 0.85);
     if (t !== null) {
       try {
+        markSeekOrRateTransition(2500);
         v.currentTime = t;
-        v.playbackRate = 1.0;
+        if (!slowMoReplayRef.current) v.playbackRate = 1.0;
         if (v.paused) v.play().catch(() => {});
       } catch {
         // ignore
       }
     }
-  }, [syncSignal, isLive]);
+  }, [syncSignal, isLive, markSeekOrRateTransition]);
 
   // Sync <video> muted & multi-stream soft-limited volume strictly with per-tab local audio state
   useEffect(() => {
@@ -471,6 +522,7 @@ const TraderTileInner: React.FC<Props> = ({
   const exitSlowMoReplay = useCallback(() => {
     slowMoReplayRef.current = false;
     setSlowMoActive(false);
+    markSeekOrRateTransition(2500);
     const v = videoRef.current;
     if (v) {
       v.playbackRate = 1.0;
@@ -484,7 +536,7 @@ const TraderTileInner: React.FC<Props> = ({
       }
       if (v.paused && v.readyState >= 2) v.play().catch(() => {});
     }
-  }, []);
+  }, [markSeekOrRateTransition]);
 
   const triggerSlowMoReplay = useCallback(() => {
     const v = videoRef.current;
@@ -497,6 +549,7 @@ const TraderTileInner: React.FC<Props> = ({
     slowMoTargetEndRef.current = bEnd;
     slowMoReplayRef.current = true;
     setSlowMoActive(true);
+    markSeekOrRateTransition(2500);
     try {
       v.currentTime = targetStart;
       v.playbackRate = 0.5;
@@ -505,77 +558,118 @@ const TraderTileInner: React.FC<Props> = ({
       slowMoReplayRef.current = false;
       setSlowMoActive(false);
     }
-  }, []);
+  }, [markSeekOrRateTransition]);
 
-  // Real frame-progress watchdog + real playback FPS / drop-rate / P95 monitor + gentle Soft-Catchup
+  // Reset stall counter ONLY when switching stream/channel/reconnecting (NEVER on streamStalled state flips!)
+  useEffect(() => {
+    stallTrackerRef.current = {
+      lastCt: -1,
+      lastProgressMs: Date.now(),
+      isStalled: false,
+      stallCount: 0,
+    };
+    qualityPrevRef.current = null;
+    frameDeltasRef.current = [];
+    setStreamStalled(false);
+  }, [isLive, tile.channel_id, reconnectEpoch, tile.worker.restarts]);
+
+  // Real frame-progress watchdog + true presented FPS / drop-rate / P95 monitor + gentle Soft-Catchup
   useEffect(() => {
     if (!isLive) return;
-    lastProgressRef.current = { ct: -1, ts: Date.now() };
-    qualityPrevRef.current = null;
-    stallCountRef.current = 0;
     const id = window.setInterval(() => {
       const v = videoRef.current;
       if (!v || v.buffered.length === 0) return;
 
       const now = Date.now();
       const ct = v.currentTime;
-      if (Math.abs(ct - lastProgressRef.current.ct) > 0.04) {
-        lastProgressRef.current = { ct, ts: now };
-        setStreamStalled(false);
-      } else if (!document.hidden && mseActive && now - lastProgressRef.current.ts > 5500) {
-        if (!streamStalled) stallCountRef.current += 1;
-        setStreamStalled(true);
-      }
-
       const lastIdx = v.buffered.length - 1;
       const latestStart = v.buffered.start(lastIdx);
       const end = v.buffered.end(lastIdx);
       const lag = Math.max(0, end - ct);
       setClientLag(Number(lag.toFixed(2)));
 
-      // Measure real browser rendered FPS, dropped-frame %, and P95 frame time!
-      let metrics: PlaybackMetrics | undefined;
-      const q = typeof v.getVideoPlaybackQuality === "function" ? v.getVideoPlaybackQuality() : null;
-      if (q && !document.hidden) {
-        const prev = qualityPrevRef.current;
-        if (prev && now - prev.ts >= 700) {
-          const dtS = (now - prev.ts) / 1000;
-          const dTotal = Math.max(0, q.totalVideoFrames - prev.total);
-          const dDrop = Math.max(0, q.droppedVideoFrames - prev.dropped);
-          const fps = Number((dTotal / dtS).toFixed(1));
-          const dropPct = dTotal > 0 ? Number(((dDrop / dTotal) * 100).toFixed(1)) : 0;
-          const deltas = frameDeltasRef.current;
-          let p95 = fps > 1 ? Number((1000 / fps).toFixed(1)) : 0;
-          if (deltas.length >= 5) {
-            const sorted = [...deltas].sort((a, b) => a - b);
-            p95 = Number(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))].toFixed(1));
-          }
-          metrics = {
-            renderedFps: fps,
-            droppedPct: dropPct,
-            frameTimeP95Ms: p95,
-            bufferSec: Number(lag.toFixed(2)),
-            stallCount: stallCountRef.current,
-          };
-          setPlaybackMetrics(metrics);
-        }
-        qualityPrevRef.current = { ts: now, total: q.totalVideoFrames, dropped: q.droppedVideoFrames };
-      }
-
-      onReportClientLag(tile.channel_id, lag, metrics);
-
-      // Auto-finish 0.5x slow-mo replay cleanly once it passes the replay window target
+      // 1. Isolate 0.5x slow-mo replay BEFORE reporting health metrics so it NEVER sheds other tiles!
       if (slowMoReplayRef.current) {
+        qualityPrevRef.current = null;
+        frameDeltasRef.current = [];
+        onReportClientLag(tile.channel_id, lag, {
+          renderedFps: 0,
+          droppedPct: 0,
+          frameTimeP95Ms: 0,
+          bufferSec: Number(lag.toFixed(2)),
+          stallCount: stallTrackerRef.current.stallCount,
+          visible: false,
+        });
         if (ct >= slowMoTargetEndRef.current - 0.15 || ct >= end - 0.35) {
           exitSlowMoReplay();
         }
         return;
       }
 
+      // 2. Track stalls strictly via mutable ref (NEVER resets stallCount when streamStalled toggles!)
+      const stRes = advanceStallState(stallTrackerRef.current, ct, now, {
+        mseActive,
+        hidden: document.hidden || !tileVisibleRef.current,
+        paused: v.paused,
+        slowMoActive: false,
+      });
+      if (stRes.changed) {
+        setStreamStalled(stRes.stalled);
+      }
+
+      // 3. Measure true presented FPS (total - dropped) ONLY when visible, playing >=0.95x & outside seek cooldown!
+      const reportable = shouldReportPlaybackHealth({
+        slowMoActive: false,
+        paused: v.paused,
+        playbackRate: v.playbackRate,
+        tileVisible: tileVisibleRef.current,
+        documentHidden: document.hidden,
+        nowMs: now,
+        seekCooldownUntilMs: seekCooldownUntilRef.current,
+      });
+
+      let metrics: PlaybackMetrics | undefined;
+      const q = typeof v.getVideoPlaybackQuality === "function" ? v.getVideoPlaybackQuality() : null;
+      if (reportable && q) {
+        const curSample = { ts: now, total: q.totalVideoFrames, dropped: q.droppedVideoFrames };
+        const prev = qualityPrevRef.current;
+        if (prev) {
+          const computed = computePresentedPlaybackMetrics(
+            prev,
+            curSample,
+            frameDeltasRef.current,
+            lag,
+            stRes.stallCount
+          );
+          if (computed) {
+            metrics = computed;
+            setPlaybackMetrics(computed);
+          }
+        }
+        qualityPrevRef.current = curSample;
+      } else {
+        qualityPrevRef.current = null;
+        frameDeltasRef.current = [];
+        if (!tileVisibleRef.current || document.hidden || v.paused || v.playbackRate < 0.95) {
+          metrics = {
+            renderedFps: 0,
+            droppedPct: 0,
+            frameTimeP95Ms: 0,
+            bufferSec: Number(lag.toFixed(2)),
+            stallCount: stRes.stallCount,
+            visible: false,
+          };
+        }
+      }
+
+      onReportClientLag(tile.channel_id, lag, metrics);
+
+      // 4. Gentle soft-catchup (respects toggle; keeps healthy 1.2s cushion + marks post-seek cooldown!)
       if (settings.auto_soft_catchup) {
         if (lag > 8.5) {
           v.currentTime = Math.max(latestStart, end - 1.2);
           v.playbackRate = 1.0;
+          markSeekOrRateTransition(2500);
         } else if (lag > 2.5) {
           v.playbackRate = 1.06;
         } else if (lag < 1.0 && v.playbackRate !== 1.0) {
@@ -584,13 +678,14 @@ const TraderTileInner: React.FC<Props> = ({
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [isLive, mseActive, streamStalled, tile.channel_id, settings.auto_soft_catchup, onReportClientLag, exitSlowMoReplay]);
+  }, [isLive, mseActive, tile.channel_id, settings.auto_soft_catchup, onReportClientLag, exitSlowMoReplay, markSeekOrRateTransition]);
 
   const handleInstantSync = async () => {
     const v = videoRef.current;
     if (v) {
-      const t = getSafeLiveEdgeTime(v, 0.12);
+      const t = getSafeLiveEdgeTime(v, 0.85);
       if (t !== null) {
+        markSeekOrRateTransition(2500);
         v.currentTime = t;
         v.playbackRate = 1.0;
       }

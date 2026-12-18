@@ -129,6 +129,7 @@ export interface WorkerHealth {
   circuit_open: boolean;
   degraded_level: number;
   cv_fps: number;
+  source_fps?: number | null;
   playback_fps?: number | null;
   dropped_pct?: number | null;
   frame_time_p95_ms?: number | null;
@@ -138,10 +139,12 @@ export interface WorkerHealth {
 
 export interface PlaybackMetrics {
   renderedFps: number;
+  sourceFps?: number;
   droppedPct: number;
   frameTimeP95Ms: number;
   bufferSec: number;
   stallCount: number;
+  visible?: boolean;
 }
 
 export interface SubHostState {

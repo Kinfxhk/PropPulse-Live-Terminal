@@ -150,6 +150,7 @@ class WorkerHealth(BaseModel):
     circuit_open: bool = False
     degraded_level: int = 0  # 0=full, 1=reduced_fps, 2=audio_ocr_only, 3=watch_only
     cv_fps: float = 0.0
+    source_fps: float | None = None
     playback_fps: float | None = None
     dropped_pct: float | None = None
     frame_time_p95_ms: float | None = None

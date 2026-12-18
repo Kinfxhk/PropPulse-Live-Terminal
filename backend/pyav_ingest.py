@@ -55,41 +55,126 @@ def parse_adts_header(raw: bytes) -> tuple[int, int, int] | None:
     return (aot, sr_idx, ch_cfg)
 
 
+def moof_has_video_keyframe(moof: bytes) -> bool:
+    """ISO 14496-12 check: does this moof's video track (track 1) start with an IDR sync sample?"""
+    pos = 8
+    n = len(moof)
+    while pos + 8 <= n:
+        sz = struct.unpack(">I", moof[pos : pos + 4])[0]
+        bt = moof[pos + 4 : pos + 8]
+        if sz < 8 or pos + sz > n:
+            break
+        if bt == b"traf":
+            tpos = pos + 8
+            tend = pos + sz
+            track_id: int | None = None
+            def_flags = 0
+            first_flags: int | None = None
+            while tpos + 8 <= tend:
+                tsz = struct.unpack(">I", moof[tpos : tpos + 4])[0]
+                tbt = moof[tpos + 4 : tpos + 8]
+                if tsz < 8 or tpos + tsz > tend:
+                    break
+                body = moof[tpos + 8 : tpos + tsz]
+                if tbt == b"tfhd" and len(body) >= 8:
+                    tf_flags = int.from_bytes(body[1:4], "big")
+                    track_id = struct.unpack(">I", body[4:8])[0]
+                    off = 8
+                    if tf_flags & 0x01:
+                        off += 8
+                    if tf_flags & 0x02:
+                        off += 4
+                    if tf_flags & 0x08:
+                        off += 4
+                    if tf_flags & 0x10:
+                        off += 4
+                    if (tf_flags & 0x20) and off + 4 <= len(body):
+                        def_flags = struct.unpack(">I", body[off : off + 4])[0]
+                elif tbt == b"trun" and len(body) >= 8:
+                    tr_flags = int.from_bytes(body[1:4], "big")
+                    off = 8
+                    if tr_flags & 0x001:
+                        off += 4
+                    if (tr_flags & 0x004) and off + 4 <= len(body):
+                        first_flags = struct.unpack(">I", body[off : off + 4])[0]
+                    elif tr_flags & 0x400:
+                        if tr_flags & 0x100:
+                            off += 4
+                        if tr_flags & 0x200:
+                            off += 4
+                        if off + 4 <= len(body):
+                            first_flags = struct.unpack(">I", body[off : off + 4])[0]
+                tpos += tsz
+            if track_id == 1:
+                eff = first_flags if first_flags is not None else def_flags
+                return (eff & 0x00010000) == 0
+        pos += sz
+    return False
+
+
 class _AtomicFragmentQueue:
     """
-    Bounded ISO-BMFF fragment queue that NEVER corrupts MP4 boxes under backpressure:
-    - Init segments (`ftyp` + `moov`) are pinned and NEVER dropped.
-    - Media items are complete atomic (`moof` + `mdat`) fragments.
-    - When full, drops ONLY the oldest non-init complete fragment so downstream
-      `ChannelFMP4Buffer` & browser MSE NEVER encounter sliced/corrupted boxes!
+    Bounded ISO-BMFF GOP/IDR-aware fragment queue that NEVER corrupts MP4 boxes or emits
+    leading non-IDR orphan fragments under backpressure:
+    - Init segments (`ftyp` + `moov`) are pinned and NEVER dropped (latest init preserved).
+    - Media items are complete atomic (`moof` + `mdat`) fragments tagged with `is_kf`.
+    - When full, evicts an ENTIRE oldest GOP up to the next IDR keyframe fragment; if no
+      second IDR is yet queued (very long GOP), drains stale media and latches `_awaiting_kf`
+      so playback cleanly resumes strictly on the next decodable IDR fragment!
     """
 
     def __init__(self, max_fragments: int = 48) -> None:
         self.max_fragments = max(4, int(max_fragments))
         self._cond = threading.Condition()
-        self._items: deque[tuple[bool, bytes]] = deque()  # (is_init, payload)
+        self._items: deque[tuple[bool, bool, bytes]] = deque()  # (is_init, is_kf, payload)
         self._closed = False
+        self._awaiting_kf = False
         self.dropped_fragments: int = 0
 
-    def put_fragment(self, payload: bytes, *, is_init: bool = False) -> None:
+    def put_fragment(self, payload: bytes, *, is_init: bool = False, is_kf: bool = False) -> None:
         if not payload:
             return
         with self._cond:
             if self._closed:
                 return
-            if not is_init and len(self._items) >= self.max_fragments:
-                # Evict oldest non-init complete fragment; NEVER evict ftyp+moov init!
-                evicted = False
-                for idx, (item_init, _) in enumerate(self._items):
-                    if not item_init:
-                        del self._items[idx]
-                        self.dropped_fragments += 1
-                        evicted = True
+            if is_init:
+                # Keep newest init segment pinned; clear any superseded older init + stale pre-init media
+                self._items = deque([(True, True, payload)])
+                self._awaiting_kf = False
+                self._cond.notify()
+                return
+
+            if self._awaiting_kf:
+                if not is_kf:
+                    self.dropped_fragments += 1
+                    return
+                self._awaiting_kf = False
+
+            media_indices = [i for i, (it_init, _, _) in enumerate(self._items) if not it_init]
+            if len(self._items) >= self.max_fragments and media_indices:
+                # Find the start of the NEXT GOP (second IDR in media queue) so we evict an ENTIRE GOP cleanly!
+                first_m = media_indices[0]
+                next_kf_idx: int | None = None
+                for idx in media_indices[1:]:
+                    if self._items[idx][1]:  # is_kf == True
+                        next_kf_idx = idx
                         break
-                if not evicted:
-                    # Queue only contains init segments (rare) -> allow append cleanly
-                    pass
-            self._items.append((is_init, payload))
+
+                if next_kf_idx is not None:
+                    # Drop whole oldest GOP [first_m .. next_kf_idx - 1]; queue head is guaranteed IDR!
+                    to_drop = set(range(first_m, next_kf_idx))
+                    self.dropped_fragments += len(to_drop)
+                    self._items = deque(item for i, item in enumerate(self._items) if i not in to_drop)
+                else:
+                    # Single long GOP filled the whole queue -> drop stale media, preserve pinned init, resync on IDR!
+                    self.dropped_fragments += len(media_indices)
+                    self._items = deque(item for item in self._items if item[0])
+                    if not is_kf:
+                        self.dropped_fragments += 1
+                        self._awaiting_kf = True
+                        return
+
+            self._items.append((False, bool(is_kf), payload))
             self._cond.notify()
 
     def get(self, timeout: float = 0.5) -> bytes | None:
@@ -102,7 +187,7 @@ class _AtomicFragmentQueue:
                 if rem <= 0:
                     raise queue.Empty()
                 self._cond.wait(timeout=rem)
-            _, payload = self._items.popleft()
+            _, _, payload = self._items.popleft()
             return payload
 
     def close(self) -> None:
@@ -169,7 +254,8 @@ class _QueueSinkStream(io.RawIOBase):
                 self._pending_moof = box
             elif box_type == b"mdat":
                 if self._pending_moof:
-                    self._q.put_fragment(self._pending_moof + box, is_init=False)
+                    is_kf = moof_has_video_keyframe(self._pending_moof)
+                    self._q.put_fragment(self._pending_moof + box, is_init=False, is_kf=is_kf)
                     self._pending_moof = b""
             # Standalone trailer/metadata boxes (mfra/free/sidx) skipped cleanly without breaking pairing
 
@@ -202,6 +288,7 @@ def run_pyav_single_ingest(
     on_video_frame: Callable[[np.ndarray, int, float], None],
     on_audio_pcm: Callable[[bytes, int], None],
     on_engine_ready: Callable[[str], None],
+    on_source_fps: Callable[[float], None] | None = None,
 ) -> tuple[bool, int, str]:
     """
     Attempt single-connection PyAV zero-reencode ingest.
@@ -249,6 +336,17 @@ def run_pyav_single_ingest(
     v_codec = (in_v.codec_context.name or "").lower()
     a_codec = (in_a.codec_context.name or "").lower() if in_a else None
     v_width = int(in_v.codec_context.width or 0)
+    detected_src_fps = 30.0
+    try:
+        rate = in_v.average_rate or in_v.guessed_rate
+        if rate is not None:
+            rf = float(rate)
+            if 5.0 <= rf <= 120.0:
+                detected_src_fps = round(rf, 1)
+                if on_source_fps is not None:
+                    on_source_fps(detected_src_fps)
+    except Exception:
+        pass
 
     # Zero-reencode copy path strictly requires MSE-compatible H.264 (<=1080p) + AAC (or no audio)
     if v_codec != "h264" or v_width > 1920 or (a_codec is not None and a_codec != "aac"):
@@ -495,6 +593,7 @@ def run_pyav_single_ingest(
         v_tap_drop_until_kf = False
         wall_start = time.monotonic()
         first_media_s: float | None = None
+        loop_media_offset_s = 0.0
         last_media_s = 0.0
 
         while not stop_event.is_set() and not resync_live_event.is_set():
@@ -511,13 +610,14 @@ def run_pyav_single_ingest(
                 raw_pts_s = float(pkt.pts if pkt.pts is not None else pkt.dts) * tb
                 if first_media_s is None:
                     first_media_s = raw_pts_s
-                media_s = max(0.0, raw_pts_s - first_media_s)
+                loop_rel_s = max(0.0, raw_pts_s - first_media_s)
+                media_s = loop_media_offset_s + loop_rel_s
                 pts_ms = int(media_s * 1000)
                 last_media_s = media_s
 
                 # Real-time 1.0x pacing for local replay files (equivalent to ffmpeg -re)
                 if is_local_file and is_vid:
-                    target_wall = wall_start + media_s
+                    target_wall = wall_start + loop_rel_s
                     sleep_s = target_wall - time.monotonic()
                     if 0.005 < sleep_s < 1.5:
                         time.sleep(sleep_s)
@@ -638,20 +738,27 @@ def run_pyav_single_ingest(
                             pass
                         aac_bsf = av.BitStreamFilterContext("aac_adtstoasc", in_a) if in_a else None
                     in_c.seek(0)
-                    loop_v_offset = last_v_dts_out + max(1, int(0.04 / float(in_v.time_base or 1 / 90000)))
+                    v_tb = float(in_v.time_base or (1.0 / 90000.0))
+                    v_frame_dt = max(1, int(round((1.0 / max(1.0, detected_src_fps)) / max(1e-6, v_tb))))
+                    loop_v_offset = last_v_dts_out + v_frame_dt
                     if in_a:
-                        loop_a_offset = last_a_dts_out + max(1, int(0.025 / float(in_a.time_base or 1 / 48000)))
+                        a_tb = float(in_a.time_base or (1.0 / 48000.0))
+                        a_sr_loop = max(8000, int(in_a.codec_context.sample_rate or 48000))
+                        a_frame_dt = max(1, int(round((1024.0 / a_sr_loop) / max(1e-6, a_tb))))
+                        loop_a_offset = last_a_dts_out + a_frame_dt
                     base_v_dts = None
                     base_a_dts = None
                     first_media_s = None
+                    loop_media_offset_s = last_media_s + (1.0 / max(1.0, detected_src_fps))
                     last_heartbeat_s = -10.0
                     last_sink_flush_s = -10.0
                     v_tap_drop_until_kf = False
                     try:
-                        v_dec_q.put_nowait(("RESET", b"", True, None, None, 0.0))
+                        v_dec_q.put_nowait(("RESET", b"", True, None, None, loop_media_offset_s))
                     except queue.Full:
                         pass
-                    wall_start = time.monotonic() - last_media_s
+                    # Reset pacing anchor to NOW since `loop_rel_s` restarts at 0.0 on the new loop!
+                    wall_start = time.monotonic()
                     continue
                 except Exception:
                     break
