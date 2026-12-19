@@ -371,15 +371,8 @@ class SharedASRHub:
         t_wait0 = time.monotonic()
         try:
             with self._infer_lock:
-                model = self._ensure_loaded()
-                if model is None:
-                    return {
-                        "text": "",
-                        "language": language_hint or "en",
-                        "confidence": 0.0,
-                        "ms": int((time.monotonic() - t0) * 1000),
-                        "error": self._load_error or "asr_model_unavailable",
-                    }
+                # Count only time spent waiting for the inference lock.
+                # Cold model load happens after this check and must not look like a stale queue.
                 queue_wait_s = time.monotonic() - t_wait0
                 queue_wait_ms = queue_wait_s * 1000.0
                 if queue_wait_s > STALE_QUEUE_DROP_S:
@@ -393,6 +386,16 @@ class SharedASRHub:
                         "ms": int((time.monotonic() - t0) * 1000),
                         "queue_wait_ms": int(queue_wait_ms),
                         "dropped": "stale_queue_timeout",
+                    }
+
+                model = self._ensure_loaded()
+                if model is None:
+                    return {
+                        "text": "",
+                        "language": language_hint or "en",
+                        "confidence": 0.0,
+                        "ms": int((time.monotonic() - t0) * 1000),
+                        "error": self._load_error or "asr_model_unavailable",
                     }
 
                 lang_arg = language_hint if language_hint in ("en", "es", "pt", "zh", "yue") else None

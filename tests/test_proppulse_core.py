@@ -1991,6 +1991,53 @@ class TestPropPulseCore(unittest.TestCase):
 
 
 
+    def test_39_cold_model_load_is_not_treated_as_stale_queue(self):
+        """A slow first model load must still transcribe; only waiting for the inference lock is queue wait."""
+        import time
+        import numpy as np
+        from backend.asr_hub import SharedASRHub
+
+        cap = {
+            "preferred": "faster-whisper",
+            "available": ["faster-whisper"],
+            "device": "cpu",
+            "compute_type": "int8",
+            "apple_silicon": True,
+        }
+
+        class SlowLoadModel:
+            def transcribe(self, audio, **kwargs):
+                class Seg:
+                    text = "cold load ok"
+                    no_speech_prob = 0.0
+                    compression_ratio = 1.0
+                    avg_logprob = -0.2
+
+                class Info:
+                    language = "en"
+                    language_probability = 0.9
+
+                return [Seg()], Info()
+
+        hub = SharedASRHub(model_name="large-v3-turbo", engine="faster-whisper", cap=cap)
+
+        def slow_load():
+            time.sleep(4.7)
+            hub._model = SlowLoadModel()
+            hub._backend_active = "faster-whisper(cpu)"
+            hub._batched_model = None
+            return hub._model
+
+        hub._ensure_loaded = slow_load
+        pcm = (np.sin(np.linspace(0, 40, 16000)) * 8000).astype(np.int16).tobytes()
+        out = hub.transcribe_pcm16_sync(pcm, "en")
+        self.assertEqual(out.get("text"), "cold load ok")
+        self.assertNotEqual(out.get("dropped"), "stale_queue_timeout")
+        self.assertLess(out.get("queue_wait_ms", 0), 1000)
+        self.assertEqual(hub._pending_chunks, 0)
+
+
+
 
 if __name__ == "__main__":
     unittest.main()
