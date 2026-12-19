@@ -3594,6 +3594,7 @@ async def api_add_custom_channel(req: CustomChannelCreate):
     is_live = True
     is_upcoming = False
     live_title: str | None = None
+    viewer_count: int | None = None
     stream_url = req.url
     stream_start_utc: str | None = None
     if state.offline and eff_platform in ("youtube", "twitch", "kick", "x"):
@@ -3603,6 +3604,11 @@ async def api_add_custom_channel(req: CustomChannelCreate):
             is_live = True
             stream_url = str(probe.get("url") or req.url)
             live_title = probe.get("title") or None
+            if probe.get("viewer_count") is not None:
+                try:
+                    viewer_count = int(probe["viewer_count"])
+                except Exception:
+                    viewer_count = None
             stream_start_utc = probe.get("start_timestamp_utc")
         else:
             err_lc = str(probe.get("error") or "").lower()
@@ -3643,6 +3649,7 @@ async def api_add_custom_channel(req: CustomChannelCreate):
             platforms=[eff_platform],
             active_stream_url=stream_url if is_live else req.url,
             live_title=live_title,
+            viewer_count=viewer_count,
             stream_start_utc=stream_start_utc,
             language=req.language,
             prop_firms=req.prop_firms,

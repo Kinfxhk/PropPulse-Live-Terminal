@@ -2409,9 +2409,11 @@ class TestPropPulseCore(unittest.TestCase):
         self.assertTrue(p_bull_w["long_entry"])
         self.assertFalse(p_bull_w["short_entry"])
 
-        # 4. OCR ticker priority: TradingView header outranks unanchored DOM/bottom watchlist
-        ocr_tv = ocr.parse_text_fields(t_dom="SPY QQQ watchlist", t_top="NVDA · 5 · NASDAQ")
+        # 4. OCR ticker priority: TradingView header outranks unanchored DOM/bottom watchlist; unsigned prices never become unlabeled PnL
+        ocr_tv = ocr.parse_text_fields(t_dom="SPY QQQ watchlist $46,921.50 HK$341.00", t_top="NVDA · 5 · NASDAQ")
         self.assertEqual(ocr_tv["ticker"], "NVDA")
+        self.assertIsNone(ocr_tv["pnl_usd"])
+        self.assertIsNone(ocr_tv["pnl_text"])
         ocr_tv2 = ocr.parse_text_fields(t_dom="", t_bottom="SPY", t_top="NVDA · 5 · NASDAQ")
         self.assertEqual(ocr_tv2["ticker"], "NVDA")
 

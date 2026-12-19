@@ -152,7 +152,15 @@ PNL_EXCLUDE_PREFIX = re.compile(
     r"\b(?:BALANCE|BAL|EQUITY|THRESHOLD|TRAILING|MAX\s*LOSS|DLL|MLL|ACCOUNT|COMBINE|EVAL|FUNDED|BUYING\s*POWER|MARGIN|CASH|PRICE|COST|ONLY|WIN|FREE)\s*[:=]?\s*$",
     re.IGNORECASE,
 )
-PNL_UNLABELED_PATTERN = re.compile(rf"({_AMT})", re.IGNORECASE)
+# Unlabeled PnL fallback requires an explicit sign (`+$`, `-$`, `$-`, `($...)`) so unsigned asset prices
+# like BTC `$46,921.50` or NVDA `$141.22` or Tencent `HK$341.00` are NEVER misread as P&L!
+_SIGNED_AMT = (
+    r"(?:\(\s*(?:HK\$|NT\$|R\$|[€£$¥])?\s*\d+(?:[,\.]\d{3})*(?:[.,]\d{1,2})?\s*\)"
+    r"|[+-]\s*(?:HK\$|NT\$|R\$|[€£$¥])\s*\d+(?:[,\.]\d{3})*(?:[.,]\d{1,2})?(?![0-9KkMm])"
+    r"|(?:HK\$|NT\$|R\$|[€£$¥])\s*[+-]\s*\d+(?:[,\.]\d{3})*(?:[.,]\d{1,2})?(?![0-9KkMm])"
+    r"|[+-]\s*\d+(?:,\d{3})*(?:\.\d{1,2})?\s*(?:USDT|USDC)\b)"
+)
+PNL_UNLABELED_PATTERN = re.compile(rf"({_SIGNED_AMT})", re.IGNORECASE)
 # Kept for backwards-compatibility with tests that import PNL_PATTERN directly
 PNL_PATTERN = PNL_LABELED_PATTERN
 
