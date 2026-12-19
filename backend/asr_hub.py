@@ -64,15 +64,115 @@ HALLUCINATION_PHRASES = {
 
 MAX_PENDING_CHUNKS = 8
 STALE_QUEUE_DROP_S = 4.5
+VALID_ASR_ENGINES = {"auto", "faster-whisper", "mlx-whisper"}
+
+MLX_WHISPER_REPOS: dict[str, str] = {
+    "tiny": "mlx-community/whisper-tiny-mlx",
+    "tiny.en": "mlx-community/whisper-tiny.en-mlx",
+    "base": "mlx-community/whisper-base-mlx",
+    "base.en": "mlx-community/whisper-base.en-mlx",
+    "small": "mlx-community/whisper-small-mlx",
+    "small.en": "mlx-community/whisper-small.en-mlx",
+    "medium": "mlx-community/whisper-medium-mlx",
+    "large-v3": "mlx-community/whisper-large-v3-mlx",
+    "large-v3-turbo": "mlx-community/whisper-large-v3-turbo",
+}
+
+
+def resolve_mlx_whisper_repo(model_name: str) -> str:
+    return MLX_WHISPER_REPOS.get(model_name, f"mlx-community/whisper-{model_name}-mlx")
+
+
+def resolve_asr_engine_plan(
+    requested_engine: str,
+    cap: dict[str, Any],
+) -> tuple[str, str | None, str | None]:
+    """
+    Resolve `(target_engine, fallback_code, fallback_reason)` from user choice & detected host capability.
+    - `auto` preserves the existing behavior (`cap['preferred']`: faster-whisper if installed, else first available).
+    - `faster-whisper` selects faster-whisper across all platforms, falling back to mlx-whisper on Apple Silicon only if faster-whisper is missing.
+    - `mlx-whisper` selects mlx-whisper strictly on Apple Silicon when installed; otherwise clearly falls back to faster-whisper with an explicit reason.
+    """
+    req = str(requested_engine or "auto").strip().lower()
+    if req not in VALID_ASR_ENGINES:
+        req = "auto"
+
+    avail = list(cap.get("available") or [])
+    apple_silicon = bool(cap.get("apple_silicon", False))
+    preferred = str(cap.get("preferred") or "none")
+    has_fw = "faster-whisper" in avail
+    has_mlx = apple_silicon and ("mlx-whisper" in avail)
+
+    if req == "auto":
+        if preferred == "mlx-whisper" and has_mlx:
+            return ("mlx-whisper", None, None)
+        if has_fw or preferred == "faster-whisper":
+            return ("faster-whisper", None, None)
+        if has_mlx:
+            return ("mlx-whisper", None, None)
+        return ("none", None, None)
+
+    if req == "faster-whisper":
+        if has_fw:
+            return ("faster-whisper", None, None)
+        if has_mlx:
+            return (
+                "mlx-whisper",
+                "faster_whisper_not_installed",
+                "未安裝 faster-whisper，已自動回退至 mlx-whisper",
+            )
+        return (
+            "none",
+            "faster_whisper_not_installed",
+            "未安裝 faster-whisper，且無可用本機回退引擎",
+        )
+
+    # req == "mlx-whisper"
+    if not apple_silicon:
+        if has_fw:
+            return (
+                "faster-whisper",
+                "mlx_requires_apple_silicon",
+                "mlx-whisper 僅支援 Apple Silicon，已自動回退至 faster-whisper",
+            )
+        return (
+            "none",
+            "mlx_requires_apple_silicon",
+            "mlx-whisper 僅支援 Apple Silicon，且未安裝 faster-whisper 回退引擎",
+        )
+    if not has_mlx:
+        if has_fw:
+            return (
+                "faster-whisper",
+                "mlx_not_installed",
+                "未安裝 mlx-whisper（請執行 pip install -r requirements-macos-optional.txt），已自動回退至 faster-whisper",
+            )
+        return (
+            "none",
+            "mlx_not_installed",
+            "未安裝 mlx-whisper，且未安裝 faster-whisper 回退引擎",
+        )
+    return ("mlx-whisper", None, None)
 
 
 class SharedASRHub:
-    def __init__(self, model_name: str = "base"):
+    def __init__(
+        self,
+        model_name: str = "base",
+        engine: str = "auto",
+        cap: dict[str, Any] | None = None,
+    ):
         self.model_name = model_name
-        self.cap = detect_asr_capability()
+        self.requested_engine = engine if engine in VALID_ASR_ENGINES else "auto"
+        self.cap = dict(cap) if cap is not None else dict(detect_asr_capability())
         self._model: Any = None
         self._batched_model: Any = None
-        self._backend_active: str = self.cap["preferred"]
+        target, fb_code, fb_reason = resolve_asr_engine_plan(self.requested_engine, self.cap)
+        self._target_engine: str = target
+        self._active_engine: str = target
+        self._backend_active: str = target
+        self._fallback_code: str | None = fb_code
+        self._fallback_reason: str | None = fb_reason
         self._load_lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._stats_lock = threading.Lock()
@@ -92,19 +192,54 @@ class SharedASRHub:
             "pending_chunks": 0,
             "vad_backend": "silero_onnx",
             "backend": self._backend_active,
+            "requested_engine": self.requested_engine,
+            "active_engine": self._active_engine,
+            "fallback_active": bool(self._fallback_code),
+            "fallback_code": self._fallback_code,
+            "fallback_reason": self._fallback_reason,
+            "apple_silicon": bool(self.cap.get("apple_silicon", False)),
+            "available_engines": list(self.cap.get("available") or []),
             "model": model_name,
         }
 
+    def _sync_engine_stats_locked(self) -> None:
+        with self._stats_lock:
+            self.stats["model"] = self.model_name
+            self.stats["backend"] = self._backend_active
+            self.stats["requested_engine"] = self.requested_engine
+            self.stats["active_engine"] = self._active_engine
+            self.stats["fallback_active"] = bool(self._fallback_code)
+            self.stats["fallback_code"] = self._fallback_code
+            self.stats["fallback_reason"] = self._fallback_reason
+            self.stats["apple_silicon"] = bool(self.cap.get("apple_silicon", False))
+            self.stats["available_engines"] = list(self.cap.get("available") or [])
+
+    def configure(self, *, model_name: str | None = None, engine: str | None = None) -> None:
+        new_model = self.model_name if model_name is None else model_name
+        new_engine = self.requested_engine if engine is None else (engine if engine in VALID_ASR_ENGINES else "auto")
+        if new_model == self.model_name and new_engine == self.requested_engine:
+            return
+        with self._infer_lock:
+            with self._load_lock:
+                self.model_name = new_model
+                self.requested_engine = new_engine
+                self._model = None
+                self._batched_model = None
+                self._load_error = None
+                target, fb_code, fb_reason = resolve_asr_engine_plan(self.requested_engine, self.cap)
+                self._target_engine = target
+                self._active_engine = target
+                self._backend_active = target
+                self._fallback_code = fb_code
+                self._fallback_reason = fb_reason
+                self._sync_engine_stats_locked()
+                gc.collect()
+
     def set_model(self, model_name: str) -> None:
-        if model_name != self.model_name:
-            with self._infer_lock:
-                with self._load_lock:
-                    self.model_name = model_name
-                    self._model = None
-                    self._batched_model = None
-                    self._load_error = None
-                    self.stats["model"] = model_name
-                    gc.collect()
+        self.configure(model_name=model_name)
+
+    def set_engine(self, engine: str) -> None:
+        self.configure(engine=engine)
 
     def _ensure_loaded(self) -> Any:
         if self._model is not None:
@@ -112,19 +247,36 @@ class SharedASRHub:
         with self._load_lock:
             if self._model is not None:
                 return self._model
-            if self.cap["preferred"] == "mlx-whisper":
+            target, fb_code, fb_reason = resolve_asr_engine_plan(self.requested_engine, self.cap)
+            self._target_engine = target
+            self._fallback_code = fb_code
+            self._fallback_reason = fb_reason
+
+            if target == "mlx-whisper":
                 try:
                     import mlx_whisper  # noqa: F401
                     self._model = mlx_whisper
+                    self._active_engine = "mlx-whisper"
                     self._backend_active = "mlx-whisper"
-                    self.stats["backend"] = "mlx-whisper"
                     self._load_error = None
+                    self._sync_engine_stats_locked()
                     return self._model
                 except Exception as exc:
                     self._load_error = f"mlx-whisper fallback: {exc}"
+                    self._fallback_code = "mlx_runtime_fallback"
+                    self._fallback_reason = f"mlx-whisper 載入失敗，已自動回退至 faster-whisper ({exc})"
+                    target = "faster-whisper" if "faster-whisper" in (self.cap.get("available") or []) else "none"
+
             # Universal faster-whisper with automatic CUDA -> CPU int8 fallback!
-            if "faster-whisper" in self.cap.get("available", []) or self.cap["preferred"] == "faster-whisper":
-                from faster_whisper import WhisperModel
+            if target == "faster-whisper" or (target != "none" and "faster-whisper" in (self.cap.get("available") or [])):
+                try:
+                    from faster_whisper import WhisperModel
+                except Exception as exc:
+                    self._active_engine = "none"
+                    self._backend_active = "none"
+                    self._load_error = str(exc)
+                    self._sync_engine_stats_locked()
+                    return None
                 device = self.cap.get("device", "cpu")
                 compute_type = self.cap.get("compute_type", "int8")
                 # Keep Whisper CPU thread pool conservative (<=4) so 12-stream OCR + Video-First Hero never starve!
@@ -153,14 +305,21 @@ class SharedASRHub:
                         else:
                             self._batched_model = None
                             self._backend_active = f"faster-whisper({dev})"
-                        self.stats["backend"] = self._backend_active
+                        self._active_engine = "faster-whisper"
                         self._load_error = None
+                        self._sync_engine_stats_locked()
                         return self._model
                     except Exception as exc:
                         last_exc = exc
+                self._active_engine = "none"
+                self._backend_active = "none"
                 self._load_error = str(last_exc) if last_exc else "faster_whisper_load_failed"
+                self._sync_engine_stats_locked()
                 return None
-            self._load_error = "no_asr_backend_installed"
+            self._active_engine = "none"
+            self._backend_active = "none"
+            self._load_error = self._fallback_reason or "no_asr_backend_installed"
+            self._sync_engine_stats_locked()
             return None
 
     @staticmethod
@@ -251,7 +410,7 @@ class SharedASRHub:
                 detected_lang = lang_arg or "en"
 
                 if self._backend_active == "mlx-whisper":
-                    mlx_repo = f"mlx-community/whisper-{self.model_name}-mlx"
+                    mlx_repo = resolve_mlx_whisper_repo(self.model_name)
                     out = model.transcribe(
                         audio,
                         path_or_hf_repo=mlx_repo,

@@ -332,11 +332,16 @@ def detect_ffmpeg_hw_h264_encoder() -> tuple[str, tuple[str, ...]]:
     return cpu_fallback
 
 
+def is_apple_silicon() -> bool:
+    return bool(IS_MAC and ("arm" in ARCH or "aarch64" in ARCH))
+
+
 @lru_cache(maxsize=1)
 def detect_asr_capability() -> dict[str, Any]:
     """Detect fastest stable local Whisper engine across macOS, Linux, and Windows."""
     backends: list[str] = []
-    if IS_MAC and "arm" in ARCH:
+    apple_silicon = is_apple_silicon()
+    if apple_silicon:
         try:
             import mlx_whisper  # noqa: F401
             backends.append("mlx-whisper")
@@ -371,6 +376,7 @@ def detect_asr_capability() -> dict[str, Any]:
         "device": device,
         "compute_type": compute_type,
         "recommended_model": "base",
+        "apple_silicon": apple_silicon,
     }
 
 

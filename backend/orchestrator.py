@@ -438,7 +438,7 @@ class AppState:
         self.settings: UserSettings = self.store.load_settings()
         self.catalog = load_catalog()
         self.fusion = FusionEngine()
-        self.asr = SharedASRHub(model_name=self.settings.whisper_model)
+        self.asr = SharedASRHub(model_name=self.settings.whisper_model, engine=self.settings.asr_engine)
         self.ocr = CrossPlatformScreenOCR()
         self.streams: dict[str, ChannelFMP4Buffer] = {}
         self.tiles: dict[str, TileState] = {}
@@ -477,6 +477,7 @@ class AppState:
             orchestrator_port=PORT,
             on_worker_event=self.handle_worker_event,
             get_ram_cap_gb=lambda: self.settings.ram_cap_gb,
+            get_ram_unlimited=lambda: self.settings.ram_unlimited,
             get_analysis_mode=lambda: self.settings.analysis_mode,
             internal_secret=INTERNAL_SECRET,
         )
@@ -2657,6 +2658,9 @@ async def api_get_settings():
 async def api_update_settings(new_settings: UserSettings):
     async with state._settings_lock:
         old_model = state.settings.whisper_model
+        old_engine = state.settings.asr_engine
+        old_ram_cap = state.settings.ram_cap_gb
+        old_ram_unlimited = state.settings.ram_unlimited
         old_mode = state.settings.analysis_mode
         old_tz = state.settings.target_timezone
         old_mods = (
@@ -2673,8 +2677,13 @@ async def api_update_settings(new_settings: UserSettings):
                 new_settings.ai.api_key = ""
         new_settings.locale_initialized = True
         state.settings = state.store.save_settings(new_settings)
-        if new_settings.whisper_model != old_model:
-            state.asr.set_model(new_settings.whisper_model)
+        if new_settings.whisper_model != old_model or new_settings.asr_engine != old_engine:
+            state.asr.configure(model_name=new_settings.whisper_model, engine=new_settings.asr_engine)
+        if new_settings.ram_cap_gb != old_ram_cap or new_settings.ram_unlimited != old_ram_unlimited:
+            await state.supervisor.broadcast_ram_policy(
+                relieve_cap_shed=(new_settings.ram_unlimited and not old_ram_unlimited)
+                or (new_settings.ram_cap_gb > old_ram_cap)
+            )
         if new_settings.analysis_mode != old_mode:
             await state.supervisor.broadcast_analysis_mode(new_settings.analysis_mode)
         new_mods = (
@@ -3369,9 +3378,17 @@ async def api_restore_full_backup(request: Request):
             merged["ai"] = ai_merged
         new_s = UserSettings(**merged)
         old_model = state.settings.whisper_model
+        old_engine = state.settings.asr_engine
+        old_ram_cap = state.settings.ram_cap_gb
+        old_ram_unlimited = state.settings.ram_unlimited
         state.settings = state.store.save_settings(new_s)
-        if new_s.whisper_model != old_model:
-            state.asr.set_model(new_s.whisper_model)
+        if new_s.whisper_model != old_model or new_s.asr_engine != old_engine:
+            state.asr.configure(model_name=new_s.whisper_model, engine=new_s.asr_engine)
+        if new_s.ram_cap_gb != old_ram_cap or new_s.ram_unlimited != old_ram_unlimited:
+            await state.supervisor.broadcast_ram_policy(
+                relieve_cap_shed=(new_s.ram_unlimited and not old_ram_unlimited)
+                or (new_s.ram_cap_gb > old_ram_cap)
+            )
         state.sync_ai_warmup_state(auto_start=True)
         restored_settings = True
 

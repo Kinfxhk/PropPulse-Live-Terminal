@@ -150,6 +150,40 @@ def evaluate_playback_shed(
     return (cand, distressed, round(worst_drop, 1))
 
 
+def evaluate_ram_shed(
+    *,
+    app_tree_gb: float,
+    ram_cap_gb: int,
+    ram_unlimited: bool,
+    reclaimable_gb: float,
+    swap_percent: float,
+    cur_shed: int = 0,
+) -> tuple[int, float | None]:
+    """
+    Pure RAM pressure shedding classifier:
+    - When `ram_unlimited=False`: evaluates BOTH `app_tree_gb / ram_cap_gb` ratio AND host emergency guards
+      (`reclaimable_gb` & `swap_percent`), with hysteresis bands.
+    - When `ram_unlimited=True`: disables `app_tree_gb / ram_cap_gb` ratio shedding (`cap_ratio_pct=None`),
+      while STRICTLY preserving host emergency guards (`reclaimable_gb` & `swap_percent`) with hysteresis.
+    Returns `(cand_shed in {0, 1, 2, 3}, cap_ratio_pct_or_none)`.
+    """
+    ratio: float | None = None if ram_unlimited else (app_tree_gb / max(1.0, float(ram_cap_gb)))
+    if (ratio is not None and ratio >= 0.95) or reclaimable_gb < 1.5 or swap_percent >= 88.0:
+        cand_shed = 3
+    elif (ratio is not None and ratio >= 0.90) or reclaimable_gb < 2.2:
+        cand_shed = 2
+    elif (ratio is not None and ratio >= 0.80) or reclaimable_gb < 3.0:
+        cand_shed = 1
+    else:
+        # Require lower exit thresholds to step down cleanly
+        if cur_shed >= 1 and ((ratio is not None and ratio > 0.72) or reclaimable_gb < 3.6):
+            cand_shed = cur_shed
+        else:
+            cand_shed = 0
+    cap_ratio_pct = None if ratio is None else round(ratio * 100.0, 1)
+    return (cand_shed, cap_ratio_pct)
+
+
 class StreamSupervisor:
     def __init__(
         self,
@@ -158,10 +192,12 @@ class StreamSupervisor:
         get_ram_cap_gb: Callable[[], int],
         get_analysis_mode: Callable[[], str],
         internal_secret: str = "",
+        get_ram_unlimited: Callable[[], bool] | None = None,
     ):
         self.orchestrator_port = orchestrator_port
         self.on_worker_event = on_worker_event
         self.get_ram_cap_gb = get_ram_cap_gb
+        self.get_ram_unlimited = get_ram_unlimited or (lambda: False)
         self.get_analysis_mode = get_analysis_mode
         self.internal_secret = internal_secret
         self.slots: dict[str, ManagedSlot] = {}
@@ -366,6 +402,27 @@ class StreamSupervisor:
             fps = self._compute_target_cv_fps(slot.size_tier, self.global_shed_level)
             await self.send_command(cid, {"cmd": "SET_ANALYSIS_MODE", "analysis_mode": eff_mode, "cv_fps": fps})
 
+    async def broadcast_ram_policy(self, *, relieve_cap_shed: bool = False) -> None:
+        ram_unlimited = bool(self.get_ram_unlimited())
+        ram_cap = self.get_ram_cap_gb()
+        if relieve_cap_shed:
+            self._last_shed_change_ts = 0.0
+        if self.last_memory_snapshot:
+            self.last_memory_snapshot["ram_unlimited"] = ram_unlimited
+            self.last_memory_snapshot["ram_cap_gb"] = None if ram_unlimited else ram_cap
+            if ram_unlimited:
+                self.last_memory_snapshot["cap_ratio_pct"] = None
+            else:
+                app_gb = float(self.last_memory_snapshot.get("app_tree_gb", 0.0) or 0.0)
+                self.last_memory_snapshot["cap_ratio_pct"] = round(app_gb / max(1.0, float(ram_cap)) * 100.0, 1)
+        for cid, slot in list(self.slots.items()):
+            eff_shed = slot.degraded_level
+            fps = self._compute_target_cv_fps(slot.size_tier, eff_shed)
+            await self.send_command(
+                cid,
+                {"cmd": "SET_CV_FPS", "cv_fps": fps, "degraded_level": eff_shed, "size_tier": slot.size_tier},
+            )
+
     async def reset_circuit_and_restart(self, channel_id: str) -> bool:
         slot = self.slots.get(channel_id)
         if not slot:
@@ -397,8 +454,9 @@ class StreamSupervisor:
             return 3.0 if size_tier == "hero" else 0.0
         if shed_level == 1:
             return 4.0 if size_tier == "hero" else 2.0
+        ram_unlimited = bool(self.get_ram_unlimited())
         ram_cap = self.get_ram_cap_gb()
-        if ram_cap >= 24:
+        if ram_unlimited or ram_cap >= 24:
             return 8.0 if size_tier == "hero" else (5.0 if size_tier == "medium" else 4.0)
         return 6.0 if size_tier == "hero" else (4.0 if size_tier == "medium" else 3.0)
 
@@ -585,23 +643,19 @@ class StreamSupervisor:
                 await asyncio.sleep(3.0)
                 snap = await asyncio.to_thread(probe_system_memory)
                 ram_cap = self.get_ram_cap_gb()
+                ram_unlimited = bool(self.get_ram_unlimited())
                 app_gb = snap.app_tree_gb
-                ratio = app_gb / max(1.0, float(ram_cap))
 
                 # Hysteresis bands (prevents 3s oscillation on 16GB laptops!)
                 cur_shed = self.global_shed_level
-                if ratio >= 0.95 or snap.reclaimable_gb < 1.5 or snap.swap_percent >= 88.0:
-                    cand_shed = 3
-                elif ratio >= 0.90 or snap.reclaimable_gb < 2.2:
-                    cand_shed = 2
-                elif ratio >= 0.80 or snap.reclaimable_gb < 3.0:
-                    cand_shed = 1
-                else:
-                    # Require lower exit thresholds to step down cleanly
-                    if cur_shed >= 1 and (ratio > 0.72 or snap.reclaimable_gb < 3.6):
-                        cand_shed = cur_shed
-                    else:
-                        cand_shed = 0
+                cand_shed, cap_ratio_pct = evaluate_ram_shed(
+                    app_tree_gb=app_gb,
+                    ram_cap_gb=ram_cap,
+                    ram_unlimited=ram_unlimited,
+                    reclaimable_gb=snap.reclaimable_gb,
+                    swap_percent=snap.swap_percent,
+                    cur_shed=cur_shed,
+                )
 
                 now_m = time.monotonic()
                 if cand_shed > cur_shed:
@@ -648,8 +702,9 @@ class StreamSupervisor:
                     "total_gb": snap.total_gb,
                     "reclaimable_gb": snap.reclaimable_gb,
                     "app_tree_gb": snap.app_tree_gb,
-                    "ram_cap_gb": ram_cap,
-                    "cap_ratio_pct": round(ratio * 100.0, 1),
+                    "ram_cap_gb": None if ram_unlimited else ram_cap,
+                    "ram_unlimited": ram_unlimited,
+                    "cap_ratio_pct": cap_ratio_pct,
                     "swap_percent": snap.swap_percent,
                     "shed_level": max(new_shed, new_pb_shed),
                     "ram_shed_level": new_shed,

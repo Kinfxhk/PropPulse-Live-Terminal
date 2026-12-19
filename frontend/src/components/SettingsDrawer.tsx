@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, CheckCircle2, ClipboardPaste, Cpu, FileText, Flame, Loader2, Pin, Plus, RefreshCw, RotateCcw, Settings, Sparkles, Terminal, Trash2, Upload, X } from "lucide-react";
 import { api, fmtCountdown, fmtSubs } from "../api";
 import { bi, tServerText, type UILang } from "../i18n";
-import type { AIDiscoveryResult, AIProviderConfig, AIProviderKind, AIWarmupState, CLIToolKind, ChannelSummary, UserSettings } from "../types";
+import type { AIDiscoveryResult, AIProviderConfig, AIProviderKind, AIWarmupState, ASREngine, ASRStats, CLIToolKind, ChannelSummary, UserSettings } from "../types";
 
 export type SettingsTab = "system" | "ai" | "filters" | "channels";
 
@@ -10,6 +10,7 @@ interface Props {
   lang?: UILang;
   initialTab?: SettingsTab;
   settings: UserSettings;
+  asrStats?: ASRStats;
   aiWarmup?: AIWarmupState;
   serverUtc?: string;
   allChannels: ChannelSummary[];
@@ -77,6 +78,7 @@ export const SettingsDrawer: React.FC<Props> = ({
   lang = "zh",
   initialTab = "system",
   settings,
+  asrStats,
   aiWarmup,
   serverUtc,
   allChannels,
@@ -420,6 +422,99 @@ export const SettingsDrawer: React.FC<Props> = ({
     });
   };
 
+  const selectedAsrEngine: ASREngine = settings.asr_engine || "auto";
+  const isAppleSilicon = Boolean(asrStats?.apple_silicon);
+  const mlxInstalled = Boolean(asrStats?.available_engines?.includes("mlx-whisper"));
+  const activeAsrBackend = asrStats?.backend || asrStats?.active_engine || "faster-whisper";
+  const statsMatchesAsrChoice = !asrStats?.requested_engine || asrStats.requested_engine === selectedAsrEngine;
+  const effectiveAsrFallbackCode = statsMatchesAsrChoice
+    ? asrStats?.fallback_code ?? null
+    : selectedAsrEngine === "mlx-whisper"
+      ? !isAppleSilicon
+        ? "mlx_requires_apple_silicon"
+        : !mlxInstalled
+          ? "mlx_not_installed"
+          : null
+      : null;
+
+  const asrEngineOptions: {
+    id: ASREngine;
+    title: string;
+    badge?: { text: string; tone: "ok" | "warn" };
+    advantage: string;
+  }[] = [
+    {
+      id: "auto",
+      title: bi(lang, "自動（現行預設）", "Auto (Default)"),
+      advantage: bi(
+        lang,
+        "維持現行穩定行為（優先 faster-whisper，缺少時自動改用可用本機引擎），不改變既有配置。",
+        "Preserves current default behavior (prefers faster-whisper, falling back to any available local engine) without changing existing setups."
+      ),
+    },
+    {
+      id: "faster-whisper",
+      title: "faster-whisper",
+      advantage: bi(
+        lang,
+        "全平台適用（macOS / Linux / Windows），CPU int8 較省 RAM，NVIDIA GPU 自動啟用 CUDA 加速。",
+        "Cross-platform (macOS / Linux / Windows); lower RAM usage on CPU int8 with automatic NVIDIA CUDA acceleration."
+      ),
+    },
+    ...(isAppleSilicon
+      ? [
+          {
+            id: "mlx-whisper" as ASREngine,
+            title: "mlx-whisper",
+            badge: mlxInstalled
+              ? { text: bi(lang, "Apple Silicon · 已安裝", "Apple Silicon · Installed"), tone: "ok" as const }
+              : { text: bi(lang, "未安裝 · 將回退", "Not Installed · Falls Back"), tone: "warn" as const },
+            advantage: bi(
+              lang,
+              "Apple Silicon 專屬 Metal 加速、速度優先、推論延遲更低（較吃統一記憶體，需額外安裝 mlx-whisper）。",
+              "Apple Silicon Metal acceleration for speed-first, lower-latency transcription (uses more unified memory; requires mlx-whisper)."
+            ),
+          },
+        ]
+      : []),
+  ];
+
+  const asrFallbackNotice = (() => {
+    if (!effectiveAsrFallbackCode) return null;
+    const hasTarget = activeAsrBackend !== "none";
+    const fbTargetZh = hasTarget ? `已自動回退至 ${activeAsrBackend}` : "且目前未安裝可用本機回退引擎";
+    const fbTargetEn = hasTarget ? `automatically fell back to ${activeAsrBackend}` : "and no fallback local engine is installed";
+    if (effectiveAsrFallbackCode === "mlx_requires_apple_silicon") {
+      return bi(
+        lang,
+        `目前設定為 mlx-whisper，但此裝置並非 Apple Silicon，${fbTargetZh}。`,
+        `mlx-whisper is selected, but this host is not Apple Silicon — ${fbTargetEn}.`
+      );
+    }
+    if (effectiveAsrFallbackCode === "mlx_not_installed") {
+      return bi(
+        lang,
+        `尚未安裝 mlx-whisper（可執行 pip install -r requirements-macos-optional.txt 安裝），目前${fbTargetZh}。`,
+        `mlx-whisper is not installed (install via pip install -r requirements-macos-optional.txt) — ${fbTargetEn}.`
+      );
+    }
+    if (effectiveAsrFallbackCode === "mlx_runtime_fallback") {
+      return bi(
+        lang,
+        `mlx-whisper 載入失敗，${fbTargetZh}。`,
+        `mlx-whisper failed to initialize — ${fbTargetEn}.`
+      );
+    }
+    if (effectiveAsrFallbackCode === "faster_whisper_not_installed") {
+      return bi(
+        lang,
+        `尚未安裝 faster-whisper，${fbTargetZh}。`,
+        `faster-whisper is not installed — ${fbTargetEn}.`
+      );
+    }
+    return tServerText(lang, asrStats?.fallback_reason || "") || null;
+  })();
+
   return (
     <div
       role="dialog"
@@ -478,28 +573,49 @@ export const SettingsDrawer: React.FC<Props> = ({
           {tab === "system" && (
             <>
               <div className="space-y-1.5">
-                <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                  {bi(lang, "記憶體上限保護（跨平台 macOS / Linux / Windows）", "RAM Ceiling Guard (macOS / Linux / Windows)")}
-                </label>
-                <div className="grid grid-cols-3 gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-semibold" style={{ color: "var(--ink)" }}>
+                    {bi(lang, "記憶體上限保護（跨平台 macOS / Linux / Windows）", "RAM Ceiling Guard (macOS / Linux / Windows)")}
+                  </label>
+                  {!settings.ram_unlimited && ![16, 24, 32].includes(settings.ram_cap_gb) && (
+                    <span className="pp-mono text-[10.5px]" style={{ color: "var(--accent)" }}>
+                      {bi(lang, `目前自訂：${settings.ram_cap_gb} GB`, `Custom: ${settings.ram_cap_gb} GB`)}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
                   {([16, 24, 32] as const).map((cap) => (
                     <button
                       key={cap}
                       type="button"
-                      aria-pressed={settings.ram_cap_gb === cap}
-                      onClick={() => onUpdateSettings({ ram_cap_gb: cap })}
+                      aria-pressed={!settings.ram_unlimited && settings.ram_cap_gb === cap}
+                      onClick={() => onUpdateSettings({ ram_cap_gb: cap, ram_unlimited: false })}
                       className="pp-btn h-8"
                     >
                       {cap} GB {cap === 16 ? bi(lang, "精省", "Eco") : cap === 24 ? bi(lang, "平衡", "Balanced") : bi(lang, "高配", "Pro")}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    aria-pressed={Boolean(settings.ram_unlimited)}
+                    onClick={() => onUpdateSettings({ ram_unlimited: true })}
+                    className="pp-btn h-8"
+                  >
+                    {bi(lang, "無限制", "Unlimited")}
+                  </button>
                 </div>
-                <p className="text-[11px]" style={{ color: "var(--muted)" }}>
-                  {bi(
-                    lang,
-                    "達 80% / 90% / 95% 上限時依序降載小框 CV FPS 至純看直播，並設 15 秒回復滯後防震盪。",
-                    "Gracefully degrades compact tile CV FPS at 80% / 90% / 95% ceiling with 15s hysteresis."
-                  )}
+                <p className="text-[11px] leading-relaxed" style={{ color: "var(--muted)" }}>
+                  {settings.ram_unlimited
+                    ? bi(
+                        lang,
+                        "已啟用無限制：不再按「本工具用量 / 上限」比例降載，分析幀率改用 24 GB+ 較高檔位。系統可回收記憶體／Swap 緊急保護，以及每條串流 600 MB 清理、950 MB 防洩漏重啟仍然會生效。",
+                        "Unlimited active: disables app-usage / cap ratio shedding and uses the higher 24 GB+ analysis FPS tier. Host reclaimable-memory / swap emergency protection and per-worker 600 MB GC / 950 MB leak restarts still remain active."
+                      )
+                    : bi(
+                        lang,
+                        "達 80% / 90% / 95% 上限時依序降載小框 CV FPS 至純看直播（設 15 秒回復滯後防震盪）。選擇「無限制」只會停用比例降載，系統記憶體緊急保護與單條串流 600 MB 清理 / 950 MB 防洩漏重啟仍然會生效。",
+                        "Gracefully degrades compact tile CV FPS at 80% / 90% / 95% ceiling with 15s hysteresis. Choosing Unlimited only disables cap-ratio shedding; host emergency memory protection and per-worker 600 MB GC / 950 MB leak restarts remain active."
+                      )}
                 </p>
               </div>
 
@@ -537,43 +653,133 @@ export const SettingsDrawer: React.FC<Props> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
-                <div className="space-y-1">
+              <div className="space-y-1">
+                <label className="font-semibold" style={{ color: "var(--ink)" }}>
+                  {bi(lang, "AI 分析引擎模式", "AI Analysis Mode")}
+                </label>
+                <select
+                  value={settings.analysis_mode}
+                  onChange={(e) => onUpdateSettings({ analysis_mode: e.target.value as UserSettings["analysis_mode"] })}
+                  className="pp-input w-full px-2 py-1"
+                >
+                  <option value="full">{bi(lang, "全能（表情+動作+語音+OCR）", "Full (Face+Pose+ASR+OCR)")}</option>
+                  <option value="audio_ocr">{bi(lang, "省資源（僅語音+OCR）", "Light (ASR + OCR Only)")}</option>
+                  <option value="watch_only">{bi(lang, "純看直播（暫停 AI）", "Watch Only (AI Paused)")}</option>
+                </select>
+              </div>
+
+              <div
+                className="space-y-2.5 rounded-md border p-2.5"
+                style={{ background: "var(--bg)", borderColor: "var(--line)" }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                    {bi(lang, "AI 分析引擎模式", "AI Analysis Mode")}
+                    {bi(lang, "語音轉錄引擎（ASR）與 Whisper 模型", "Speech Recognition Engine (ASR) & Whisper Model")}
                   </label>
-                  <select
-                    value={settings.analysis_mode}
-                    onChange={(e) => onUpdateSettings({ analysis_mode: e.target.value as UserSettings["analysis_mode"] })}
-                    className="pp-input w-full px-2 py-1"
-                  >
-                    <option value="full">{bi(lang, "全能（表情+動作+語音+OCR）", "Full (Face+Pose+ASR+OCR)")}</option>
-                    <option value="audio_ocr">{bi(lang, "省資源（僅語音+OCR）", "Light (ASR + OCR Only)")}</option>
-                    <option value="watch_only">{bi(lang, "純看直播（暫停 AI）", "Watch Only (AI Paused)")}</option>
-                  </select>
+                  <span className="pp-mono text-[10.5px]" style={{ color: "var(--muted)" }}>
+                    {bi(lang, "實際生效：", "Active: ")}
+                    {activeAsrBackend}
+                  </span>
                 </div>
-                <div className="space-y-1">
+
+                <div
+                  role="radiogroup"
+                  aria-label={bi(lang, "ASR 語音引擎", "ASR Speech Engine")}
+                  className="space-y-1.5"
+                >
+                  {asrEngineOptions.map((opt) => {
+                    const checked = selectedAsrEngine === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={checked}
+                        onClick={() => onUpdateSettings({ asr_engine: opt.id })}
+                        className="flex w-full flex-col gap-0.5 rounded-md border px-2.5 py-2 text-left transition"
+                        style={{
+                          background: checked ? "var(--selected)" : "var(--paper)",
+                          borderColor: checked ? "var(--accent)" : "var(--rule)",
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="text-[11.5px] font-semibold" style={{ color: "var(--ink)" }}>
+                            {opt.title}
+                          </span>
+                          {opt.badge && (
+                            <span
+                              className="rounded px-1.5 py-px text-[10px] font-medium"
+                              style={{
+                                background: opt.badge.tone === "ok" ? "var(--up-bg)" : "var(--warn-bg)",
+                                color: opt.badge.tone === "ok" ? "var(--up)" : "var(--warn)",
+                              }}
+                            >
+                              {opt.badge.text}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[10.5px] leading-snug" style={{ color: "var(--soft)" }}>
+                          {opt.advantage}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {asrFallbackNotice && (
+                  <div
+                    role="status"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded border px-2 py-1.5 text-[11px]"
+                    style={{ background: "var(--warn-bg)", borderColor: "var(--warn)", color: "var(--warn)" }}
+                  >
+                    <span className="flex-1 leading-snug">{asrFallbackNotice}</span>
+                    {!isAppleSilicon && selectedAsrEngine === "mlx-whisper" && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateSettings({ asr_engine: "auto" })}
+                        className="pp-btn h-6 shrink-0 px-2 text-[10.5px]"
+                      >
+                        {bi(lang, "切回自動", "Switch to Auto")}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="space-y-1 pt-0.5">
                   <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                    {bi(lang, "Whisper 快速穩定模型", "Whisper ASR Model")}
+                    {bi(lang, "Whisper 轉錄模型", "Whisper ASR Model")}
                   </label>
                   <select
+                    aria-label={bi(lang, "Whisper 轉錄模型", "Whisper ASR Model")}
                     value={settings.whisper_model}
                     onChange={(e) => onUpdateSettings({ whisper_model: e.target.value })}
                     className="pp-input w-full px-2 py-1"
                   >
-                    <option value="tiny.en">{bi(lang, "tiny.en (純英文極速 ~150MB)", "tiny.en (English-only · Fastest ~150MB)")}</option>
-                    <option value="base.en">{bi(lang, "base.en (純英文推薦·更準 ~300MB)", "base.en (English-only · Recommended ~300MB)")}</option>
-                    <option value="small.en">{bi(lang, "small.en (純英文高準 ~600MB)", "small.en (English-only · High Accuracy ~600MB)")}</option>
-                    <option value="tiny">{bi(lang, "tiny (多語極速 ~150MB)", "tiny (Multilingual · Fastest ~150MB)")}</option>
-                    <option value="base">{bi(lang, "base (多語推薦·英/中/粵 ~350MB)", "base (Multilingual · EN/ZH/YUE ~350MB)")}</option>
-                    <option value="small">{bi(lang, "small (多語高準 ~650MB)", "small (Multilingual · Higher Accuracy ~650MB)")}</option>
+                    <option value="tiny.en">{bi(lang, "tiny.en（純英文極速 ~150MB）", "tiny.en (English-only · Fastest ~150MB)")}</option>
+                    <option value="base.en">{bi(lang, "base.en（純英文推薦·更準 ~300MB）", "base.en (English-only · Recommended ~300MB)")}</option>
+                    <option value="small.en">{bi(lang, "small.en（純英文高準 ~600MB）", "small.en (English-only · High Accuracy ~600MB)")}</option>
+                    <option value="tiny">{bi(lang, "tiny（多語極速 ~150MB）", "tiny (Multilingual · Fastest ~150MB)")}</option>
+                    <option value="base">{bi(lang, "base（多語推薦·英/中/粵 ~350MB）", "base (Multilingual · EN/ZH/YUE ~350MB)")}</option>
+                    <option value="small">{bi(lang, "small（多語高準 ~650MB）", "small (Multilingual · High Accuracy ~650MB)")}</option>
+                    <option value="medium">{bi(lang, "medium（多語進階準確·較慢/較食 RAM ~1.5GB）", "medium (Multilingual · Higher Accuracy · Slower / More RAM ~1.5GB)")}</option>
+                    <option value="large-v3-turbo">{bi(lang, "large-v3-turbo（多語高準度·較慢/高 RAM ~1.6GB）", "large-v3-turbo (Multilingual · Top Accuracy · Slower / High RAM ~1.6GB)")}</option>
+                    {settings.whisper_model === "large-v3" && (
+                      <option value="large-v3">{bi(lang, "large-v3（既有設定·最慢/高 RAM ~3GB）", "large-v3 (Existing Config · Slowest / High RAM ~3GB)")}</option>
+                    )}
                   </select>
+                  <div className="text-[10.5px] leading-snug" style={{ color: "var(--muted)" }}>
+                    {bi(
+                      lang,
+                      "較大模型的辨識準度更高，但代價是轉錄速度較慢、佔用更多 RAM；多路同開建議先用 base / small，需要更高準度再切換 medium 或 large-v3-turbo。",
+                      "Larger models improve transcription accuracy at the cost of slower speed and higher RAM usage; prefer base / small for multi-stream walls, or choose medium / large-v3-turbo for higher accuracy."
+                    )}
+                  </div>
                   {settings.whisper_model.endsWith(".en") && (
                     <div className="text-[10px]" style={{ color: "var(--muted)" }}>
                       {bi(
                         lang,
-                        "純英文模型專攻美盤英文台（更快更準）；如需聽寫中文／粵語台請選 base 或 small。",
-                        "English-only model maximizes speed & accuracy on US desks; switch to base/small for multilingual streams."
+                        "純英文模型專攻美盤英文台（更快更準）；如需聽寫中文／粵語台請選 base、small、medium 或 large-v3-turbo。",
+                        "English-only model maximizes speed & accuracy on US desks; switch to base, small, medium, or large-v3-turbo for multilingual streams."
                       )}
                     </div>
                   )}
