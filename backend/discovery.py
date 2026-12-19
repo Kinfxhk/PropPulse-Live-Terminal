@@ -20,9 +20,12 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
+
+from backend.platform_hw import detect_ytdlp_bin
 
 ROOT = Path(__file__).resolve().parent.parent
 CATALOG_PATH = ROOT / "data" / "traders_catalog.json"
@@ -45,6 +48,192 @@ CME_HOLIDAYS: set[date] = {
 }
 
 RE_NON_LIVE_TITLE = re.compile(r"\b(?:24/7|rerun|rebroadcast|loop\s+stream|replay\s+stream)\b|\[(?:REPLAY|VOD|24/7|LOOP)\]", re.IGNORECASE)
+_X_HOSTS = {"x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
+_X_PROBE_SEM: asyncio.Semaphore | None = None
+
+
+def _get_x_probe_sem() -> asyncio.Semaphore:
+    """Lazy semaphore bound to current event loop (max 2 concurrent yt-dlp X probes)."""
+    global _X_PROBE_SEM
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.Semaphore(2)
+    sem = getattr(loop, "_proppulse_x_probe_sem", None)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        setattr(loop, "_proppulse_x_probe_sem", sem)
+    _X_PROBE_SEM = sem
+    return sem
+
+
+def is_x_url(url: str) -> bool:
+    try:
+        host = (urlparse((url or "").strip()).netloc or "").lower().split(":", 1)[0]
+        return host in _X_HOSTS
+    except Exception:
+        return False
+
+
+def classify_x_url(url: str) -> tuple[str, str | None]:
+    """
+    Classify an X.com / Twitter URL into `(kind, identifier)`:
+    - `("broadcast", broadcast_id)` for `/i/broadcasts/<id>`
+    - `("status", tweet_id)` for `/<user>/status/<id>` or `/i/status/<id>`
+    - `("spaces", space_id)` for `/i/spaces/<id>` (audio-only, explicitly reported as unsupported)
+    - `("profile", handle)` for bare profile URLs `/<handle>` (needs broadcast or live tweet URL)
+    - `("unknown", None)` otherwise
+    """
+    parsed = urlparse((url or "").strip())
+    host = (parsed.netloc or "").lower().split(":", 1)[0]
+    if host not in _X_HOSTS:
+        return ("unknown", None)
+    parts = [p for p in (parsed.path or "").split("/") if p]
+    if len(parts) >= 3 and parts[0].lower() == "i" and parts[1].lower() == "broadcasts":
+        return ("broadcast", parts[2])
+    if len(parts) >= 3 and parts[0].lower() == "i" and parts[1].lower() == "spaces":
+        return ("spaces", parts[2])
+    if len(parts) >= 3 and parts[1].lower() in ("status", "statuses") and parts[2].isdigit():
+        return ("status", parts[2])
+    if len(parts) >= 4 and parts[0].lower() == "i" and parts[1].lower() == "web" and parts[2].lower() == "status" and parts[3].isdigit():
+        return ("status", parts[3])
+    if len(parts) >= 1 and parts[0].lower() not in ("i", "home", "explore", "search", "settings", "notifications"):
+        return ("profile", parts[0].lstrip("@"))
+    return ("unknown", None)
+
+
+async def probe_x_live(
+    url: str,
+    *,
+    cookies_from_browser: str | None = None,
+    timeout_s: float = 12.0,
+) -> dict[str, Any]:
+    """
+    Probe X.com / Twitter video livestream URL (`x.com/i/broadcasts/...` or `x.com/<user>/status/...`)
+    using bounded `yt-dlp --skip-download --dump-single-json` with optional `cookies_from_browser`.
+    Explicitly rejects audio-only X Spaces and bare profile URLs without spawning a subprocess.
+    """
+    t0 = time.monotonic()
+    kind, _ident = classify_x_url(url)
+    if kind == "spaces":
+        return {
+            "platform": "x",
+            "url": url,
+            "is_live": False,
+            "is_upcoming": False,
+            "error": "x_spaces_audio_only_unsupported",
+        }
+    if kind == "profile":
+        return {
+            "platform": "x",
+            "url": url,
+            "is_live": False,
+            "is_upcoming": False,
+            "error": "x_profile_url_requires_broadcast_or_status",
+        }
+    if kind not in ("broadcast", "status"):
+        return {
+            "platform": "x",
+            "url": url,
+            "is_live": False,
+            "is_upcoming": False,
+            "error": "x_unsupported_url_format",
+        }
+
+    ytdlp = detect_ytdlp_bin()
+    if not ytdlp:
+        return {"platform": "x", "url": url, "is_live": False, "is_upcoming": False, "error": "yt_dlp_not_found"}
+
+    cmd = [ytdlp, "--no-warnings", "--no-playlist", "--skip-download", "--dump-single-json", url]
+    if cookies_from_browser:
+        cmd.extend(["--cookies-from-browser", cookies_from_browser])
+
+    sem = _get_x_probe_sem()
+    async with sem:
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            return {"platform": "x", "url": url, "is_live": False, "is_upcoming": False, "error": "x_probe_timeout"}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return {"platform": "x", "url": url, "is_live": False, "is_upcoming": False, "error": str(exc)[:120]}
+        finally:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    pass
+
+    stderr_txt = (stderr_b or b"").decode("utf-8", errors="replace").strip()
+    stdout_txt = (stdout_b or b"").decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0 or not stdout_txt:
+        err_lc = stderr_txt.lower()
+        if any(tok in err_lc for tok in ("login", "sign in", "401", "403", "cookies", "nsfw", "age-restricted", "auth")):
+            err_code = "x_login_required_use_cookies"
+        elif any(tok in err_lc for tok in ("404", "not found", "no video could be found", "unavailable")):
+            err_code = "x_stream_unavailable"
+        else:
+            err_code = f"x_probe_failed:{stderr_txt[-100:]}" if stderr_txt else f"x_probe_rc_{proc.returncode}"
+        return {
+            "platform": "x",
+            "url": url,
+            "is_live": False,
+            "is_upcoming": False,
+            "probe_ms": int((time.monotonic() - t0) * 1000),
+            "error": err_code,
+        }
+
+    try:
+        info = json.loads(stdout_txt.splitlines()[-1])
+    except Exception:
+        return {"platform": "x", "url": url, "is_live": False, "is_upcoming": False, "error": "x_probe_bad_json"}
+
+    live_status = str(info.get("live_status") or "").lower()
+    title = str(info.get("title") or info.get("fulltitle") or info.get("description") or "").strip()[:160]
+    is_loop = bool(RE_NON_LIVE_TITLE.search(title))
+    is_live = bool(info.get("is_live") or live_status == "is_live") and not is_loop
+    is_upcoming = bool(live_status == "is_upcoming") and not is_live
+    was_live = bool(live_status == "was_live")
+
+    start_iso: str | None = None
+    raw_ts = info.get("release_timestamp") or info.get("timestamp")
+    if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+        try:
+            start_iso = datetime.fromtimestamp(float(raw_ts), tz=timezone.utc).isoformat()
+        except Exception:
+            start_iso = None
+
+    viewers = info.get("concurrent_view_count")
+    if not isinstance(viewers, int):
+        viewers = None
+
+    playback = info.get("url")
+    playback_url = str(playback) if isinstance(playback, str) and playback.startswith("http") else None
+
+    return {
+        "platform": "x",
+        "url": url,
+        "playback_url": playback_url,
+        "is_live": is_live,
+        "is_upcoming": is_upcoming,
+        "title": title,
+        "uploader": info.get("uploader") or info.get("channel") or None,
+        "start_timestamp_utc": start_iso,
+        "viewer_count": viewers,
+        "probe_ms": int((time.monotonic() - t0) * 1000),
+        "error": "loop_filtered" if is_loop else ("x_broadcast_ended" if (was_live and not is_live) else None),
+    }
 
 
 def load_catalog() -> dict[str, Any]:
@@ -450,6 +639,7 @@ async def scan_channel(
     traders_by_id: dict[str, dict[str, Any]],
     prefer_lowest_latency: bool = True,
     target_tz: str = "Asia/Hong_Kong",
+    cookies_from_browser: str | None = None,
 ) -> dict[str, Any]:
     async with sem:
         now_utc = datetime.now(timezone.utc)
@@ -464,6 +654,8 @@ async def scan_channel(
                 probe_coros.append(probe_kick_live(client, m["handle"], m["url"]))
             elif plat == "twitch":
                 probe_coros.append(probe_twitch_live(client, m["handle"], m["url"]))
+            elif plat == "x":
+                probe_coros.append(probe_x_live(m["url"], cookies_from_browser=cookies_from_browser))
         raw_results = await asyncio.gather(*probe_coros, return_exceptions=True) if probe_coros else []
         results: list[dict[str, Any]] = []
         for r in raw_results:
@@ -474,12 +666,17 @@ async def scan_channel(
 
         live_hits = [r for r in results if r.get("is_live")]
         upcoming_hits = [r for r in results if r.get("is_upcoming")]
-        all_probes_errored = bool(results) and all(r.get("error") is not None and not str(r.get("error")).endswith("_filtered") for r in results)
+        all_probes_errored = bool(results) and all(
+            r.get("error") is not None
+            and not str(r.get("error")).endswith("_filtered")
+            and str(r.get("error")) != "x_broadcast_ended"
+            for r in results
+        )
 
         selected: dict[str, Any] | None = None
         if live_hits:
             if prefer_lowest_latency:
-                order = {"twitch": 1, "kick": 1, "youtube": 2}
+                order = {"twitch": 1, "kick": 1, "x": 2, "youtube": 2}
                 live_hits.sort(key=lambda x: order.get(x["platform"], 9))
             selected = live_hits[0]
         elif upcoming_hits:
@@ -558,12 +755,13 @@ async def scan_all_channels(
     concurrency: int = 8,
     prefer_lowest_latency: bool = True,
     target_tz: str = "Asia/Hong_Kong",
+    cookies_from_browser: str | None = None,
 ) -> list[dict[str, Any]]:
     traders_by_id = {t["id"]: t for t in traders}
     sem = asyncio.Semaphore(concurrency)
     client = _get_shared_client()
     tasks = [
-        scan_channel(client, sem, ch, traders_by_id, prefer_lowest_latency, target_tz)
+        scan_channel(client, sem, ch, traders_by_id, prefer_lowest_latency, target_tz, cookies_from_browser=cookies_from_browser)
         for ch in channels
         if ch.get("enabled", True)
     ]

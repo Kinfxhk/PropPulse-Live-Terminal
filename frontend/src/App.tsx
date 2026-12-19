@@ -6,6 +6,7 @@ import {
   detectBrowserLocaleTag,
   detectBrowserTimezone,
   hasStoredLang,
+  inferPlatformFromUrl,
   readStoredLang,
   saveStoredLang,
   tServerText,
@@ -47,6 +48,11 @@ const ConnectedTile = memo(function ConnectedTile({
   registerTileEl: (channelId: string, el: HTMLDivElement | null) => void;
 }) {
   const tile = useTerminalStore((s) => s.tilesById[channelId]);
+  const instrumentMeta = useTerminalStore((s) => {
+    const inst = s.tilesById[channelId]?.instrument;
+    if (!inst || inst === "—" || inst === "！") return undefined;
+    return s.snapshot?.instruments_catalog?.find((i) => i.canonical === inst);
+  });
   const highlighted = useTerminalStore((s) => s.highlightedId === channelId);
   const syncSignal = useTerminalStore((s) => s.syncSignal);
   const muted = useTerminalStore((s) => !s.unmutedIds.includes(channelId));
@@ -65,6 +71,7 @@ const ConnectedTile = memo(function ConnectedTile({
         tile={tile}
         lang={lang}
         settings={settings}
+        instrumentMeta={instrumentMeta}
         muted={muted}
         isSolo={isSolo}
         audioVolume={audioVolume}
@@ -164,9 +171,9 @@ export default function App() {
   // Quick-add onboarding state (shown when default GitHub channel list is empty)
   const [quickName, setQuickName] = useState("");
   const [quickUrl, setQuickUrl] = useState("");
-  const [quickPlatform, setQuickPlatform] = useState<"youtube" | "twitch" | "kick" | "custom">("youtube");
+  const [quickPlatform, setQuickPlatform] = useState<"youtube" | "twitch" | "kick" | "x" | "custom">("youtube");
   const [quickLang, setQuickLang] = useState<"en" | "auto" | "zh" | "yue">("en");
-  const [quickInst, setQuickInst] = useState("NQ");
+  const [quickInst, setQuickInst] = useState("");
   const [quickBusy, setQuickBusy] = useState(false);
   const [quickPasteOpen, setQuickPasteOpen] = useState(false);
   const [quickPasteText, setQuickPasteText] = useState("");
@@ -495,6 +502,7 @@ export default function App() {
     }
     setQuickBusy(true);
     try {
+      const instClean = quickInst.trim().replace(/^\$/, "").toUpperCase();
       await api.addCustomChannel({
         name: n,
         url: u,
@@ -502,12 +510,13 @@ export default function App() {
         subscribers: 0,
         language: quickLang,
         prop_firms: [],
-        default_instruments: [quickInst || "NQ"],
+        default_instruments: instClean ? [instClean] : [],
       });
       setQuickName("");
       setQuickUrl("");
+      setQuickInst("");
     } catch (err: any) {
-      notifyError(err?.message || bi(lang, "新增頻道失敗", "Failed to add channel"));
+      notifyError(tServerText(lang, err?.message) || bi(lang, "新增頻道失敗", "Failed to add channel"));
     } finally {
       setQuickBusy(false);
     }
@@ -693,9 +702,10 @@ export default function App() {
     (s.min_subscribers > 0 ? 1 : 0) +
     (s.cam_only ? 1 : 0) +
     (s.filter_firms.length > 0 ? 1 : 0) +
+    ((s.filter_asset_classes || []).length > 0 ? 1 : 0) +
     (s.filter_instruments.length > 0 ? 1 : 0) +
     (s.filter_lights.length > 0 ? 1 : 0) +
-    (s.filter_platforms.length < 4 ? 1 : 0) +
+    (s.filter_platforms.length < 5 ? 1 : 0) +
     (s.filter_languages.length > 0 && !legacyAllLangs ? 1 : 0);
 
   const totalCatalog = snapshot.all_channels_summary.length;
@@ -774,8 +784,8 @@ export default function App() {
                     <p className="text-[12px]" style={{ color: "var(--muted)" }}>
                       {bi(
                         lang,
-                        "預設已清空所有主播連結，由你自行加入想追蹤的 YouTube、Twitch、Kick 或自訂串流（上限同屏 12 路，全部獨立進程隔離，支援多主持同屏、VTuber 皮套自動切換聲線+OCR，以及「I Told You」預言準確度榜）。",
-                        "Default channel links are intentionally empty. Add your own YouTube, Twitch, Kick, or custom streams (up to 12 process-isolated tiles with multi-host tracking, VTuber auto-detection, and the 'I Told You' Prediction Oracle)."
+                        "預設已清空所有主播連結，由你自行加入想追蹤的 YouTube、Twitch、Kick、X 或自訂串流（上限同屏 12 路，全部獨立進程隔離，支援全市場期貨/美股/港股/外匯/加密貨幣監控、多主持同屏、VTuber 自動偵測，以及「I Told You」預言準確度榜）。",
+                        "Default channel links are intentionally empty. Add your own YouTube, Twitch, Kick, X, or custom streams (up to 12 process-isolated tiles covering Futures, US/HK Stocks, FX & Crypto with multi-host tracking, VTuber auto-detection, and the 'I Told You' Prediction Oracle)."
                       )}
                     </p>
                   </div>
@@ -796,6 +806,7 @@ export default function App() {
                         <option value="youtube">YouTube</option>
                         <option value="twitch">Twitch</option>
                         <option value="kick">Kick</option>
+                        <option value="x">X (Twitter)</option>
                         <option value="custom">Custom URL</option>
                       </select>
                       <div className="grid grid-cols-2 gap-1.5">
@@ -812,7 +823,7 @@ export default function App() {
                         <input
                           value={quickInst}
                           onChange={(e) => setQuickInst(e.target.value.toUpperCase())}
-                          placeholder="NQ / ES / GC"
+                          placeholder="NVDA / 0700.HK / NQ / BTC"
                           className="pp-input pp-mono px-2 py-1.5"
                         />
                       </div>
@@ -821,8 +832,13 @@ export default function App() {
                     <div className="flex flex-col gap-2 sm:flex-row">
                       <input
                         value={quickUrl}
-                        onChange={(e) => setQuickUrl(e.target.value)}
-                        placeholder="https://www.youtube.com/@channel/live  or  https://www.twitch.tv/channel"
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setQuickUrl(v);
+                          const inf = inferPlatformFromUrl(v);
+                          if (inf) setQuickPlatform(inf);
+                        }}
+                        placeholder="https://youtube.com/@ch/live  ·  https://twitch.tv/ch  ·  https://x.com/i/broadcasts/..."
                         className="pp-input flex-1 px-2.5 py-1.5"
                       />
                       <button type="submit" disabled={quickBusy} className="pp-btn pp-btn-solid shrink-0 px-3">
@@ -939,6 +955,7 @@ export default function App() {
                     <option value="youtube">YouTube</option>
                     <option value="twitch">Twitch</option>
                     <option value="kick">Kick</option>
+                    <option value="x">X (Twitter)</option>
                     <option value="custom">Custom</option>
                   </select>
 
@@ -1275,6 +1292,7 @@ export default function App() {
           initialTab={settingsTab}
           settings={s}
           asrStats={snapshot.asr_stats}
+          instrumentsCatalog={snapshot.instruments_catalog}
           aiWarmup={snapshot.ai_warmup}
           serverUtc={snapshot.server_utc}
           allChannels={snapshot.all_channels_summary}

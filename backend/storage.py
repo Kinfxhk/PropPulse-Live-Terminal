@@ -372,6 +372,11 @@ class LocalStore:
                 # Preserve existing users' saved UI language & timezone without re-triggering first-visit locale sync!
                 if isinstance(data, dict) and "locale_initialized" not in data:
                     data["locale_initialized"] = True
+                # Smoothly include newly added `x` platform when user still had the exact legacy 4-platform default!
+                if isinstance(data, dict) and isinstance(data.get("filter_platforms"), list):
+                    fp = data["filter_platforms"]
+                    if set(fp) == {"youtube", "kick", "twitch", "custom"} and "x" not in fp:
+                        data["filter_platforms"] = [*fp, "x"]
                 return UserSettings(**data)
             except Exception:
                 # Back up corrupt settings file before falling back to defaults!

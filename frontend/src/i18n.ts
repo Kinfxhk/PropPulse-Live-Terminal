@@ -97,11 +97,149 @@ const INSTRUMENT_EN_NAMES: Record<string, string> = {
   BTC: "Bitcoin",
   ETH: "Ethereum",
   SOL: "Solana",
+  XRP: "XRP / Ripple",
+  DOGE: "Dogecoin",
+  BNB: "BNB",
+  SUI: "Sui",
+  HYPE: "Hyperliquid",
+  LINK: "Chainlink",
+  AVAX: "Avalanche",
+  ADA: "Cardano",
+  PEPE: "Pepe",
+  IWM: "Russell 2000 ETF (IWM)",
+  DIA: "Dow Jones ETF (DIA)",
+  TQQQ: "ProShares 3x QQQ (TQQQ)",
+  SQQQ: "ProShares -3x QQQ (SQQQ)",
+  SMH: "Semiconductor ETF (SMH)",
+  VIX: "Volatility Index (VIX)",
+  GLD: "Gold ETF (GLD)",
+  TLT: "20+ Yr Treasury ETF (TLT)",
+  NVDA: "NVIDIA",
+  TSLA: "Tesla",
+  AAPL: "Apple",
+  MSFT: "Microsoft",
+  AMZN: "Amazon",
+  GOOGL: "Alphabet / Google",
+  META: "Meta Platforms",
+  AMD: "AMD",
+  PLTR: "Palantir",
+  COIN: "Coinbase",
+  MSTR: "Strategy (MSTR)",
+  NFLX: "Netflix",
+  AVGO: "Broadcom",
+  SMCI: "Super Micro",
+  ARM: "Arm Holdings",
+  INTC: "Intel",
+  MU: "Micron",
+  SOFI: "SoFi",
+  HOOD: "Robinhood",
+  BABA: "Alibaba ADR",
+  GME: "GameStop",
+  AMC: "AMC",
+  TSM: "TSMC ADR",
+  JPM: "JPMorgan Chase",
+  CRWD: "CrowdStrike",
+  ORCL: "Oracle",
+  "0700.HK": "Tencent",
+  "9988.HK": "Alibaba HK",
+  "3690.HK": "Meituan",
+  "9888.HK": "Baidu HK",
+  "1810.HK": "Xiaomi",
+  "1211.HK": "BYD",
+  "9618.HK": "JD.com HK",
+  "0388.HK": "HKEX",
+  "0005.HK": "HSBC",
+  "0941.HK": "China Mobile",
+  "0981.HK": "SMIC",
+  "2800.HK": "Tracker Fund HK",
+  "3033.HK": "CSOP HS Tech ETF",
 };
 
-export function tInstrumentName(lang: UILang, code: string, zhName?: string): string {
+export function tInstrumentName(lang: UILang, code: string, zhName?: string, enName?: string): string {
   if (lang !== "en") return zhName || code;
-  return INSTRUMENT_EN_NAMES[code.toUpperCase()] || code;
+  return enName || INSTRUMENT_EN_NAMES[code.toUpperCase()] || code;
+}
+
+export function fmtInstrumentPill(
+  lang: UILang,
+  code: string,
+  zhName?: string,
+  enName?: string,
+  assetClass?: string
+): string {
+  const up = (code || "").toUpperCase();
+  if (assetClass === "hk_stock" || up.endsWith(".HK")) {
+    const label = lang === "en" ? (enName || INSTRUMENT_EN_NAMES[up] || "") : (zhName || "");
+    if (label && label.toUpperCase() !== up) {
+      return `${up} ${label}`;
+    }
+  }
+  return code;
+}
+
+const ASSET_CLASS_NAMES: Record<string, { zh: string; en: string }> = {
+  futures: { zh: "期貨", en: "Futures" },
+  us_etf: { zh: "美股ETF", en: "US ETF" },
+  us_stock: { zh: "美股", en: "US Stocks" },
+  hk_stock: { zh: "港股", en: "HK Stocks" },
+  intl_equity: { zh: "環球股市", en: "Global" },
+  forex_cfd: { zh: "外匯/CFD", en: "FX/CFD" },
+  crypto: { zh: "加密貨幣", en: "Crypto" },
+};
+
+export function tAssetClass(lang: UILang, ac: string): string {
+  const rec = ASSET_CLASS_NAMES[ac];
+  return rec ? bi(lang, rec.zh, rec.en) : ac;
+}
+
+export function inferPlatformFromUrl(url: string): "youtube" | "twitch" | "kick" | "x" | "custom" | null {
+  const s = (url || "").trim().toLowerCase();
+  if (!s.startsWith("http://") && !s.startsWith("https://")) return null;
+  try {
+    const host = new URL(s).hostname.toLowerCase();
+    if (host.includes("youtube.com") || host.includes("youtu.be")) return "youtube";
+    if (host.includes("twitch.tv")) return "twitch";
+    if (host.includes("kick.com")) return "kick";
+    if (host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com")) return "x";
+    return "custom";
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Mirror backend `normalize_symbol_code` for optimistic Watchlist dedup/canonicalization
+ * (`00700.HK` / `HKEX:700` -> `0700.HK`, `TWSE:2330` -> `2330.TW`, `$nvda` -> `NVDA`, `BTCUSDT.P` -> `BTC`).
+ */
+export function canonicalizeWatchSymbol(raw: string): string {
+  let s = (raw || "").trim().toUpperCase().replace(/^\$+/, "");
+  if (!s) return "";
+  if (s.startsWith("/") && s.length > 1) s = s.slice(1);
+  let exch = "";
+  const mEx = /^(NASDAQ|NYSE|AMEX|ARCA|BATS|BINANCE|BYBIT|OKX|COINBASE|HYPERLIQUID|BITGET|HKEX|HK|TWSE|TSE|SSE|SZSE):(.+)$/.exec(s);
+  if (mEx) {
+    exch = mEx[1];
+    s = mEx[2].trim();
+  }
+  if (s.endsWith(".HK") || exch === "HKEX" || exch === "HK") {
+    const mHk = /^0*(\d{1,5})(?:\.HK)?$/.exec(s);
+    if (mHk) {
+      const digits = mHk[1];
+      const padded = digits.length <= 4 ? digits.padStart(4, "0") : digits;
+      return `${padded}.HK`;
+    }
+  }
+  if (exch === "TWSE" && /^\d+$/.test(s)) return `${s}.TW`;
+  if (exch === "TSE" && /^\d+$/.test(s)) return `${s}.T`;
+  if (exch === "SSE" && /^\d+$/.test(s)) return `${s}.SS`;
+  if (exch === "SZSE" && /^\d+$/.test(s)) return `${s}.SZ`;
+  const mCp = /^([A-Z0-9]{2,10})(?:\/?USD[TC]?(?:\.P)?|-PERP)$/.exec(s);
+  if (mCp && !["XAU", "XAG", "EUR", "GBP", "AUD", "NZD", "CAD", "CHF", "JPY"].includes(mCp[1])) {
+    let root = mCp[1];
+    if (root.startsWith("1000") && root.length >= 6) root = root.slice(4);
+    return root;
+  }
+  return s.replace(/[^A-Z0-9.\-/]/g, "");
 }
 
 /**
@@ -110,6 +248,23 @@ export function tInstrumentName(lang: UILang, code: string, zhName?: string): st
  * Preserves numbers, tickers, quotes, and `！` uncertainty markers cleanly when `lang === "en"`.
  */
 const SERVER_ZH_TO_EN: [string, string][] = [
+  // X.com & custom channel validation errors
+  [
+    "目前 X.com 僅支援視訊直播（x.com/i/broadcasts/... 或直播貼文 x.com/<user>/status/...），暫不支援純語音 X Spaces。",
+    "X.com currently supports video livestreams only (x.com/i/broadcasts/... or live post x.com/<user>/status/...). Audio-only X Spaces are not supported yet.",
+  ],
+  [
+    "X.com 請貼上實際直播網址（x.com/i/broadcasts/... 或直播貼文 x.com/<user>/status/...），而非帳戶主頁。",
+    "Please paste an actual X.com livestream URL (x.com/i/broadcasts/... or live post x.com/<user>/status/...), not a profile URL.",
+  ],
+  [
+    "無效的 X.com 直播連結，請貼上 x.com/i/broadcasts/... 或 x.com/<user>/status/... 網址。",
+    "Invalid X.com livestream link. Please paste an x.com/i/broadcasts/... or x.com/<user>/status/... URL.",
+  ],
+  [
+    "此直播連結已存在於頻道清單中，請勿重複新增。",
+    "This livestream URL is already in your channel list.",
+  ],
   // Full sentences first (longest match wins!)
   [
     "畫面未偵測有效人臉（標記「！」不猜測臉部），持續依語音與圖表監察。",

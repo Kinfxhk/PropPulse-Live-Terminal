@@ -38,15 +38,23 @@ from starlette.requests import ClientDisconnect
 from backend.asr_hub import SharedASRHub
 from backend.discovery import (
     _get_shared_client,
+    classify_x_url,
     close_discovery_client,
     compute_schedule_alignment,
+    is_x_url,
     load_catalog,
     probe_kick_live,
     probe_twitch_live,
+    probe_x_live,
     probe_youtube_live,
     scan_all_channels,
 )
 from backend.fusion_engine import FusionEngine, detect_speech_disfluencies
+from backend.instrument_registry import (
+    InstrumentRegistry,
+    map_profile_to_asset_class,
+    profile_matches_asset_classes,
+)
 from backend.llm_provider import (
     LOCAL_WARMUP_PROVIDERS,
     ai_chat_complete,
@@ -437,9 +445,12 @@ class AppState:
         self.store = LocalStore()
         self.settings: UserSettings = self.store.load_settings()
         self.catalog = load_catalog()
-        self.fusion = FusionEngine()
+        self.registry = InstrumentRegistry(
+            custom_symbols=[c.model_dump() for c in self.settings.custom_symbols]
+        )
+        self.fusion = FusionEngine(registry=self.registry)
         self.asr = SharedASRHub(model_name=self.settings.whisper_model, engine=self.settings.asr_engine)
-        self.ocr = CrossPlatformScreenOCR()
+        self.ocr = CrossPlatformScreenOCR(registry=self.registry)
         self.streams: dict[str, ChannelFMP4Buffer] = {}
         self.tiles: dict[str, TileState] = {}
         self.ws_clients: set[WebSocket] = set()
@@ -482,7 +493,7 @@ class AppState:
             internal_secret=INTERNAL_SECRET,
         )
         self.offline = os.getenv("PROPPULSE_OFFLINE") == "1"
-        self.oracle = PredictionOracle(self.store, offline=self.offline)
+        self.oracle = PredictionOracle(self.store, offline=self.offline, registry=self.registry)
         self._init_tiles_from_catalog()
         self._refresh_schedule()
 
@@ -588,6 +599,13 @@ class AppState:
                 if len(host_ids) == 1 and host_ids[0] in traders_by_id
                 else ch["display_name"]
             )
+            init_inst = (ch.get("default_instruments") or ["—"])[0]
+            init_mp = ch.get("market_profile", "auto")
+            init_ac = (
+                self.registry.get_asset_class(init_inst)
+                if init_inst not in ("—", "！", "")
+                else map_profile_to_asset_class(init_mp)
+            )
             self.tiles[cid] = TileState(
                 channel_id=cid,
                 channel_name=ch["display_name"],
@@ -601,7 +619,9 @@ class AppState:
                 active_platform=mirrors[0].get("platform") if mirrors else None,
                 platforms=platforms,
                 active_stream_url=mirrors[0].get("url") if mirrors else None,
-                instrument=(ch.get("default_instruments") or ["—"])[0],
+                instrument=init_inst,
+                asset_class=init_ac,
+                market_profile=init_mp,
             )
             self.streams.setdefault(cid, ChannelFMP4Buffer())
 
@@ -635,6 +655,13 @@ class AppState:
         if s.filter_firms and not any(f in t.prop_firms for f in s.filter_firms):
             return False
         if include_transient:
+            if s.filter_asset_classes:
+                if t.instrument not in ("—", "！", ""):
+                    if self.registry.get_asset_class(t.instrument) not in s.filter_asset_classes:
+                        return False
+                else:
+                    if not profile_matches_asset_classes(t.market_profile, s.filter_asset_classes):
+                        return False
             if s.filter_instruments and t.instrument not in s.filter_instruments:
                 return False
             if s.filter_lights and t.status_light not in s.filter_lights:
@@ -789,6 +816,7 @@ class AppState:
                 concurrency=8,
                 prefer_lowest_latency=self.settings.prefer_lowest_latency_mirror,
                 target_tz=self.settings.target_timezone,
+                cookies_from_browser=self.settings.cookies_from_browser,
             )
             self.last_discovery_utc = utc_now_iso()
             live_count = 0
@@ -1615,15 +1643,16 @@ class AppState:
             )
             if oracle_sig.get("prediction"):
                 pinfo = oracle_sig["prediction"]
-                await self.oracle.record_pre_move_call(
-                    channel_id=channel_id,
-                    trader_name=attributed_host,
-                    instrument=pinfo["instrument"],
-                    direction=pinfo["direction"],
-                    quote_text=pinfo["quote"],
-                    source_kind=tile.source_kind,
-                    target_price=pinfo.get("target_price"),
-                )
+                if pinfo.get("instrument") not in ("—", "！", "", None):
+                    await self.oracle.record_pre_move_call(
+                        channel_id=channel_id,
+                        trader_name=attributed_host,
+                        instrument=pinfo["instrument"],
+                        direction=pinfo["direction"],
+                        quote_text=pinfo["quote"],
+                        source_kind=tile.source_kind,
+                        target_price=pinfo.get("target_price"),
+                    )
             elif oracle_sig.get("i_told_you"):
                 iinfo = oracle_sig["i_told_you"]
                 ity_ev = await self.oracle.evaluate_i_told_you_claim(
@@ -2190,6 +2219,11 @@ class AppState:
         tiles_snap = list(self.tiles.values())
         for t in tiles_snap:
             self._apply_module_states(t)
+            t.asset_class = (
+                self.registry.get_asset_class(t.instrument)
+                if t.instrument not in ("—", "！", "")
+                else map_profile_to_asset_class(t.market_profile)
+            )
         consensus = self.fusion.compute_top_consensus(visible, self.settings, include_non_live=self.demo_active)
         return {
             "type": "state_snapshot",
@@ -2201,6 +2235,7 @@ class AppState:
             "asr_stats": self.asr.stats,
             "ai_warmup": dict(self.ai_warmup),
             "settings": self.sanitized_settings_dict(),
+            "instruments_catalog": self.registry.get_catalog_payload(),
             "consensus": consensus,
             "visible_tiles": [t.model_dump() for t in visible],
             "all_channels_summary": [
@@ -2580,7 +2615,7 @@ async def lifespan(_app: FastAPI):
     state.store.close()
 
 
-app = FastAPI(title="PropPulse Live Terminal", version="3.5.1", lifespan=lifespan)
+app = FastAPI(title="PropPulse Live Terminal", version="3.6.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_cors_origins(),
@@ -2661,6 +2696,7 @@ async def api_update_settings(new_settings: UserSettings):
         old_engine = state.settings.asr_engine
         old_ram_cap = state.settings.ram_cap_gb
         old_ram_unlimited = state.settings.ram_unlimited
+        old_custom_syms = [c.model_dump() for c in state.settings.custom_symbols]
         old_mode = state.settings.analysis_mode
         old_tz = state.settings.target_timezone
         old_mods = (
@@ -2677,6 +2713,9 @@ async def api_update_settings(new_settings: UserSettings):
                 new_settings.ai.api_key = ""
         new_settings.locale_initialized = True
         state.settings = state.store.save_settings(new_settings)
+        new_custom_syms = [c.model_dump() for c in new_settings.custom_symbols]
+        if new_custom_syms != old_custom_syms:
+            state.registry.set_custom_symbols(new_custom_syms)
         if new_settings.whisper_model != old_model or new_settings.asr_engine != old_engine:
             state.asr.configure(model_name=new_settings.whisper_model, engine=new_settings.asr_engine)
         if new_settings.ram_cap_gb != old_ram_cap or new_settings.ram_unlimited != old_ram_unlimited:
@@ -3121,9 +3160,9 @@ async def api_set_slot_cam_kind(channel_id: str, request: Request):
 
 
 def _infer_platform_and_name(url: str) -> tuple[str, str]:
-    """Infer platform (`youtube`/`twitch`/`kick`/`custom`) and clean default channel name from a stream URL."""
+    """Infer platform (`youtube`/`twitch`/`kick`/`x`/`custom`) and clean default channel name from a stream URL."""
     parsed = urlparse(url.strip())
-    host = (parsed.netloc or "").lower()
+    host = (parsed.netloc or "").lower().split(":", 1)[0]
     path_parts = [p for p in (parsed.path or "").split("/") if p]
     if "youtube.com" in host or "youtu.be" in host:
         plat = "youtube"
@@ -3144,6 +3183,15 @@ def _infer_platform_and_name(url: str) -> tuple[str, str]:
     if "kick.com" in host:
         slug = path_parts[0] if path_parts else "Kick Live"
         return "kick", slug[:48]
+    if is_x_url(url):
+        kind, ident = classify_x_url(url)
+        if kind == "status" and len(path_parts) >= 1 and path_parts[0].lower() != "i":
+            return "x", f"@{path_parts[0].lstrip('@')}"[:48]
+        if kind == "broadcast" and ident:
+            return "x", f"X Live ({ident[:8]})"[:48]
+        if kind == "profile" and ident:
+            return "x", f"@{ident}"[:48]
+        return "x", "X Live"
     fallback = (path_parts[-1] if path_parts else host) or "Custom Stream"
     return "custom", fallback[:48]
 
@@ -3187,14 +3235,14 @@ def parse_channels_text(raw_text: str) -> list[dict[str, Any]]:
                 "url": url,
                 "platform": plat,
                 "language": "en",
-                "default_instruments": ["NQ"],
+                "default_instruments": [],
             })
             continue
 
         url = parts[url_idx].strip()
         plat, inferred = _infer_platform_and_name(url)
         name = (parts[0] if url_idx > 0 and parts[0] else inferred)[:48]
-        inst = "NQ"
+        inst: str | None = None
         inst_set = False
         lang = "en"
         for extra in parts[url_idx + 1 :]:
@@ -3207,17 +3255,17 @@ def parse_channels_text(raw_text: str) -> list[dict[str, Any]]:
                 lang = normalize_channel_language(low)
             elif low in ("es", "pt") and (tok == low or inst_set):
                 lang = normalize_channel_language(low)
-            elif low in ("youtube", "twitch", "kick", "custom"):
-                plat = low
-            elif len(tok) <= 10 and tok.replace("/", "").isalnum():
-                inst = tok.upper()
+            elif low in ("youtube", "twitch", "kick", "x", "twitter", "custom"):
+                plat = "x" if low == "twitter" else low
+            elif len(tok) <= 14 and tok.replace("/", "").replace(".", "").replace("-", "").replace("$", "").isalnum():
+                inst = tok.lstrip("$").upper()
                 inst_set = True
         out.append({
             "name": name,
             "url": url,
             "platform": plat,
             "language": lang,
-            "default_instruments": [inst],
+            "default_instruments": [inst] if inst else [],
         })
     return out
 
@@ -3237,15 +3285,16 @@ async def api_export_channels():
             "platform": m0.get("platform") or "youtube",
             "subscribers": int(ch.get("subscribers") or 0),
             "language": (tile.language if tile else ch.get("language")) or "en",
+            "market_profile": (tile.market_profile if tile else ch.get("market_profile")) or "auto",
             "prop_firms": ch.get("prop_firms") or [],
-            "default_instruments": ch.get("default_instruments") or ["NQ"],
+            "default_instruments": ch.get("default_instruments") or [],
         })
-    return {"version": "3.1", "channels": items}
+    return {"version": "3.2", "channels": items}
 
 
 @app.get("/api/channels/export.txt")
 async def api_export_channels_txt():
-    """Export user's custom channels as clean human-readable plain text (`Name | URL | Instrument`)."""
+    """Export user's custom channels as clean human-readable plain text (`Name | URL | Instrument | Language`)."""
     lines = [
         f"# PropPulse Live Terminal — Channels List Backup ({utc_now_iso()[:10]})",
         "# Format: Name | URL | Instrument | Language",
@@ -3257,10 +3306,11 @@ async def api_export_channels_txt():
         if not url:
             continue
         name = str(ch.get("name") or "").replace("|", " ").strip()
-        inst = ((ch.get("default_instruments") or ["NQ"])[0] or "NQ").strip()
+        def_insts = ch.get("default_instruments") or []
+        inst = str(def_insts[0]).strip() if def_insts else ""
         tile = state.tiles.get(str(ch.get("id") or ""))
         lang = str((tile.language if tile else ch.get("language")) or "en").strip()
-        lines.append(f"{name} | {url} | {inst} | {lang}")
+        lines.append(f"{name} | {url} | {inst} | {lang}" if inst else f"{name} | {url} | {lang}")
     return Response(
         content="\n".join(lines) + "\n",
         media_type="text/plain; charset=utf-8",
@@ -3293,7 +3343,11 @@ async def api_import_channels_text(request: Request):
             skipped += 1
             continue
         existing_urls.add(req.url.strip().lower())
-        ch = await api_add_custom_channel(req)
+        try:
+            ch = await api_add_custom_channel(req)
+        except HTTPException:
+            skipped += 1
+            continue
         added.append(ch["id"])
     return {"ok": True, "imported": len(added), "skipped": skipped, "channel_ids": added}
 
@@ -3341,7 +3395,11 @@ async def api_restore_full_backup(request: Request):
                 skipped_channels += 1
                 continue
             existing_urls.add(req.url.strip().lower())
-            await api_add_custom_channel(req)
+            try:
+                await api_add_custom_channel(req)
+            except HTTPException:
+                skipped_channels += 1
+                continue
             imported_channels += 1
 
     restored_overrides = 0
@@ -3381,7 +3439,11 @@ async def api_restore_full_backup(request: Request):
         old_engine = state.settings.asr_engine
         old_ram_cap = state.settings.ram_cap_gb
         old_ram_unlimited = state.settings.ram_unlimited
+        old_custom_syms = [c.model_dump() for c in state.settings.custom_symbols]
         state.settings = state.store.save_settings(new_s)
+        new_custom_syms = [c.model_dump() for c in new_s.custom_symbols]
+        if new_custom_syms != old_custom_syms:
+            state.registry.set_custom_symbols(new_custom_syms)
         if new_s.whisper_model != old_model or new_s.asr_engine != old_engine:
             state.asr.configure(model_name=new_s.whisper_model, engine=new_s.asr_engine)
         if new_s.ram_cap_gb != old_ram_cap or new_s.ram_unlimited != old_ram_unlimited:
@@ -3429,7 +3491,11 @@ async def api_import_channels(request: Request):
             skipped += 1
             continue
         existing_urls.add(req.url.strip().lower())
-        ch = await api_add_custom_channel(req)
+        try:
+            ch = await api_add_custom_channel(req)
+        except HTTPException:
+            skipped += 1
+            continue
         added.append(ch["id"])
     return {"ok": True, "imported": len(added), "skipped": skipped, "channel_ids": added}
 
@@ -3457,10 +3523,15 @@ async def api_resolve_prediction(pred_id: str, request: Request):
 
 
 async def _probe_new_custom_channel(platform: str, url: str, name: str) -> dict[str, Any] | None:
-    """Fast live-status check for newly added YouTube/Twitch/Kick channels so offline/404 URLs don't crash-loop."""
-    if state.offline or platform not in ("youtube", "twitch", "kick"):
+    """Fast live-status check for newly added YouTube/Twitch/Kick/X channels so offline/404 URLs don't crash-loop."""
+    if state.offline or platform not in ("youtube", "twitch", "kick", "x"):
         return None
     try:
+        if platform == "x":
+            return await asyncio.wait_for(
+                probe_x_live(url, cookies_from_browser=state.settings.cookies_from_browser, timeout_s=10.0),
+                timeout=11.0,
+            )
         client = _get_shared_client()
         if platform == "youtube":
             coro = probe_youtube_live(client, url)
@@ -3475,6 +3546,32 @@ async def _probe_new_custom_channel(platform: str, url: str, name: str) -> dict[
 
 @app.post("/api/channels/custom")
 async def api_add_custom_channel(req: CustomChannelCreate):
+    eff_platform = "x" if (is_x_url(req.url) and req.platform != "custom") else req.platform
+    if eff_platform == "x":
+        x_kind, _ = classify_x_url(req.url)
+        if x_kind == "spaces":
+            raise HTTPException(
+                400,
+                "目前 X.com 僅支援視訊直播（x.com/i/broadcasts/... 或直播貼文 x.com/<user>/status/...），暫不支援純語音 X Spaces。",
+            )
+        if x_kind == "profile":
+            raise HTTPException(
+                400,
+                "X.com 請貼上實際直播網址（x.com/i/broadcasts/... 或直播貼文 x.com/<user>/status/...），而非帳戶主頁。",
+            )
+        if x_kind not in ("broadcast", "status"):
+            raise HTTPException(
+                400,
+                "無效的 X.com 直播連結，請貼上 x.com/i/broadcasts/... 或 x.com/<user>/status/... 網址。",
+            )
+
+    norm_req_url = req.url.strip().rstrip("/").lower()
+    for existing in state.store.list_custom_channels():
+        for m in existing.get("mirrors") or []:
+            ex_u = str(m.get("url") or m.get("channel_url") or "").strip().rstrip("/").lower()
+            if ex_u and ex_u == norm_req_url:
+                raise HTTPException(409, "此直播連結已存在於頻道清單中，請勿重複新增。")
+
     cid = f"ch_custom_{uuid.uuid4().hex[:8]}"
     ch = {
         "id": cid,
@@ -3485,35 +3582,42 @@ async def api_add_custom_channel(req: CustomChannelCreate):
         "subscribers": req.subscribers,
         "size_tier": "medium" if req.subscribers >= 30_000 else "compact",
         "language": req.language,
+        "market_profile": req.market_profile,
         "prop_firms": req.prop_firms,
-        "mirrors": [{"platform": req.platform, "url": req.url, "channel_url": req.url, "handle": req.name, "latency_rank": 1}],
+        "mirrors": [{"platform": eff_platform, "url": req.url, "channel_url": req.url, "handle": req.name, "latency_rank": 1}],
         "host_trader_ids": [],
         "default_instruments": req.default_instruments,
         "enabled": True,
         "pinned": True,
     }
-    probe = await _probe_new_custom_channel(req.platform, req.url, req.name)
+    probe = await _probe_new_custom_channel(eff_platform, req.url, req.name)
     is_live = True
     is_upcoming = False
     live_title: str | None = None
+    viewer_count: int | None = None
     stream_url = req.url
     stream_start_utc: str | None = None
-    if state.offline and req.platform in ("youtube", "twitch", "kick"):
+    if state.offline and eff_platform in ("youtube", "twitch", "kick", "x"):
         is_live = False
     elif isinstance(probe, dict):
         if probe.get("is_live"):
             is_live = True
             stream_url = str(probe.get("url") or req.url)
             live_title = probe.get("title") or None
+            if probe.get("viewer_count") is not None:
+                try:
+                    viewer_count = int(probe["viewer_count"])
+                except Exception:
+                    viewer_count = None
             stream_start_utc = probe.get("start_timestamp_utc")
         else:
             err_lc = str(probe.get("error") or "").lower()
-            yt_bot_with_cookies = (
-                req.platform == "youtube"
+            bot_with_cookies = (
+                eff_platform in ("youtube", "x")
                 and bool(state.settings.cookies_from_browser)
                 and any(tok in err_lc for tok in ("bot", "consent", "sign in", "login_required"))
             )
-            if yt_bot_with_cookies:
+            if bot_with_cookies:
                 is_live = True
             else:
                 is_live = False
@@ -3523,6 +3627,12 @@ async def api_add_custom_channel(req: CustomChannelCreate):
 
     state.store.add_custom_channel(ch)
     state._upsert_override(cid, pinned=True, enabled=True)
+    init_inst = (req.default_instruments or ["—"])[0]
+    init_ac = (
+        state.registry.get_asset_class(init_inst)
+        if init_inst not in ("—", "！", "")
+        else map_profile_to_asset_class(req.market_profile)
+    )
     # Custom live URLs are real `live` channels — NEVER mislabeled as `is_replay_test=True`!
     async with state._sync_lock:
         state.tiles[cid] = TileState(
@@ -3535,14 +3645,17 @@ async def api_add_custom_channel(req: CustomChannelCreate):
             is_upcoming=is_upcoming,
             is_replay_test=False,
             source_kind="live" if is_live else "unknown",
-            active_platform=req.platform,
-            platforms=[req.platform],
+            active_platform=eff_platform,
+            platforms=[eff_platform],
             active_stream_url=stream_url if is_live else req.url,
             live_title=live_title,
+            viewer_count=viewer_count,
             stream_start_utc=stream_start_utc,
             language=req.language,
             prop_firms=req.prop_firms,
-            instrument=(req.default_instruments or ["NQ"])[0],
+            instrument=init_inst,
+            asset_class=init_ac,
+            market_profile=req.market_profile,
             status="WATCHING" if is_live else "OFFLINE",
             status_light="yellow" if is_live else "grey",
         )
@@ -3743,7 +3856,14 @@ async def internal_asr_chunk(
                 vp_vec = np.array(vals, dtype=np.float32)
         except Exception:
             vp_vec = None
-    res = await state.asr.transcribe_pcm16(pcm, language_hint=language)
+    tile_obj = state.tiles.get(channel_id)
+    ch_insts = [tile_obj.instrument] if (tile_obj and tile_obj.instrument not in ("—", "！", "")) else []
+    prompt_override = state.registry.build_whisper_prompt(
+        language=language,
+        market_profile=(tile_obj.market_profile if tile_obj else "auto"),
+        channel_instruments=ch_insts,
+    )
+    res = await state.asr.transcribe_pcm16(pcm, language_hint=language, prompt_override=prompt_override)
     text = (res.get("text") or "").strip()
     if text:
         await state.process_transcript(

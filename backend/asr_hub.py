@@ -332,7 +332,12 @@ class SharedASRHub:
             return True
         return False
 
-    def transcribe_pcm16_sync(self, pcm16_bytes: bytes, language_hint: str | None = None) -> dict[str, Any]:
+    def transcribe_pcm16_sync(
+        self,
+        pcm16_bytes: bytes,
+        language_hint: str | None = None,
+        prompt_override: str | None = None,
+    ) -> dict[str, Any]:
         """Transcribe 16kHz mono s16le PCM bytes synchronously with queue protection."""
         t0 = time.monotonic()
         if not pcm16_bytes or len(pcm16_bytes) < 6400:  # < 0.2s
@@ -409,7 +414,7 @@ class SharedASRHub:
                             "error": "en_only_model_skips_non_en_stream",
                         }
                     lang_arg = "en"
-                prompt = TRADING_PROMPTS.get(lang_arg or "en", TRADING_PROMPTS["en"])
+                prompt = (prompt_override or "").strip() or TRADING_PROMPTS.get(lang_arg or "en", TRADING_PROMPTS["en"])
 
                 parts: list[str] = []
                 logprobs: list[float] = []
@@ -530,5 +535,10 @@ class SharedASRHub:
                 self._pending_chunks = max(0, self._pending_chunks - 1)
                 self.stats["pending_chunks"] = self._pending_chunks
 
-    async def transcribe_pcm16(self, pcm16_bytes: bytes, language_hint: str | None = None) -> dict[str, Any]:
-        return await asyncio.to_thread(self.transcribe_pcm16_sync, pcm16_bytes, language_hint)
+    async def transcribe_pcm16(
+        self,
+        pcm16_bytes: bytes,
+        language_hint: str | None = None,
+        prompt_override: str | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.transcribe_pcm16_sync, pcm16_bytes, language_hint, prompt_override)

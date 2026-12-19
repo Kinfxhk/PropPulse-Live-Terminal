@@ -20,7 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
-import { bi, detectBrowserTimezone, tInstrumentName, tServerText, type UILang } from "../i18n";
+import { bi, detectBrowserTimezone, fmtInstrumentPill, tAssetClass, tInstrumentName, tServerText, type UILang } from "../i18n";
 import { Appearance } from "./Appearance";
 import type { DockTab } from "./SpeechFeedPanel";
 import type { AIWarmupState, ConsensusPayload, InstrumentConsensus, MemoryInfo, TileState, UserSettings } from "../types";
@@ -91,6 +91,7 @@ export const TopConsensusBar: React.FC<Props> = ({
   onNotifyError,
 }) => {
   const [selectedInst, setSelectedInst] = useState<string | null>(null);
+  const [stripAssetClass, setStripAssetClass] = useState<string>("all");
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [clockText, setClockText] = useState("");
   const [scanning, setScanning] = useState(false);
@@ -196,7 +197,15 @@ export const TopConsensusBar: React.FC<Props> = ({
   const maxLag = worstLagTile ? worstLagTile.latency.total_lag_s ?? worstLagTile.latency.client_buffer_lag_s ?? 0 : 0;
   const maxLagSimulated = Boolean(worstLagTile?.latency.is_simulated_drift);
   const anyLagging = laggingTiles.length > 0;
-  const expandedItem: InstrumentConsensus | undefined = consensus.instruments.find((i) => i.instrument === selectedInst);
+  const activeStripClasses = Array.from(
+    new Set(consensus.instruments.map((i) => i.asset_class).filter((x): x is string => Boolean(x && x !== "auto")))
+  );
+  const effStripClass = stripAssetClass !== "all" && activeStripClasses.includes(stripAssetClass) ? stripAssetClass : "all";
+  const stripInstruments =
+    effStripClass === "all"
+      ? consensus.instruments
+      : consensus.instruments.filter((i) => i.asset_class === effStripClass);
+  const expandedItem: InstrumentConsensus | undefined = stripInstruments.find((i) => i.instrument === selectedInst);
 
   const handleScan = async () => {
     if (offlineMode || scanning) return;
@@ -756,12 +765,47 @@ export const TopConsensusBar: React.FC<Props> = ({
 
         <span className="h-3.5 w-px shrink-0" style={{ background: "var(--rule)" }} />
 
-        {consensus.instruments.length === 0 ? (
+        {activeStripClasses.length >= 2 && (
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setStripAssetClass("all")}
+              aria-pressed={effStripClass === "all"}
+              className="h-[20px] shrink-0 rounded px-1.5 text-[10px] font-medium transition"
+              style={{
+                background: effStripClass === "all" ? "var(--selected)" : "var(--bar)",
+                color: effStripClass === "all" ? "var(--accent)" : "var(--soft)",
+                border: `1px solid ${effStripClass === "all" ? "var(--accent)" : "var(--rule)"}`,
+              }}
+            >
+              {bi(lang, "全部", "All")}
+            </button>
+            {activeStripClasses.map((ac) => (
+              <button
+                key={ac}
+                type="button"
+                onClick={() => setStripAssetClass(ac)}
+                aria-pressed={effStripClass === ac}
+                className="h-[20px] shrink-0 rounded px-1.5 text-[10px] font-medium transition"
+                style={{
+                  background: effStripClass === ac ? "var(--selected)" : "var(--bar)",
+                  color: effStripClass === ac ? "var(--accent)" : "var(--soft)",
+                  border: `1px solid ${effStripClass === ac ? "var(--accent)" : "var(--rule)"}`,
+                }}
+              >
+                {tAssetClass(lang, ac)}
+              </button>
+            ))}
+            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--rule)" }} />
+          </div>
+        )}
+
+        {stripInstruments.length === 0 ? (
           <span className="truncate text-[11px]" style={{ color: "var(--muted)" }}>
             {bi(lang, "尚無可見直播品種（開播後即時依可見格彙算）", "No active instruments yet (updates live once streams connect)")}
           </span>
         ) : (
-          consensus.instruments.map((inst) => {
+          stripInstruments.map((inst) => {
             const isSel = selectedInst === inst.instrument;
             const verdictColor =
               inst.verdict === "LONG"
@@ -782,7 +826,8 @@ export const TopConsensusBar: React.FC<Props> = ({
                 ? bi(lang, `${inst.bull_count + inst.bear_count}/${inst.total_traders}有向`, `${inst.bull_count + inst.bear_count}/${inst.total_traders} Active`)
                 : bi(lang, "觀望", "Flat");
 
-            const instDisplayName = tInstrumentName(lang, inst.instrument, inst.zh_name);
+            const instDisplayName = tInstrumentName(lang, inst.instrument, inst.zh_name, inst.en_name);
+            const pillLabel = fmtInstrumentPill(lang, inst.instrument, inst.zh_name, inst.en_name, inst.asset_class);
             const inTradeTip = bi(
               lang,
               `實倉 多${inst.in_trade_bull ?? 0}/空${inst.in_trade_bear ?? 0} · 口頭偏向 多${inst.bias_bull ?? 0}/空${inst.bias_bear ?? 0}`,
@@ -806,7 +851,7 @@ export const TopConsensusBar: React.FC<Props> = ({
                   `${instDisplayName} (${inst.total_traders} ${inst.total_traders === 1 ? "desk" : "desks"}) · ${inTradeTip} · Flat ${inst.flat_count} · Uncertain ${inst.uncertain_count}${inst.verdict_note ? ` · ${tServerText(lang, inst.verdict_note)}` : ""}`
                 )}
               >
-                <span className="font-semibold">{inst.instrument}</span>
+                <span className="font-semibold">{pillLabel}</span>
                 <span className="flex h-1.5 w-10 overflow-hidden rounded-full" style={{ background: "var(--track)" }}>
                   {inst.bull_pct > 0 && <span style={{ width: `${inst.bull_pct}%`, background: "var(--up)" }} />}
                   {inst.bear_pct > 0 && <span style={{ width: `${inst.bear_pct}%`, background: "var(--down)" }} />}
@@ -853,7 +898,7 @@ export const TopConsensusBar: React.FC<Props> = ({
               {bi(
                 lang,
                 `${expandedItem.instrument}（${expandedItem.zh_name}）實時分佈 — 共 ${expandedItem.total_traders} 台（實倉 多 ${expandedItem.in_trade_bull ?? 0} / 空 ${expandedItem.in_trade_bear ?? 0} · 口頭偏向 多 ${expandedItem.bias_bull ?? 0} / 空 ${expandedItem.bias_bear ?? 0}）${expandedItem.verdict_note ? ` · ${expandedItem.verdict_note}` : ""}`,
-                `${expandedItem.instrument} (${tInstrumentName(lang, expandedItem.instrument, expandedItem.zh_name)}) Live Breakdown — ${expandedItem.total_traders} desks (Held L:${expandedItem.in_trade_bull ?? 0} / S:${expandedItem.in_trade_bear ?? 0} · Verbal Bias L:${expandedItem.bias_bull ?? 0} / S:${expandedItem.bias_bear ?? 0})${expandedItem.verdict_note ? ` · ${tServerText(lang, expandedItem.verdict_note)}` : ""}`
+                `${expandedItem.instrument} (${tInstrumentName(lang, expandedItem.instrument, expandedItem.zh_name, expandedItem.en_name)}) Live Breakdown — ${expandedItem.total_traders} desks (Held L:${expandedItem.in_trade_bull ?? 0} / S:${expandedItem.in_trade_bear ?? 0} · Verbal Bias L:${expandedItem.bias_bull ?? 0} / S:${expandedItem.bias_bear ?? 0})${expandedItem.verdict_note ? ` · ${tServerText(lang, expandedItem.verdict_note)}` : ""}`
               )}
             </div>
             <button type="button" onClick={() => setSelectedInst(null)} className="pp-btn h-[22px] text-[11px]">

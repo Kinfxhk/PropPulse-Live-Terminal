@@ -15,6 +15,24 @@ export type CamFilterMode = "all" | "human_only" | "cam_or_vtuber";
 export type ConsensusGranularity = "channel" | "host";
 export type UILanguage = "zh" | "en";
 export type ASREngine = "auto" | "faster-whisper" | "mlx-whisper";
+export type PlatformKind = "youtube" | "kick" | "twitch" | "x" | "custom";
+export type AssetClass =
+  | "auto"
+  | "futures"
+  | "us_etf"
+  | "us_stock"
+  | "hk_stock"
+  | "intl_equity"
+  | "forex_cfd"
+  | "crypto";
+export type MarketProfile =
+  | "auto"
+  | "futures"
+  | "us_equity"
+  | "hk_equity"
+  | "intl_equity"
+  | "forex_cfd"
+  | "crypto";
 export type AIProviderKind =
   | "disabled"
   | "lmstudio"
@@ -59,6 +77,22 @@ export interface AIChatMessage {
   offline_fallback?: boolean;
 }
 
+export interface CustomSymbolEntry {
+  symbol: string;
+  label: string;
+  aliases: string[];
+  asset_class: AssetClass;
+}
+
+export interface InstrumentCatalogItem {
+  canonical: string;
+  name: string;
+  zh_name: string;
+  asset_class: AssetClass;
+  category: string;
+  custom?: boolean;
+}
+
 export interface ConflictDetail {
   field: string;
   reason: string;
@@ -97,8 +131,10 @@ export interface UserSettings {
   filter_platforms: string[];
   filter_languages: string[];
   filter_firms: string[];
+  filter_asset_classes?: string[];
   filter_instruments: string[];
   filter_lights: string[];
+  custom_symbols?: CustomSymbolEntry[];
   min_subscribers: number;
   ai?: AIProviderConfig;
 }
@@ -278,6 +314,8 @@ export interface TileState {
   direction: DirectionValue;
   direction_bias: DirectionValue;
   instrument: string;
+  asset_class?: string;
+  market_profile?: MarketProfile;
   raw_contract: string | null;
   position_size: string;
   entry_price?: number | null;
@@ -353,6 +391,8 @@ export interface ConsensusTraderEntry {
 export interface InstrumentConsensus {
   instrument: string;
   zh_name: string;
+  en_name?: string;
+  asset_class?: string;
   total_traders: number;
   bull_count: number;
   bear_count: number;
@@ -505,6 +545,7 @@ export interface StateSnapshot {
   asr_stats: ASRStats;
   ai_warmup?: AIWarmupState;
   settings: UserSettings;
+  instruments_catalog?: InstrumentCatalogItem[];
   consensus: ConsensusPayload;
   visible_tiles: TileState[];
   all_channels_summary: ChannelSummary[];

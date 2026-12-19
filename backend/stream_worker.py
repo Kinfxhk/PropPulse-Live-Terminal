@@ -189,9 +189,18 @@ def resolve_stream_media_url(
     cmd = [ytdlp, "--no-warnings", "--no-playlist", "-f", fmt, "--dump-single-json", stream_url]
     if cookies_from_browser:
         cmd.extend(["--cookies-from-browser", cookies_from_browser])
+    is_x_host = (parsed.netloc or "").lower().split(":", 1)[0] in (
+        "x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"
+    )
+    proc: subprocess.Popen[str] | None = None
     try:
-        out = subprocess.check_output(cmd, stderr=subprocess.PIPE, text=True, timeout=20.0)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err_out = proc.communicate(timeout=20.0)
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, output=out, stderr=err_out)
         info = json.loads(out)
+        if is_x_host and not is_replay_test and str(info.get("live_status") or "").lower() == "was_live":
+            return (None, None, {}, "X.com livestream has ended (was_live)")
         hdrs = dict(info.get("http_headers") or {})
         req_fmts = info.get("requested_formats")
         if isinstance(req_fmts, list) and len(req_fmts) >= 2:
@@ -203,10 +212,26 @@ def resolve_stream_media_url(
         if not v_url:
             return (None, None, {}, "yt-dlp returned empty URL")
         return (v_url, v_url, hdrs, None)
+    except subprocess.TimeoutExpired:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+        return (None, None, {}, "yt-dlp timed out after 20s")
     except subprocess.CalledProcessError as exc:
         err = (exc.stderr or str(exc)).strip()[-200:]
+        if is_x_host and not cookies_from_browser and any(k in err.lower() for k in ("login", "sign in", "401", "403", "cookies", "auth")):
+            err = f"{err} (X.com 需啟用瀏覽器 Cookie / Enable Browser Cookies in Settings)"
         return (None, None, {}, f"yt-dlp error: {err}")
     except Exception as exc:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
         return (None, None, {}, str(exc)[:180])
 
 

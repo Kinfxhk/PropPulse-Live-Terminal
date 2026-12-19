@@ -115,6 +115,7 @@ export const api = {
     platform: string;
     subscribers: number;
     language: string;
+    market_profile?: string;
     prop_firms: string[];
     default_instruments: string[];
   }) =>
@@ -122,6 +123,7 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+      timeoutMs: 25_000,
     }),
   deleteCustomChannel: (cid: string) =>
     req<any>(`/api/channels/custom/${enc(cid)}`, { method: "DELETE" }),
