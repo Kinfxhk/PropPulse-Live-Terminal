@@ -349,15 +349,9 @@ class SharedASRHub:
         except Exception as exc:
             return {"text": "", "language": language_hint or "en", "confidence": 0.0, "ms": 0, "error": str(exc)[:100]}
 
-        model = self._ensure_loaded()
-        if model is None:
-            return {
-                "text": "",
-                "language": language_hint or "en",
-                "confidence": 0.0,
-                "ms": int((time.monotonic() - t0) * 1000),
-                "error": self._load_error or "asr_model_unavailable",
-            }
+        # Load and bind the engine only while holding the inference lock.
+        # configure() swaps the model under that same lock, so a chunk loaded
+        # before an engine switch cannot call the new backend on the old model.
 
         # Reject immediately if queue is saturated (protects live latency during NY Open floods!)
         with self._stats_lock:
@@ -377,6 +371,15 @@ class SharedASRHub:
         t_wait0 = time.monotonic()
         try:
             with self._infer_lock:
+                model = self._ensure_loaded()
+                if model is None:
+                    return {
+                        "text": "",
+                        "language": language_hint or "en",
+                        "confidence": 0.0,
+                        "ms": int((time.monotonic() - t0) * 1000),
+                        "error": self._load_error or "asr_model_unavailable",
+                    }
                 queue_wait_s = time.monotonic() - t_wait0
                 queue_wait_ms = queue_wait_s * 1000.0
                 if queue_wait_s > STALE_QUEUE_DROP_S:

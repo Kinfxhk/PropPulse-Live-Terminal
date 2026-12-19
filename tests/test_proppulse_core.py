@@ -1916,6 +1916,81 @@ class TestPropPulseCore(unittest.TestCase):
                 orch_mod.LocalStore = orig_store_cls  # type: ignore[assignment]
                 st.close()
 
+    def test_38_engine_switch_does_not_dispatch_stale_model(self):
+        """A chunk that starts loading before an engine switch must not call the new backend on the old model."""
+        import threading
+        import numpy as np
+        from backend.asr_hub import SharedASRHub
+
+        cap = {
+            "preferred": "faster-whisper",
+            "available": ["faster-whisper", "mlx-whisper"],
+            "device": "cpu",
+            "compute_type": "int8",
+            "apple_silicon": True,
+        }
+
+        class OldFaster:
+            def transcribe(self, audio, **kwargs):
+                if "path_or_hf_repo" in kwargs:
+                    raise TypeError("faster-whisper model got mlx kwargs")
+
+                class Seg:
+                    text = "hello market"
+                    no_speech_prob = 0.0
+                    compression_ratio = 1.0
+                    avg_logprob = -0.2
+
+                class Info:
+                    language = "en"
+                    language_probability = 0.9
+
+                return [Seg()], Info()
+
+        hub = SharedASRHub(model_name="base", engine="faster-whisper", cap=cap)
+        hub._model = OldFaster()
+        hub._backend_active = "faster-whisper"
+        hub._active_engine = "faster-whisper"
+
+        orig = hub._ensure_loaded
+        gate = threading.Event()
+        released = threading.Event()
+
+        def loaded():
+            model = orig()
+            gate.set()
+            released.wait(3)
+            return model
+
+        hub._ensure_loaded = loaded
+        pcm = (np.sin(np.linspace(0, 40, 16000)) * 8000).astype(np.int16).tobytes()
+        result = {}
+
+        def worker():
+            result["out"] = hub.transcribe_pcm16_sync(pcm, "en")
+
+        t = threading.Thread(target=worker)
+        t.start()
+        self.assertTrue(gate.wait(3))
+        cfg_done = threading.Event()
+
+        def switch():
+            hub.configure(engine="mlx-whisper")
+            cfg_done.set()
+
+        c = threading.Thread(target=switch)
+        c.start()
+        self.assertFalse(cfg_done.wait(0.4), "engine switch must wait until the in-flight chunk binds its model")
+        released.set()
+        t.join(4)
+        c.join(4)
+        self.assertEqual(result.get("out", {}).get("text"), "hello market")
+        self.assertNotIn("error", result.get("out", {}))
+        self.assertEqual(hub.requested_engine, "mlx-whisper")
+        self.assertEqual(hub._pending_chunks, 0)
+
+
+
 
 if __name__ == "__main__":
     unittest.main()
