@@ -16,6 +16,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from backend.instrument_registry import (
+    AMBIGUOUS_SPEECH_TICKERS,
+    INST_DICT_PATH,
+    InstrumentRegistry,
+)
 from backend.models_schema import (
     ConflictDetail,
     CongruenceInfo,
@@ -26,7 +31,6 @@ from backend.models_schema import (
 from backend.slm_refiner import LocalSLMRefiner
 
 ROOT = Path(__file__).resolve().parent.parent
-INST_DICT_PATH = ROOT / "data" / "instruments_dict.json"
 
 # ---- Guard filters (Negation, Hypothetical, Past-Tense Recap, Third-Party Chat, Promo) ----
 RE_PROMO_NOISE = re.compile(
@@ -76,20 +80,34 @@ RE_COPY_ACCOUNTS = re.compile(
 )
 
 # ---- Multi-language trade & sentiment regexes (ASCII uses \b; CJK/Cantonese NEVER uses \b!) ----
+# Complex options seller / credit / multi-leg strategies: do NOT blindly map to simple directional LONG/SHORT!
+RE_OPTION_COMPLEX_STRATEGY = re.compile(
+    r"\b(?:(?:sell(?:ing)?|sold|short(?:ing)?|writ(?:e|ing))\s+(?:\d{1,5}\s+)?(?:[a-z0-9$.]{1,10}\s+){0,2}(?:covered\s+|naked\s+|cash[\-\s]secured\s+|0dte\s+)?(?:calls?|puts?)|"
+    r"covered\s+calls?|cash[\-\s]secured\s+puts?|iron\s+condors?|straddles?|strangles?|credit\s+spreads?)\b|"
+    r"賣出認購|賣出認沽|沽出期權|備兌看漲|跨式|勒式",
+    re.IGNORECASE,
+)
 RE_LONG_ENTRY = re.compile(
-    r"(?:\b(?:i(?:'m| am)?\s+(?:in\s+)?long|entered\s+long|going\s+long|bought\s+\d|taking\s+(?:a\s+)?long|"
-    r"filled\s+(?:on\s+)?long|got\s+tagged\s+in\s+long|flipping\s+long|reversed?\s+(?:from\s+short\s+)?to\s+long|"
-    r"long\s+\d{1,4}(?:\.\d+)?\s*(?:nq|mnq|es|mes|gc|mgc|cl|mcl|ym|mym|rty|m2k|xauusd|us30|contracts?|minis?|micros?|lots?)|"
-    r"estoy\s+largo|entr[eé]\s+(?:en\s+)?compra|compr[eé]\s+\d|estou\s+comprado|comprado\s+no)\b|"
-    r"進場做多|已做多|買入進場|入咗多|做多進場|買入\d+口)",
+    r"(?:\b(?:i(?:'m| am)?\s+(?:in\s+)?long|entered\s+long|going\s+long|"
+    r"bought\s+\d+\b(?![^,.!?]{0,30}\bputs?\b)|"
+    r"taking\s+(?:a\s+)?long|filled\s+(?:on\s+)?long|got\s+tagged\s+in\s+long|"
+    r"flipping\s+long|reversed?\s+(?:from\s+short\s+)?to\s+long|"
+    r"(?:bought|grabbed|picked\s+up|entered|i(?:'m| am)\s+in|taking|adding)\s+(?:\d{1,5}\s+)?(?:[a-z0-9$.]{1,10}\s+){0,2}(?:0dte\s+)?calls?\b|"
+    r"(?:bought|grabbed|picked\s+up)\s+(?:some\s+)?(?:shares?\s+of\s+\$?[a-z]{1,6}|\$[a-z]{1,6})\b|"
+    r"long\s+\d{1,5}(?:\.\d+)?\s*(?:x\b|nq|mnq|es|mes|gc|mgc|cl|mcl|ym|mym|rty|m2k|xauusd|us30|contracts?|minis?|micros?|lots?|shares?|calls?|usdt?|u\b)|"
+    r"estoy\s+largo|entr[eé]\s+(?:en\s+)?compra|compr[eé]\s+\d+|estou\s+comprado|comprado\s+no)\b|"
+    r"進場做多|已做多|買入進場|入咗多|做多進場|開多|"
+    r"(?:買入|買咗|入咗)\s*\d+\s*[口股手張](?!\s*(?:熊證|認沽))|買(?:咗|入)?\s*\d*\s*[口張手股]?(?:牛證|認購))",
     re.IGNORECASE,
 )
 RE_SHORT_ENTRY = re.compile(
-    r"(?:\b(?:i(?:'m| am)?\s+(?:in\s+)?short|entered\s+short|going\s+short|sold\s+\d|taking\s+(?:a\s+)?short|"
+    r"(?:\b(?:i(?:'m| am)?\s+(?:in\s+)?short|entered\s+short|going\s+short|sold\s+\d+|taking\s+(?:a\s+)?short|"
     r"filled\s+(?:on\s+)?short|got\s+tagged\s+in\s+short|flipping\s+short|reversed?\s+(?:from\s+long\s+)?to\s+short|"
-    r"short\s+\d{1,4}(?:\.\d+)?\s*(?:nq|mnq|es|mes|gc|mgc|cl|mcl|ym|mym|rty|m2k|xauusd|us30|contracts?|minis?|micros?|lots?)|"
-    r"estoy\s+corto|entr[eé]\s+(?:en\s+)?venta|vend[ií]\s+\d|estou\s+vendido|vendido\s+no)\b|"
-    r"進場做空|已做空|賣出進場|入咗空|沽空進場|做空\d+口|沽空\d+[口張])",
+    r"(?:bought|grabbed|picked\s+up|entered|i(?:'m| am)\s+in|taking|adding)\s+(?:\d{1,5}\s+)?(?:[a-z0-9$.]{1,10}\s+){0,2}(?:0dte\s+)?puts?\b|"
+    r"short\s+\d{1,5}(?:\.\d+)?\s*(?:x\b|nq|mnq|es|mes|gc|mgc|cl|mcl|ym|mym|rty|m2k|xauusd|us30|contracts?|minis?|micros?|lots?|shares?|puts?|usdt?|u\b)|"
+    r"estoy\s+corto|entr[eé]\s+(?:en\s+)?venta|vend[ií]\s+\d+|estou\s+vendido|vendido\s+no)\b|"
+    r"進場做空|已做空|賣出進場|入咗空|沽空進場|開空|"
+    r"(?:做空|沽空|沽咗|沽出)\s*\d+\s*[口股手張]|買(?:咗|入)?\s*\d*\s*[口張手股]?(?:熊證|認沽))",
     re.IGNORECASE,
 )
 RE_GENERIC_ENTRY = re.compile(
@@ -199,11 +217,12 @@ def detect_speech_disfluencies(text: str, language: str = "en") -> dict[str, Any
     cjk_n = len(RE_CJK_CHAR.findall(s))
     wc = round(latin_n + cjk_n * 0.58, 1)
     return {"self_corrections": sc_hits, "restarts": rs_hits, "word_count": wc}
-# Supports 1–4 digits AND decimal CFD lots (`2.5 lots`), while rejecting `10 ES points`!
+# Supports futures contracts, equity shares, options calls/puts, crypto USDT/leverage & HK board lots
+# while rejecting `10 ES points`!
 RE_SIZE = re.compile(
-    r"(?:(?<!\d\.)\b(\d{1,4}(?:\.\d{1,2})?)\s*(?:contracts?|cts?|minis?|micros?|lots?|"
+    r"(?:(?<!\d\.)\b(\d{1,6}(?:\.\d{1,2})?)\s*(?:contracts?|cts?|minis?|micros?|lots?|shares?|sh\b|calls?|puts?|usdt|usdc|"
     r"(?:m?nq|m?es|m?ym|m?gc|m?cl|rty|m2k|xauusd|us30)(?!\s*(?:points?|ticks?|handles?)))\b|"
-    r"(\d{1,4}(?:\.\d{1,2})?)\s*(?:口|張|手))",
+    r"(\d{1,6}(?:\.\d{1,2})?)\s*(?:口|張|手|股|U\b))",
     re.IGNORECASE,
 )
 # Fixed right boundary `(?!\d)` so `$1500` parses as `1500.0` (never `$150`), and excludes `$50K` / account balances!
@@ -246,8 +265,8 @@ RE_I_TOLD_YOU = re.compile(
     re.IGNORECASE,
 )
 
-# Ambiguous 2-letter tickers that collide with everyday Spanish/Portuguese/English words
-AMBIGUOUS_SHORT_TICKERS = {"SI", "ES", "CL", "GC", "NG", "HG", "ZB", "ZN", "ZC", "ZS", "ZW"}
+# Ambiguous tickers that collide with everyday Spanish/Portuguese/English words
+AMBIGUOUS_SHORT_TICKERS = AMBIGUOUS_SPEECH_TICKERS
 
 # Canonical micro -> clean normalized micro symbol when merge_micro_contracts=False
 MICRO_STRIP_MONTH = re.compile(r"^(M?(?:NQ|ES|YM|GC|CL|6E|6B|6J|6A|6C)|M2K|RTY|SIL|MBT|MET|NKD|ZB|ZN|ZC|ZS|ZW)(?:[FGHJKMNQUVXZ]\d{1,4}|1!)$")
@@ -269,19 +288,21 @@ def normalize_unmerged_contract(raw_contract: str | None, fallback_canon: str) -
 
 
 class InstrumentNormalizer:
-    def __init__(self, dict_path: Path = INST_DICT_PATH):
-        data = json.loads(dict_path.read_text(encoding="utf-8"))
-        self.instruments: list[dict[str, Any]] = data["instruments"]
-        self.by_canonical: dict[str, dict[str, Any]] = {i["canonical"]: i for i in self.instruments}
-        self._compiled: list[tuple[str, re.Pattern[str], re.Pattern[str], list[str]]] = []
-        for inst in self.instruments:
-            raw_rx = inst["contract_regex"].replace(r"1!)?\b", r"1!)?(?![A-Za-z0-9])")
-            if raw_rx.endswith(r"\b"):
-                raw_rx = raw_rx[:-2] + r"(?![A-Za-z0-9])"
-            pat_ci = re.compile(raw_rx, re.IGNORECASE)
-            pat_cs = re.compile(raw_rx)
-            aliases = sorted(inst["spoken_aliases"], key=len, reverse=True)
-            self._compiled.append((inst["canonical"], pat_ci, pat_cs, aliases))
+    """Backwards-compatible facade backed by the hot-reloadable multi-asset `InstrumentRegistry`."""
+
+    def __init__(self, dict_path: Path = INST_DICT_PATH, registry: InstrumentRegistry | None = None):
+        self.registry: InstrumentRegistry = registry if registry is not None else InstrumentRegistry(dict_path=dict_path)
+
+    @property
+    def instruments(self) -> list[dict[str, Any]]:
+        return self.registry.instruments
+
+    @property
+    def by_canonical(self) -> dict[str, dict[str, Any]]:
+        return self.registry.by_canonical
+
+    def set_custom_symbols(self, custom_symbols: list[dict[str, Any] | str]) -> None:
+        self.registry.set_custom_symbols(custom_symbols)
 
     def detect_from_text(
         self,
@@ -291,81 +312,18 @@ class InstrumentNormalizer:
         language: str = "en",
         anchor_pos: int | None = None,
     ) -> tuple[str | None, str | None, list[str]]:
-        """
-        Returns (canonical_symbol, raw_contract_match, all_detected_canonicals).
-        - Picks instrument closest to `anchor_pos` (e.g. trade verb) instead of JSON catalog order!
-        - Language-aware: prevents Spanish 'si' -> SI and 'es' -> ES false positives while
-          allowing lowercase English trading context ('long 2 es', 'buying cl').
-        """
-        if not text:
-            return (None, None, [])
-        hits: list[tuple[int, str, str]] = []  # (char_pos, canonical, raw_match)
-        text_lc = text.lower()
-        non_en_romance = language in ("es", "pt")
-
-        for canon, pat_ci, pat_cs, aliases in self._compiled:
-            matched_pos: int | None = None
-            matched_raw: str | None = None
-
-            if is_speech and canon in AMBIGUOUS_SHORT_TICKERS:
-                m = pat_cs.search(text)
-                if m and non_en_romance and m.group(0).upper() in ("SI", "ES") and not re.search(r"[/\$](?:ES|SI)\b|\b(?:M?ES\d|ES1!|SI1!)", text):
-                    m = None
-                # Allow lowercase English short ticker ONLY when immediately preceded by qty or buy/sell/long/short verb!
-                if m is None and not non_en_romance:
-                    ctx_m = re.search(
-                        rf"\b(?:long|short|buy(?:ing)?|sell(?:ing)?|bought|sold|\d{{1,4}})\s+({canon.lower()})\b",
-                        text_lc,
-                    )
-                    if ctx_m:
-                        matched_pos = ctx_m.start(1)
-                        matched_raw = ctx_m.group(1).upper()
-                if m is not None:
-                    matched_pos = m.start()
-                    matched_raw = m.group(0).upper()
-            else:
-                m = pat_ci.search(text)
-                if m is not None:
-                    matched_pos = m.start()
-                    matched_raw = m.group(0).upper()
-
-            if matched_pos is None:
-                for al in aliases:
-                    if is_speech and len(al) <= 2 and al.upper() in AMBIGUOUS_SHORT_TICKERS:
-                        continue
-                    is_ascii = all(ord(ch) < 128 for ch in al)
-                    if is_ascii:
-                        am = re.search(rf"(?<![a-z0-9]){re.escape(al)}(?![a-z0-9])", text_lc)
-                        if am:
-                            matched_pos = am.start()
-                            matched_raw = al.upper()
-                            break
-                    else:
-                        idx = text_lc.find(al)
-                        if idx >= 0:
-                            matched_pos = idx
-                            matched_raw = al.upper()
-                            break
-
-            if matched_pos is not None and matched_raw is not None:
-                hits.append((matched_pos, canon, matched_raw))
-
-        if not hits:
-            return (None, None, [])
-
-        # Order by proximity to trade verb if present, else by order of appearance in utterance!
-        if anchor_pos is not None:
-            hits.sort(key=lambda h: (abs(h[0] - anchor_pos), h[0]))
-        else:
-            hits.sort(key=lambda h: h[0])
-
-        all_canon = list(dict.fromkeys(h[1] for h in hits))
-        return (hits[0][1], hits[0][2], all_canon)
+        return self.registry.detect_from_text(
+            text,
+            is_speech=is_speech,
+            language=language,
+            anchor_pos=anchor_pos,
+        )
 
 
 class FusionEngine:
-    def __init__(self):
-        self.normalizer = InstrumentNormalizer()
+    def __init__(self, registry: InstrumentRegistry | None = None):
+        self.registry = registry if registry is not None else InstrumentRegistry()
+        self.normalizer = InstrumentNormalizer(registry=self.registry)
         self.slm = LocalSLMRefiner()
         # Remember each channel's recent verbal claim for 25s (with timestamp)
         self._recent_claims: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -432,7 +390,7 @@ class FusionEngine:
                 target_price = None
 
         out["prediction"] = {
-            "instrument": eff_inst or "NQ",
+            "instrument": eff_inst or "—",
             "raw_contract": raw_c,
             "direction": pred_dir,
             "target_price": target_price,
@@ -465,11 +423,12 @@ class FusionEngine:
         is_past_recap = bool(RE_PAST_RECAP.search(text))
         is_third_party = bool(RE_THIRD_PARTY.search(text))
         is_sim_speech = bool(RE_SIM_SPEECH.search(text))
+        is_complex_option = bool(RE_OPTION_COMPLEX_STRATEGY.search(text))
         neg_long = bool(RE_NEGATED_LONG.search(text))
         neg_short = bool(RE_NEGATED_SHORT.search(text))
         be_stop = bool(RE_BREAKEVEN_STOP.search(text))
 
-        block_live_trade = is_conditional or is_past_recap or is_third_party
+        block_live_trade = is_conditional or is_past_recap or is_third_party or is_complex_option
 
         m_long = None if (neg_long or block_live_trade) else RE_LONG_ENTRY.search(text)
         m_short = None if (neg_short or block_live_trade) else RE_SHORT_ENTRY.search(text)
@@ -850,6 +809,8 @@ class FusionEngine:
         # 1. Resolve Instrument (only using FRESH OCR; unconfirmed cold-start OCR must not overwrite active instrument!)
         ocr_text_for_inst = (ocr_info.get("ticker") or "") if (not ocr_stale and (ocr_pos_valid or not tile.positions)) else ""
         ocr_canon, ocr_raw, _ = self.normalizer.detect_from_text(ocr_text_for_inst)
+        if not ocr_canon and ocr_text_for_inst:
+            ocr_canon, ocr_raw = self.normalizer.registry.canonicalize_ocr_ticker(ocr_text_for_inst)
         sp_canon = active_claim["instrument"] if active_claim else None
         sp_raw = active_claim["raw_contract"] if active_claim else None
 
@@ -903,10 +864,19 @@ class FusionEngine:
 
         is_red_day = tile.status == "RED_DAY" or tile.in_trade_while_red
         eff_day_pnl = scr_day_pnl if scr_day_pnl is not None else (scr_pnl if scr_pnl_scope == "day" else None)
-        if eff_day_pnl is not None:
-            if eff_day_pnl < -20.0:
+        eff_day_pnl_usd_equiv = (
+            ocr_info.get("day_pnl_usd_equiv")
+            if (not ocr_stale and scr_day_pnl is not None and ocr_info.get("day_pnl_usd_equiv") is not None)
+            else (
+                ocr_info.get("pnl_usd_equiv")
+                if (not ocr_stale and scr_pnl_scope == "day" and ocr_info.get("pnl_usd_equiv") is not None)
+                else eff_day_pnl
+            )
+        )
+        if eff_day_pnl_usd_equiv is not None:
+            if eff_day_pnl_usd_equiv < -20.0:
                 is_red_day = True
-            elif eff_day_pnl >= 0.0 and tile.status in ("RED_DAY", "WATCHING"):
+            elif eff_day_pnl_usd_equiv >= 0.0 and tile.status in ("RED_DAY", "WATCHING"):
                 # Trader recovered to green on the day -> clear RED_DAY lock!
                 is_red_day = False
                 tile.in_trade_while_red = False
@@ -1344,11 +1314,14 @@ class FusionEngine:
             if not settings.merge_micro_contracts and t.raw_contract:
                 inst_key = normalize_unmerged_contract(t.raw_contract, t.instrument)
 
+            entry_meta = self.registry.get_entry(t.instrument) or {}
             b = buckets.setdefault(
                 inst_key,
                 {
                     "instrument": inst_key,
-                    "zh_name": (self.normalizer.by_canonical.get(t.instrument) or {}).get("zh_name", inst_key),
+                    "zh_name": entry_meta.get("zh_name", inst_key),
+                    "en_name": entry_meta.get("name", inst_key),
+                    "asset_class": entry_meta.get("asset_class") or self.registry.get_asset_class(t.instrument),
                     "total_traders": 0,
                     "bull_count": 0,
                     "bear_count": 0,

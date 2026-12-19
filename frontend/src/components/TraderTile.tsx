@@ -16,8 +16,8 @@ import {
   Zap,
 } from "lucide-react";
 import { api, fmtCountdown, fmtSubs } from "../api";
-import { bi, detectBrowserTimezone, tServerText, type UILang } from "../i18n";
-import type { PlaybackMetrics, TileState, UserSettings } from "../types";
+import { bi, detectBrowserTimezone, fmtInstrumentPill, tServerText, type UILang } from "../i18n";
+import type { InstrumentCatalogItem, PlaybackMetrics, TileState, UserSettings } from "../types";
 import {
   advanceStallState,
   computePresentedPlaybackMetrics,
@@ -33,6 +33,7 @@ interface Props {
   tile: TileState;
   lang?: UILang;
   settings: UserSettings;
+  instrumentMeta?: InstrumentCatalogItem;
   muted: boolean;
   isSolo: boolean;
   audioVolume?: number;
@@ -113,6 +114,7 @@ const TraderTileInner: React.FC<Props> = ({
   tile,
   lang = "zh",
   settings,
+  instrumentMeta,
   muted,
   isSolo,
   audioVolume = 1.0,
@@ -1000,6 +1002,8 @@ const TraderTileInner: React.FC<Props> = ({
   const displayInstrument =
     tile.instrument === "！"
       ? "！"
+      : tile.asset_class === "hk_stock" || tile.instrument.endsWith(".HK")
+      ? fmtInstrumentPill(lang, tile.instrument, instrumentMeta?.zh_name, instrumentMeta?.name, "hk_stock")
       : tile.raw_contract && tile.raw_contract !== tile.instrument
       ? tile.raw_contract
       : tile.instrument;
@@ -1072,7 +1076,7 @@ const TraderTileInner: React.FC<Props> = ({
               className="hidden shrink-0 text-[9.5px] font-medium uppercase @[540px]:inline"
               style={{ color: "var(--muted)" }}
             >
-              {tile.active_platform === "youtube" ? "YT" : tile.active_platform}
+              {tile.active_platform === "youtube" ? "YT" : tile.active_platform === "x" ? "X" : tile.active_platform}
             </span>
           )}
           {!isCompact && isLive && (
@@ -1585,6 +1589,8 @@ const TraderTileInner: React.FC<Props> = ({
               title={
                 tile.raw_contract && tile.raw_contract !== tile.instrument
                   ? bi(lang, `原始合約 ${tile.raw_contract}（歸類 ${tile.instrument}）`, `Contract ${tile.raw_contract} (grouped as ${tile.instrument})`)
+                  : instrumentMeta
+                  ? bi(lang, `${instrumentMeta.canonical} · ${instrumentMeta.zh_name}`, `${instrumentMeta.canonical} · ${instrumentMeta.name}`)
                   : undefined
               }
             >

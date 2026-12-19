@@ -2036,7 +2036,494 @@ class TestPropPulseCore(unittest.TestCase):
         self.assertLess(out.get("queue_wait_ms", 0), 1000)
         self.assertEqual(hub._pending_chunks, 0)
 
+    def test_40_x_live_platform_probing_and_channel_import(self):
+        import asyncio
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from fastapi import HTTPException
 
+        from backend.discovery import classify_x_url, is_x_url, probe_x_live
+        from backend.models_schema import CustomChannelCreate
+        from backend.storage import LocalStore
+        import backend.orchestrator as orch_mod
+
+        # 1. URL classification across x.com / twitter.com variants
+        self.assertTrue(is_x_url("https://x.com/i/broadcasts/1RDxlyAbCdEfG"))
+        self.assertTrue(is_x_url("https://mobile.twitter.com/trader_joe/status/1899999999999999"))
+        self.assertFalse(is_x_url("https://youtube.com/@x/live"))
+        self.assertEqual(classify_x_url("https://x.com/i/broadcasts/1RDxlyAbCdEfG"), ("broadcast", "1RDxlyAbCdEfG"))
+        self.assertEqual(classify_x_url("https://twitter.com/trader_joe/status/1899999999999999"), ("status", "1899999999999999"))
+        self.assertEqual(classify_x_url("https://x.com/i/spaces/1abc234"), ("spaces", "1abc234"))
+        self.assertEqual(classify_x_url("https://x.com/trader_joe"), ("profile", "trader_joe"))
+
+        # 2. Fast rejection of X Spaces and bare profiles without spawning yt-dlp
+        with mock.patch("backend.discovery.asyncio.create_subprocess_exec", side_effect=AssertionError("must not spawn")):
+            r_sp = asyncio.run(probe_x_live("https://x.com/i/spaces/1abc234"))
+            self.assertFalse(r_sp["is_live"])
+            self.assertEqual(r_sp["error"], "x_spaces_audio_only_unsupported")
+            r_pr = asyncio.run(probe_x_live("https://x.com/trader_joe"))
+            self.assertFalse(r_pr["is_live"])
+            self.assertEqual(r_pr["error"], "x_profile_url_requires_broadcast_or_status")
+
+        # 3. Mocked yt-dlp probe for live, ended (was_live), login-required, and timeout cleanup
+        class _FakeProc:
+            def __init__(self, rc: int, out: bytes, err: bytes = b"", hang: bool = False):
+                self.returncode = rc if not hang else None
+                self._out = out
+                self._err = err
+                self._hang = hang
+                self.killed = False
+                self.waited = False
+
+            async def communicate(self):
+                if self._hang:
+                    await asyncio.sleep(5.0)
+                return (self._out, self._err)
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+            async def wait(self):
+                self.waited = True
+                return self.returncode
+
+        live_json = json.dumps({
+            "is_live": True,
+            "live_status": "is_live",
+            "title": "NVDA & NQ NY Open Live Tape",
+            "uploader": "TraderJoe",
+            "concurrent_view_count": 1420,
+            "timestamp": 1760000000,
+            "url": "https://prod-fastly.video.pscp.tv/live.m3u8",
+        }).encode()
+        ended_json = json.dumps({"is_live": False, "live_status": "was_live", "title": "Ended Stream"}).encode()
+
+        with mock.patch("backend.discovery.detect_ytdlp_bin", return_value="/usr/bin/yt-dlp"):
+            with mock.patch("backend.discovery.asyncio.create_subprocess_exec", return_value=_FakeProc(0, live_json)):
+                r_live = asyncio.run(probe_x_live("https://x.com/i/broadcasts/1RDxlyAbCdEfG", cookies_from_browser="chrome"))
+                self.assertTrue(r_live["is_live"])
+                self.assertEqual(r_live["platform"], "x")
+                self.assertEqual(r_live["viewer_count"], 1420)
+                self.assertEqual(r_live["playback_url"], "https://prod-fastly.video.pscp.tv/live.m3u8")
+
+            with mock.patch("backend.discovery.asyncio.create_subprocess_exec", return_value=_FakeProc(0, ended_json)):
+                r_end = asyncio.run(probe_x_live("https://x.com/trader_joe/status/1899999999999999"))
+                self.assertFalse(r_end["is_live"])
+                self.assertEqual(r_end["error"], "x_broadcast_ended")
+
+            with mock.patch("backend.discovery.asyncio.create_subprocess_exec", return_value=_FakeProc(1, b"", b"HTTP Error 403: login required")):
+                r_auth = asyncio.run(probe_x_live("https://x.com/i/broadcasts/1RDxlyAbCdEfG"))
+                self.assertFalse(r_auth["is_live"])
+                self.assertEqual(r_auth["error"], "x_login_required_use_cookies")
+
+            hanging_proc = _FakeProc(0, b"", hang=True)
+            with mock.patch("backend.discovery.asyncio.create_subprocess_exec", return_value=hanging_proc):
+                r_to = asyncio.run(probe_x_live("https://x.com/i/broadcasts/1RDxlyAbCdEfG", timeout_s=0.05))
+                self.assertFalse(r_to["is_live"])
+                self.assertEqual(r_to["error"], "x_probe_timeout")
+                self.assertTrue(hanging_proc.killed and hanging_proc.waited)
+
+        # 4. parse_channels_text infers X + HK/US/TW symbols cleanly
+        parsed = orch_mod.parse_channels_text(
+            "X Tape | https://x.com/i/broadcasts/1RDxlyAbCdEfG | NVDA | en\n"
+            "HK Live | https://x.com/hk_trader/status/1899999999999999 | 0700.HK | yue\n"
+            "https://x.com/i/spaces/1abc234\n"
+        )
+        self.assertEqual([p["platform"] for p in parsed], ["x", "x", "x"])
+        self.assertEqual(parsed[0]["default_instruments"], ["NVDA"])
+        self.assertEqual(parsed[1]["default_instruments"], ["0700.HK"])
+        self.assertEqual(parsed[1]["language"], "yue")
+
+        # 5. Legacy 4-platform filter_platforms migrates smoothly to include `x`; custom subset stays untouched
+        with tempfile.TemporaryDirectory(prefix="pp_x_mig_") as td:
+            sp = Path(td) / "user_settings.json"
+            dbp = Path(td) / "test.db"
+            sp.write_text(json.dumps({"filter_platforms": ["youtube", "kick", "twitch", "custom"]}), encoding="utf-8")
+            st = LocalStore(db_path=dbp, settings_path=sp)
+            try:
+                self.assertIn("x", st.load_settings().filter_platforms)
+            finally:
+                st.close()
+
+            sp.write_text(json.dumps({"filter_platforms": ["youtube", "twitch"]}), encoding="utf-8")
+            st2 = LocalStore(db_path=dbp, settings_path=sp)
+            try:
+                self.assertEqual(st2.load_settings().filter_platforms, ["youtube", "twitch"])
+            finally:
+                st2.close()
+
+            # Direct add rejects X Spaces with 400; bulk text import skips Spaces and imports valid X broadcast
+            orig_store_cls = orch_mod.LocalStore
+            orig_global = orch_mod.state
+            st3 = LocalStore(db_path=Path(td) / "api.db", settings_path=Path(td) / "api_s.json")
+            try:
+                orch_mod.LocalStore = lambda *a, **kw: st3  # type: ignore[assignment]
+                app_state = orch_mod.AppState()
+                app_state.offline = True
+                orch_mod.state = app_state
+                with mock.patch.object(app_state, "sync_workers_to_visible", return_value=None), \
+                     mock.patch.object(app_state, "broadcast_state", return_value=None):
+                    with self.assertRaises(HTTPException) as ctx:
+                        asyncio.run(
+                            orch_mod.api_add_custom_channel(
+                                CustomChannelCreate(name="BadSpace", url="https://x.com/i/spaces/1abc234", platform="x")
+                            )
+                        )
+                    self.assertEqual(ctx.exception.status_code, 400)
+
+                    class _Req:
+                        async def json(self):
+                            return {
+                                "text": (
+                                    "Valid X | https://x.com/i/broadcasts/1RDxlyAbCdEfG | NVDA | en\n"
+                                    "Invalid Space | https://x.com/i/spaces/1abc234\n"
+                                )
+                            }
+
+                    imp = asyncio.run(orch_mod.api_import_channels_text(_Req()))
+                    self.assertEqual(imp["imported"], 1)
+                    self.assertEqual(imp["skipped"], 1)
+            finally:
+                orch_mod.state = orig_global
+                orch_mod.LocalStore = orig_store_cls  # type: ignore[assignment]
+                st3.close()
+
+    def test_41_all_asset_registry_watchlist_ocr_nlp_and_multi_source_oracle(self):
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from backend.fusion_engine import FusionEngine
+        from backend.instrument_registry import InstrumentRegistry, normalize_symbol_code
+        from backend.models_schema import CustomSymbolEntry, UserSettings
+        from backend.prediction_oracle import LiveMarketQuoteFetcher
+        from backend.screen_ocr import CrossPlatformScreenOCR
+        from backend.storage import LocalStore
+        import backend.orchestrator as orch_mod
+
+        # 1. Symbol normalization across HK, TW, US, Crypto
+        self.assertEqual(normalize_symbol_code("00700.hk"), ("0700.HK", "hk_stock"))
+        self.assertEqual(normalize_symbol_code("HKEX:700"), ("0700.HK", "hk_stock"))
+        self.assertEqual(normalize_symbol_code("2330.tw"), ("2330.TW", "intl_equity"))
+        self.assertEqual(normalize_symbol_code("$nvda"), ("NVDA", "us_stock"))
+        self.assertEqual(normalize_symbol_code("BTCUSDT.P"), ("BTC", "crypto"))
+        self.assertEqual(normalize_symbol_code("HYPE-PERP"), ("HYPE", "crypto"))
+
+        reg = InstrumentRegistry()
+        fe = FusionEngine(registry=reg)
+        ocr = CrossPlatformScreenOCR(registry=reg)
+
+        # 2. Multi-asset speech parsing (US stocks, Options Calls/Puts, HK stocks, Crypto) + zero false positives!
+        p_nvda = fe.parse_utterance("Bought 500 shares of NVDA right here", language="en")
+        self.assertTrue(p_nvda["long_entry"])
+        self.assertFalse(p_nvda["short_entry"])
+        self.assertEqual(p_nvda["instrument"], "NVDA")
+        self.assertEqual(p_nvda["size_str"], "500 shares")
+
+        p_puts = fe.parse_utterance("Bought 10 QQQ puts right here", language="en")
+        self.assertTrue(p_puts["short_entry"])
+        self.assertFalse(p_puts["long_entry"])
+        self.assertIsNone(p_puts["verbal_conflict"])
+        self.assertEqual(p_puts["instrument"], "QQQ")
+
+        p_calls = fe.parse_utterance("Grabbed 5 SPY 590 calls", language="en")
+        self.assertTrue(p_calls["long_entry"])
+        self.assertFalse(p_calls["short_entry"])
+        self.assertEqual(p_calls["instrument"], "SPY")
+
+        # Complex options seller strategies must NOT misclassify as simple directional LONG/SHORT!
+        for complex_opt in ("Selling covered calls on TSLA", "Selling puts on NVDA for income"):
+            pc = fe.parse_utterance(complex_opt, language="en")
+            self.assertFalse(pc["long_entry"], complex_opt)
+            self.assertFalse(pc["short_entry"], complex_opt)
+
+        # HK stocks Cantonese/ZH
+        p_hk_long = fe.parse_utterance("我買咗 200 股騰訊", language="yue")
+        self.assertTrue(p_hk_long["long_entry"])
+        self.assertEqual(p_hk_long["instrument"], "0700.HK")
+        self.assertEqual(p_hk_long["size_str"], "200 股")
+
+        p_hk_bear = fe.parse_utterance("我買咗熊證 0700.HK", language="yue")
+        self.assertTrue(p_hk_bear["short_entry"])
+        self.assertFalse(p_hk_bear["long_entry"])
+        self.assertEqual(p_hk_bear["instrument"], "0700.HK")
+
+        p_hk_short = fe.parse_utterance("沽咗 5 手美團", language="yue")
+        self.assertTrue(p_hk_short["short_entry"])
+        self.assertEqual(p_hk_short["instrument"], "3690.HK")
+
+        # Ambiguity / false-positive shields (English words, Romance dia/sol, bare numbers!)
+        self.assertIsNone(reg.detect_from_text("I flipped a coin and hurt my arm in the hood", is_speech=True, language="en")[0])
+        self.assertIsNone(reg.detect_from_text("Gané $500 en el día bajo el sol", is_speech=True, language="es")[0])
+        self.assertEqual(reg.detect_from_text("ES bounced from 6988 to 700", is_speech=True, language="en")[2], ["ES"])
+
+        # 3. Watchlist hot-reload immediately updates NLP, OCR, Oracle, and Whisper prompt (including 1-letter `F` guard!)
+        reg.set_custom_symbols([
+            {"symbol": "RKLB", "label": "Rocket Lab", "aliases": ["rocket lab"]},
+            {"symbol": "2330.TW", "label": "台積電", "aliases": ["台積電"]},
+            {"symbol": "F", "label": "Ford", "aliases": ["ford motor"]},
+        ])
+        self.assertEqual(reg.detect_from_text("Long 200 shares of RKLB", is_speech=True, language="en")[0], "RKLB")
+        self.assertEqual(reg.detect_from_text("買咗 2330.TW", is_speech=True, language="zh")[0], "2330.TW")
+        self.assertIsNone(reg.detect_from_text("I bought a coffee in a hurry", is_speech=True, language="en")[0])
+        self.assertEqual(reg.detect_from_text("Bought 200 shares of F", is_speech=True, language="en")[0], "F")
+        self.assertEqual(reg.detect_from_text("Long $F breakout", is_speech=True, language="en")[0], "F")
+        self.assertIn("RKLB", reg.build_whisper_prompt(language="en", market_profile="us_equity", channel_instruments=["NVDA"]))
+
+        # 4. Multi-asset OCR: TradingView headers, HKEX, US stocks, Crypto exchanges, multi-currency PnL
+        ocr_hk = ocr.parse_text_fields(t_dom="LONG 1000 0700.HK UP&L +HK$8,400", t_top="Futu 0700 · 15 · HKEX")
+        self.assertEqual(ocr_hk["ticker"], "0700.HK")
+        self.assertEqual(ocr_hk["screen_direction"], "LONG")
+        self.assertEqual(ocr_hk["screen_position"], "+1000")
+        self.assertEqual(ocr_hk["pnl_usd"], 8400.0)
+        self.assertEqual(ocr_hk["platform_detected"], "Futu")
+
+        ocr_us = ocr.parse_text_fields(t_dom="+500 NVDA", t_top="NVDA · 5 · NASDAQ")
+        self.assertEqual(ocr_us["ticker"], "NVDA")
+        self.assertEqual(ocr_us["screen_direction"], "LONG")
+        self.assertEqual(ocr_us["screen_position"], "+500")
+
+        ocr_tv_custom = ocr.parse_text_fields(t_dom="LONG 300 RKLB", t_top="RKLB · 5 · NASDAQ")
+        self.assertEqual(ocr_tv_custom["ticker"], "RKLB")
+        self.assertEqual(ocr_tv_custom["screen_direction"], "LONG")
+
+        ocr_crypto = ocr.parse_text_fields(t_dom="+2.5 BTC UP&L +420.5 USDT", t_top="Binance BTCUSDT.P · 1 · BINANCE")
+        self.assertEqual(ocr_crypto["platform_detected"], "Binance")
+        self.assertEqual(ocr_crypto["ticker"], "BTC")
+        self.assertEqual(ocr_crypto["pnl_usd"], 420.5)
+
+        # 5. Multi-source Oracle quote routing & asset-class hit thresholds
+        self.assertEqual(reg.get_binance_symbol("HYPE"), "HYPEUSDT")
+        self.assertIsNone(reg.get_binance_symbol("NVDA"))
+        self.assertEqual(reg.get_yahoo_symbol("NVDA"), "NVDA")
+        self.assertEqual(reg.get_yahoo_symbol("00700.HK"), "0700.HK")
+        self.assertEqual(reg.get_yahoo_symbol("2330.TW"), "2330.TW")
+        self.assertEqual(reg.get_yahoo_symbol("BRK.B"), "BRK-B")
+        self.assertEqual(reg.get_oracle_hit_threshold("EURUSD"), 0.06)
+        self.assertEqual(reg.get_oracle_hit_threshold("NQ"), 0.08)
+        self.assertEqual(reg.get_oracle_hit_threshold("NVDA"), 0.20)
+        self.assertEqual(reg.get_oracle_hit_threshold("0700.HK"), 0.20)
+        self.assertEqual(reg.get_oracle_hit_threshold("BTC"), 0.35)
+
+        qf = LiveMarketQuoteFetcher(registry=reg)
+        with (
+            mock.patch.object(qf, "_fetch_binance", return_value=(24.5, False)) as m_bin,
+            mock.patch.object(qf, "_fetch_yahoo", return_value=(140.25, False)) as m_yah,
+        ):
+            self.assertEqual(asyncio.run(qf.get_price("HYPE")), 24.5)
+            m_bin.assert_awaited_once()
+            self.assertEqual(asyncio.run(qf.get_price("NVDA")), 140.25)
+            m_yah.assert_awaited_once()
+
+        # 6. Orchestrator PUT /api/settings persists custom_symbols & hot-syncs registry/catalog
+        with tempfile.TemporaryDirectory(prefix="pp_watch_api_") as td:
+            st = LocalStore(db_path=Path(td) / "test.db", settings_path=Path(td) / "user_settings.json")
+            orig_store_cls = orch_mod.LocalStore
+            orig_global = orch_mod.state
+            try:
+                orch_mod.LocalStore = lambda *a, **kw: st  # type: ignore[assignment]
+                app_state = orch_mod.AppState()
+                orch_mod.state = app_state
+                with mock.patch.object(app_state, "sync_workers_to_visible", return_value=None), \
+                     mock.patch.object(app_state, "broadcast_state", return_value=None):
+                    updated = UserSettings(
+                        custom_symbols=[CustomSymbolEntry(symbol="rklb", label="Rocket Lab", aliases=["rocket lab"])],
+                        filter_asset_classes=["us_stock", "hk_stock"],
+                    )
+                    res_dict = asyncio.run(orch_mod.api_update_settings(updated))
+                self.assertEqual(res_dict["custom_symbols"][0]["symbol"], "RKLB")
+                self.assertEqual(res_dict["filter_asset_classes"], ["us_stock", "hk_stock"])
+                self.assertIsNotNone(app_state.registry.get_entry("RKLB"))
+                snap = app_state.build_state_payload()
+                self.assertTrue(any(i["canonical"] == "RKLB" and i["custom"] for i in snap["instruments_catalog"]))
+            finally:
+                orch_mod.state = orig_global
+                orch_mod.LocalStore = orig_store_cls  # type: ignore[assignment]
+                st.close()
+
+    def test_42_grok47_all_asset_and_x_audit_regressions(self) -> None:
+        import asyncio
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from fastapi import HTTPException
+        from backend.instrument_registry import InstrumentRegistry
+        from backend.fusion_engine import FusionEngine
+        from backend.screen_ocr import CrossPlatformScreenOCR
+        from backend.prediction_oracle import LiveMarketQuoteFetcher
+        from backend.models_schema import CustomChannelCreate, CustomSymbolEntry, TileState, UserSettings
+        from backend.storage import LocalStore
+        import backend.orchestrator as orch_mod
+        import backend.stream_worker as sw_mod
+
+        reg = InstrumentRegistry()
+        fusion = FusionEngine(registry=reg)
+        ocr = CrossPlatformScreenOCR(registry=reg)
+
+        # 1. Variant -> canonical asset class, Oracle hit threshold, Yahoo mapping & no duplicate custom MNQ row
+        self.assertEqual(reg.get_asset_class("MNQ"), "futures")
+        self.assertEqual(reg.get_asset_class("MES"), "futures")
+        self.assertEqual(reg.get_oracle_hit_threshold("MNQ"), 0.08)
+        self.assertEqual(reg.get_yahoo_symbol("MNQ"), "NQ=F")
+        self.assertEqual(reg.get_yahoo_symbol("SPX"), "^GSPC")
+        self.assertEqual(reg.get_yahoo_symbol("NDX"), "^NDX")
+        reg.set_custom_symbols([{"symbol": "MNQ", "label": "Micro NQ"}])
+        self.assertEqual([i["canonical"] for i in reg.instruments if i["canonical"] == "MNQ"], [])
+        self.assertEqual(
+            CustomChannelCreate(name="Fut", platform="youtube", url="https://youtube.com/@fut/live", default_instruments=["MNQ"]).default_instruments,
+            ["NQ"],
+        )
+
+        # 2. Custom HK 4-digit regex `0001.HK`..`0009.HK` + bare crypto (`WIF`) & FX (`EURGBP`) inference
+        reg.set_custom_symbols([
+            {"symbol": "0001.HK", "label": "長和", "aliases": ["長和"]},
+            {"symbol": "WIF"},
+            {"symbol": "EURGBP"},
+            {"symbol": "NEWXYZ", "asset_class": "crypto"},
+        ])
+        self.assertEqual(reg.detect_from_text("0001.HK", is_speech=False)[0], "0001.HK")
+        self.assertEqual(reg.detect_from_text("HKEX:0001", is_speech=False)[0], "0001.HK")
+        self.assertEqual(reg.detect_from_text("買咗 0001號", is_speech=True, language="yue")[0], "0001.HK")
+        self.assertEqual(reg.get_asset_class("WIF"), "crypto")
+        self.assertEqual(reg.get_binance_symbol("WIF"), "WIFUSDT")
+        self.assertEqual(reg.get_asset_class("EURGBP"), "forex_cfd")
+        self.assertEqual(reg.get_yahoo_symbol("EURGBP"), "EURGBP=X")
+        self.assertEqual(reg.get_binance_symbol("NEWXYZ"), "NEWXYZUSDT")
+        self.assertEqual(CustomSymbolEntry(symbol="00700.HK").symbol, "0700.HK")
+
+        # 3. Speech ambiguity, options & Cantonese warrant guards
+        self.assertIsNone(reg.detect_from_text("bought coin", is_speech=True, language="en")[0])
+        self.assertIsNone(reg.detect_from_text("stopped at 21450 es", is_speech=True, language="en")[0])
+        self.assertIsNone(reg.detect_from_text("price is 5840 es", is_speech=True, language="en")[0])
+        self.assertEqual(reg.detect_from_text("bought 100 shares of coin", is_speech=True, language="en")[0], "COIN")
+        self.assertFalse(fusion.parse_utterance("talking about in the money calls right now", language="en")["long_entry"])
+        p_bear_w = fusion.parse_utterance("買入10股熊證", language="yue")
+        self.assertTrue(p_bear_w["short_entry"])
+        self.assertFalse(p_bear_w["long_entry"])
+        p_bull_w = fusion.parse_utterance("買入10股牛證", language="yue")
+        self.assertTrue(p_bull_w["long_entry"])
+        self.assertFalse(p_bull_w["short_entry"])
+
+        # 4. OCR ticker priority: TradingView header outranks unanchored DOM/bottom watchlist
+        ocr_tv = ocr.parse_text_fields(t_dom="SPY QQQ watchlist", t_top="NVDA · 5 · NASDAQ")
+        self.assertEqual(ocr_tv["ticker"], "NVDA")
+        ocr_tv2 = ocr.parse_text_fields(t_dom="", t_bottom="SPY", t_top="NVDA · 5 · NASDAQ")
+        self.assertEqual(ocr_tv2["ticker"], "NVDA")
+
+        # 5. Multi-currency PnL USD normalization: -HK$25 (~-$3.21 USD) does NOT trip RED_DAY; -HK$200 (~-$25.64 USD) DOES!
+        ocr_small_hk = ocr.parse_text_fields(t_dom="POS FLAT DAY P&L -HK$25.00", t_top="Futu 0700 · 15 · HKEX")
+        self.assertEqual(ocr_small_hk["day_pnl_currency"], "HKD")
+        self.assertGreater(ocr_small_hk["day_pnl_usd_equiv"], -20.0)
+        tile_hk = TileState(channel_id="ch_hk_pnl", channel_name="HK", active_host_name="HK", is_live=True, status="IN_TRADE", direction="LONG")
+        fusion.apply_multimodal_update(tile_hk, UserSettings(), ocr_info=ocr_small_hk)
+        self.assertEqual(tile_hk.status, "WATCHING")
+        ocr_big_hk = ocr.parse_text_fields(t_dom="POS FLAT DAY P&L -HK$200.00", t_top="Futu 0700 · 15 · HKEX")
+        self.assertLess(ocr_big_hk["day_pnl_usd_equiv"], -20.0)
+        tile_hk.status = "IN_TRADE"
+        fusion.apply_multimodal_update(tile_hk, UserSettings(), ocr_info=ocr_big_hk)
+        self.assertEqual(tile_hk.status, "RED_DAY")
+
+        # 6. Whisper non-English prompt never leaks English into ES/PT streams
+        p_es_us = reg.build_whisper_prompt(language="es", market_profile="us_equity")
+        self.assertIn("acciones", p_es_us.lower())
+        self.assertNotIn("Live US stocks", p_es_us)
+        p_pt_crypto = reg.build_whisper_prompt(language="pt", market_profile="crypto")
+        self.assertIn("criptomoedas", p_pt_crypto.lower())
+        self.assertNotIn("Live crypto spot", p_pt_crypto)
+
+        # 7. Oracle transient error does NOT negative-cache; 404 DOES negative-cache and clears on watchlist update
+        qf = LiveMarketQuoteFetcher(registry=reg)
+        with mock.patch.object(qf, "_fetch_yahoo", side_effect=[(None, False), (145.5, False)]) as m_yah:
+            self.assertIsNone(asyncio.run(qf.get_price("NVDA")))
+            self.assertNotIn("NVDA", qf._miss_cache)
+            self.assertEqual(asyncio.run(qf.get_price("NVDA")), 145.5)
+            self.assertEqual(m_yah.await_count, 2)
+        with mock.patch.object(qf, "_fetch_yahoo", return_value=(None, True)):
+            self.assertIsNone(asyncio.run(qf.get_price("ZZZBAD")))
+            self.assertIn("ZZZBAD", qf._miss_cache)
+        reg.set_custom_symbols([{"symbol": "ZZZBAD"}])
+        self.assertNotIn("ZZZBAD", qf._miss_cache)
+
+        # 8. stream_worker kills yt-dlp child on TimeoutExpired
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.communicate.side_effect = subprocess.TimeoutExpired(cmd=["yt-dlp"], timeout=20.0)
+        with mock.patch.object(sw_mod, "detect_ytdlp_bin", return_value="/usr/bin/yt-dlp"), \
+             mock.patch.object(sw_mod.subprocess, "Popen", return_value=fake_proc):
+            v_u, a_u, _, err = sw_mod.resolve_stream_media_url("https://x.com/i/broadcasts/1SlowLive", "", False)
+            self.assertIsNone(v_u)
+            self.assertIsNone(a_u)
+            self.assertIn("timed out", err or "")
+            fake_proc.kill.assert_called_once()
+            fake_proc.wait.assert_called_once()
+
+        # 9. Orchestrator: market_profile -> asset_class filter match, platform rewrite, duplicate URL 409
+        with tempfile.TemporaryDirectory(prefix="pp_grok47_orch_") as td:
+            st = LocalStore(db_path=Path(td) / "test.db", settings_path=Path(td) / "user_settings.json")
+            orig_store_cls = orch_mod.LocalStore
+            orig_global = orch_mod.state
+            try:
+                orch_mod.LocalStore = lambda *a, **kw: st  # type: ignore[assignment]
+                app_state = orch_mod.AppState()
+                app_state.offline = True
+                orch_mod.state = app_state
+                with mock.patch.object(app_state, "_sync_workers_locked", return_value=None), \
+                     mock.patch.object(app_state, "broadcast_state", return_value=None):
+                    ch_hk = asyncio.run(orch_mod.api_add_custom_channel(CustomChannelCreate(
+                        name="HK Desk",
+                        platform="youtube",
+                        url="https://x.com/i/broadcasts/1HKLive",
+                        language="yue",
+                        market_profile="hk_equity",
+                        default_instruments=[],
+                    )))
+                    ch_us = asyncio.run(orch_mod.api_add_custom_channel(CustomChannelCreate(
+                        name="US Desk",
+                        platform="youtube",
+                        url="https://youtube.com/@usdesk/live",
+                        language="en",
+                        market_profile="us_equity",
+                        default_instruments=[],
+                    )))
+                    # Platform auto-rewrote X URL from youtube -> x, persisted market_profile & empty default_instruments
+                    self.assertEqual(ch_hk["mirrors"][0]["platform"], "x")
+                    self.assertEqual(ch_hk["market_profile"], "hk_equity")
+                    self.assertEqual(ch_hk["default_instruments"], [])
+                    # Duplicate URL rejected with 409
+                    with self.assertRaises(HTTPException) as dup_ctx:
+                        asyncio.run(orch_mod.api_add_custom_channel(CustomChannelCreate(
+                            name="HK Desk Retry",
+                            platform="x",
+                            url="https://x.com/i/broadcasts/1HKLive/",
+                        )))
+                    self.assertEqual(dup_ctx.exception.status_code, 409)
+
+                # Tile asset_class never leaks `hk_equity`/`us_equity`, and asset-class filters match properly!
+                hk_tile = app_state.tiles[ch_hk["id"]]
+                us_tile = app_state.tiles[ch_us["id"]]
+                hk_tile.is_live = True
+                us_tile.is_live = True
+                self.assertEqual(hk_tile.asset_class, "hk_stock")
+                self.assertEqual(us_tile.asset_class, "us_stock")
+                app_state.settings.filter_asset_classes = ["hk_stock"]
+                self.assertTrue(app_state._passes_channel_filters(hk_tile, include_transient=True))
+                self.assertFalse(app_state._passes_channel_filters(us_tile, include_transient=True))
+                app_state.settings.filter_asset_classes = ["us_etf"]
+                self.assertTrue(app_state._passes_channel_filters(us_tile, include_transient=True))
+                self.assertFalse(app_state._passes_channel_filters(hk_tile, include_transient=True))
+                snap = app_state.build_state_payload()
+                self.assertEqual(app_state.tiles[ch_hk["id"]].asset_class, "hk_stock")
+                self.assertEqual(app_state.tiles[ch_us["id"]].asset_class, "us_stock")
+                self.assertTrue(any(i["canonical"] == "0700.HK" and i["zh_name"] == "騰訊" for i in snap["instruments_catalog"]))
+            finally:
+                orch_mod.state = orig_global
+                orch_mod.LocalStore = orig_store_cls  # type: ignore[assignment]
+                st.close()
 
 
 if __name__ == "__main__":

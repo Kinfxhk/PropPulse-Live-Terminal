@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, CheckCircle2, ClipboardPaste, Cpu, FileText, Flame, Loader2, Pin, Plus, RefreshCw, RotateCcw, Settings, Sparkles, Terminal, Trash2, Upload, X } from "lucide-react";
 import { api, fmtCountdown, fmtSubs } from "../api";
-import { bi, tServerText, type UILang } from "../i18n";
-import type { AIDiscoveryResult, AIProviderConfig, AIProviderKind, AIWarmupState, ASREngine, ASRStats, CLIToolKind, ChannelSummary, UserSettings } from "../types";
+import { bi, canonicalizeWatchSymbol, fmtInstrumentPill, inferPlatformFromUrl, tAssetClass, tServerText, type UILang } from "../i18n";
+import type { AIDiscoveryResult, AIProviderConfig, AIProviderKind, AIWarmupState, ASREngine, ASRStats, AssetClass, CLIToolKind, ChannelSummary, CustomSymbolEntry, InstrumentCatalogItem, MarketProfile, UserSettings } from "../types";
 
 export type SettingsTab = "system" | "ai" | "filters" | "channels";
 
@@ -11,6 +11,7 @@ interface Props {
   initialTab?: SettingsTab;
   settings: UserSettings;
   asrStats?: ASRStats;
+  instrumentsCatalog?: InstrumentCatalogItem[];
   aiWarmup?: AIWarmupState;
   serverUtc?: string;
   allChannels: ChannelSummary[];
@@ -21,7 +22,23 @@ interface Props {
 }
 
 const FIRMS = ["Topstep", "Apex", "Tradeify", "Lucid", "Take Profit Trader", "MyFundedFutures", "NinjaTrader", "FundedNext"];
-const PLATFORMS = ["youtube", "kick", "twitch", "custom"];
+const PLATFORMS = ["youtube", "kick", "twitch", "x", "custom"];
+const ASSET_CLASSES: AssetClass[] = ["futures", "us_etf", "us_stock", "hk_stock", "intl_equity", "forex_cfd", "crypto"];
+const MARKET_PROFILES: { id: MarketProfile; zh: string; en: string }[] = [
+  { id: "auto", zh: "自動（全市場）", en: "Auto (All Markets)" },
+  { id: "futures", zh: "期貨 / 指數", en: "Futures / Indices" },
+  { id: "us_equity", zh: "美股 / ETF / 期權", en: "US Stocks / ETF / Options" },
+  { id: "hk_equity", zh: "港股", en: "HK Stocks" },
+  { id: "intl_equity", zh: "環球股市 (台/日/歐)", en: "Intl Equities (TW/JP/EU)" },
+  { id: "crypto", zh: "加密貨幣 / 合約", en: "Crypto Spot / Perps" },
+  { id: "forex_cfd", zh: "外匯 / CFD", en: "Forex / CFD" },
+];
+const FALLBACK_INSTRUMENTS = [
+  "NQ", "ES", "GC", "CL", "YM", "RTY", "HK50",
+  "SPY", "QQQ", "NVDA", "TSLA", "AAPL", "AMD", "PLTR", "MSTR",
+  "0700.HK", "9988.HK", "3690.HK", "1810.HK",
+  "EURUSD", "USDJPY", "XAUUSD", "BTC", "ETH", "SOL", "HYPE",
+];
 const LANGS = [
   { id: "en", zh: "English", en: "English" },
   { id: "auto", zh: "自動 (Auto)", en: "Auto" },
@@ -29,7 +46,7 @@ const LANGS = [
   { id: "yue", zh: "粵語", en: "Cantonese" },
 ];
 const CHANNEL_LANG_CYCLE = ["en", "auto", "zh", "yue"] as const;
-const INSTRUMENTS = ["NQ", "ES", "GC", "CL", "YM", "RTY", "SI", "EURUSD", "USDJPY", "GBPUSD", "XAUUSD", "BTC"];
+const INSTRUMENTS = FALLBACK_INSTRUMENTS;
 const TIMEZONES = [
   { id: "America/New_York", zh: "紐約 (ET)", en: "New York (ET)" },
   { id: "America/Chicago", zh: "芝加哥 (CT / CME)", en: "Chicago (CT / CME)" },
@@ -79,6 +96,7 @@ export const SettingsDrawer: React.FC<Props> = ({
   initialTab = "system",
   settings,
   asrStats,
+  instrumentsCatalog,
   aiWarmup,
   serverUtc,
   allChannels,
@@ -214,7 +232,13 @@ export const SettingsDrawer: React.FC<Props> = ({
   const [newUrl, setNewUrl] = useState("");
   const [newPlatform, setNewPlatform] = useState("youtube");
   const [newLang, setNewLang] = useState<"en" | "auto" | "zh" | "yue">("en");
+  const [newMarketProfile, setNewMarketProfile] = useState<MarketProfile>("auto");
+  const [newDefaultInst, setNewDefaultInst] = useState("");
   const [newSubs, setNewSubs] = useState<string>("0");
+  const [watchSym, setWatchSym] = useState("");
+  const [watchLabel, setWatchLabel] = useState("");
+  const [watchAssetClass, setWatchAssetClass] = useState<AssetClass>("auto");
+  const [filterInstClass, setFilterInstClass] = useState<string>("all");
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [pasteOpen, setPasteOpen] = useState(false);
@@ -263,6 +287,7 @@ export const SettingsDrawer: React.FC<Props> = ({
       return;
     }
     const parsedSubs = newSubs.trim() === "" ? 0 : Math.max(0, Math.floor(Number(newSubs) || 0));
+    const parsedInst = newDefaultInst.trim().replace(/^\$/, "").toUpperCase();
     setAdding(true);
     try {
       await api.addCustomChannel({
@@ -271,13 +296,15 @@ export const SettingsDrawer: React.FC<Props> = ({
         platform: newPlatform,
         subscribers: parsedSubs,
         language: newLang,
+        market_profile: newMarketProfile,
         prop_firms: [],
-        default_instruments: ["NQ"],
+        default_instruments: parsedInst ? [parsedInst] : [],
       });
       setNewName("");
       setNewUrl("");
+      setNewDefaultInst("");
     } catch (err: any) {
-      setAddError(err?.message || bi(lang, "加入頻道失敗", "Failed to add channel"));
+      setAddError(tServerText(lang, err?.message) || bi(lang, "加入頻道失敗", "Failed to add channel"));
     } finally {
       setAdding(false);
     }
@@ -413,14 +440,102 @@ export const SettingsDrawer: React.FC<Props> = ({
   const handleResetFilters = () => {
     onUpdateSettings({
       min_subscribers: 0,
-      filter_platforms: ["youtube", "kick", "twitch", "custom"],
+      filter_platforms: ["youtube", "kick", "twitch", "x", "custom"],
       filter_languages: [],
       filter_firms: [],
+      filter_asset_classes: [],
       filter_instruments: [],
       filter_lights: [],
       cam_only: false,
     });
   };
+
+  const customSymbolsList: CustomSymbolEntry[] = settings.custom_symbols || [];
+
+  const handleAddWatchSymbol = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const rawSym = watchSym.trim();
+    if (!rawSym) return;
+    const symNorm = canonicalizeWatchSymbol(rawSym);
+    if (!symNorm) {
+      onNotifyError?.(bi(lang, "無效的商品代號，請輸入如 NVDA、0700.HK、2330.TW 或 BTC。", "Invalid symbol. Enter e.g. NVDA, 0700.HK, 2330.TW, or BTC."));
+      return;
+    }
+    const filteredExisting = customSymbolsList.filter((c) => canonicalizeWatchSymbol(c.symbol) !== symNorm);
+    if (filteredExisting.length >= 120) {
+      onNotifyError?.(bi(lang, "自訂 Watchlist 已達上限（120 個），請先移除部分標的再新增。", "Custom Watchlist limit reached (120 max). Remove a symbol first."));
+      return;
+    }
+    const rawLbl = watchLabel.trim();
+    const aliases = rawLbl
+      ? rawLbl
+          .split(/[,，/]/)
+          .map((x) => x.trim())
+          .filter(Boolean)
+      : [];
+    const next: CustomSymbolEntry[] = [
+      ...filteredExisting,
+      {
+        symbol: symNorm,
+        label: aliases[0] || "",
+        aliases,
+        asset_class: watchAssetClass,
+      },
+    ];
+    const ok = await onUpdateSettings({ custom_symbols: next });
+    if (ok !== false) {
+      setWatchSym("");
+      setWatchLabel("");
+      setWatchAssetClass("auto");
+    }
+  };
+
+  const handleRemoveWatchSymbol = (sym: string) => {
+    const symNorm = canonicalizeWatchSymbol(sym) || sym.toUpperCase();
+    const nextCustom = customSymbolsList.filter((c) => canonicalizeWatchSymbol(c.symbol) !== symNorm && c.symbol !== sym);
+    const patch: Partial<UserSettings> = { custom_symbols: nextCustom };
+    if ((settings.filter_instruments || []).some((f) => f.toUpperCase() === symNorm || f === sym)) {
+      patch.filter_instruments = (settings.filter_instruments || []).filter((f) => f.toUpperCase() !== symNorm && f !== sym);
+    }
+    if (filterInstClass === "custom" && nextCustom.length === 0) {
+      setFilterInstClass("all");
+    }
+    onUpdateSettings(patch);
+  };
+
+  const filterInstrumentItems: InstrumentCatalogItem[] = useMemo(() => {
+    const base =
+      instrumentsCatalog && instrumentsCatalog.length > 0
+        ? instrumentsCatalog
+        : INSTRUMENTS.map((code) => ({
+            canonical: code,
+            name: code,
+            zh_name: code,
+            asset_class: code.endsWith(".HK") ? "hk_stock" : ("futures" as AssetClass),
+            category: "futures",
+            custom: false,
+          }));
+    const existingKeys = new Set(base.map((i) => i.canonical));
+    const orphans: InstrumentCatalogItem[] = (settings.filter_instruments || [])
+      .filter((code) => !existingKeys.has(code))
+      .map((code) => ({
+        canonical: code,
+        name: code,
+        zh_name: code,
+        asset_class: code.endsWith(".HK") ? "hk_stock" : ("us_stock" as AssetClass),
+        category: "custom",
+        custom: true,
+      }));
+    return orphans.length > 0 ? [...base, ...orphans] : base;
+  }, [instrumentsCatalog, settings.filter_instruments]);
+
+  const effFilterInstClass = filterInstClass === "custom" && customSymbolsList.length === 0 ? "all" : filterInstClass;
+
+  const visibleFilterInstruments = useMemo(() => {
+    if (effFilterInstClass === "all") return filterInstrumentItems;
+    if (effFilterInstClass === "custom") return filterInstrumentItems.filter((i) => i.custom);
+    return filterInstrumentItems.filter((i) => i.asset_class === effFilterInstClass);
+  }, [filterInstrumentItems, effFilterInstClass]);
 
   const selectedAsrEngine: ASREngine = settings.asr_engine || "auto";
   const isAppleSilicon = Boolean(asrStats?.apple_silicon);
@@ -553,7 +668,7 @@ export const SettingsDrawer: React.FC<Props> = ({
             {[
               { id: "system", label: bi(lang, "效能延遲", "System") },
               { id: "ai", label: bi(lang, "AI 引擎", "AI Engine") },
-              { id: "filters", label: bi(lang, "自訂篩選", "Filters") },
+              { id: "filters", label: bi(lang, "商品篩選", "Markets") },
               { id: "channels", label: `${bi(lang, "頻道", "Channels")} (${allChannels.length})` },
             ].map((t) => (
               <button
@@ -998,7 +1113,11 @@ export const SettingsDrawer: React.FC<Props> = ({
                 </label>
                 <div className="pt-1">
                   <label className="block text-[11px]" style={{ color: "var(--muted)" }}>
-                    {bi(lang, "yt-dlp 瀏覽器 Cookie（可選，遇 YouTube 反機器人驗證時啟用）", "yt-dlp Browser Cookies (optional, for YouTube bot-check bypass)")}
+                    {bi(
+                      lang,
+                      "yt-dlp 瀏覽器 Cookie（可選，用於 YouTube 反機器人驗證與 X.com 直播登入探測）",
+                      "yt-dlp Browser Cookies (optional, for YouTube bot-check & X.com livestream auth)"
+                    )}
                   </label>
                   <select
                     value={settings.cookies_from_browser || ""}
@@ -1487,6 +1606,100 @@ export const SettingsDrawer: React.FC<Props> = ({
                 />
               </div>
 
+              <form
+                onSubmit={handleAddWatchSymbol}
+                className="space-y-2 rounded-md border p-2.5"
+                style={{ background: "var(--bg)", borderColor: "var(--line)" }}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <label className="font-semibold" style={{ color: "var(--ink)" }}>
+                    {bi(lang, "自訂商品／股票追蹤清單 (Watchlist)", "Custom Symbol / Stock Watchlist")}
+                  </label>
+                  <span className="pp-mono text-[10px]" style={{ color: "var(--muted)" }}>
+                    {customSymbolsList.length}/120
+                  </span>
+                </div>
+                <p className="text-[10.5px] leading-snug" style={{ color: "var(--muted)" }}>
+                  {bi(
+                    lang,
+                    "已內建期貨、外匯、熱門美股／ETF、港股及加密主流幣；可隨時新增冷門美股、港股（0981.HK）、台股（2330.TW）或幣種，即時熱同步至語音、OCR 與報價驗證。",
+                    "Futures, FX, popular US stocks/ETFs, HK stocks & major crypto are built in. Add any custom ticker (e.g. RKLB, 0981.HK, 2330.TW, HYPE) to hot-sync ASR, OCR & live Oracle quotes."
+                  )}
+                </p>
+                <div className="grid grid-cols-12 gap-1.5">
+                  <input
+                    value={watchSym}
+                    onChange={(e) => setWatchSym(e.target.value)}
+                    placeholder={bi(lang, "代號 (如 RKLB / 2330.TW)", "Symbol (RKLB / 2330.TW)")}
+                    aria-label={bi(lang, "自訂商品代號", "Custom symbol")}
+                    className="pp-input pp-mono col-span-5 px-2 py-1"
+                  />
+                  <input
+                    value={watchLabel}
+                    onChange={(e) => setWatchLabel(e.target.value)}
+                    placeholder={bi(lang, "別名 (選填，如 台積電)", "Aliases (opt, e.g. TSMC)")}
+                    aria-label={bi(lang, "自訂商品別名", "Custom symbol aliases")}
+                    className="pp-input col-span-4 px-2 py-1"
+                  />
+                  <select
+                    value={watchAssetClass}
+                    onChange={(e) => setWatchAssetClass(e.target.value as AssetClass)}
+                    aria-label={bi(lang, "資產類別", "Asset class")}
+                    className="pp-input col-span-3 px-1.5 py-1 text-[11px]"
+                  >
+                    <option value="auto">{bi(lang, "自動", "Auto")}</option>
+                    <option value="us_stock">{bi(lang, "美股", "US")}</option>
+                    <option value="us_etf">ETF</option>
+                    <option value="hk_stock">{bi(lang, "港股", "HK")}</option>
+                    <option value="intl_equity">{bi(lang, "環球", "Intl")}</option>
+                    <option value="forex_cfd">{bi(lang, "外匯", "FX")}</option>
+                    <option value="crypto">{bi(lang, "加密", "Crypto")}</option>
+                    <option value="futures">{bi(lang, "期貨", "Fut")}</option>
+                  </select>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="pp-mono text-[10px]" style={{ color: "var(--muted)" }}>
+                    {customSymbolsList.length}/120
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={!watchSym.trim() || customSymbolsList.length >= 120}
+                    className="pp-btn pp-btn-solid h-[24px] px-2.5 text-[11px]"
+                  >
+                    <Plus className="h-3 w-3" />
+                    {bi(lang, "加入 Watchlist", "Add Symbol")}
+                  </button>
+                </div>
+                {customSymbolsList.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {customSymbolsList.map((item) => (
+                      <span
+                        key={item.symbol}
+                        className="pp-mono inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px]"
+                        style={{ background: "var(--paper)", borderColor: "var(--rule)", color: "var(--ink)" }}
+                      >
+                        <span>
+                          {item.symbol}
+                          {item.label ? ` ${item.label}` : ""}
+                        </span>
+                        <span className="text-[9.5px]" style={{ color: "var(--muted)" }}>
+                          {tAssetClass(lang, item.asset_class)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveWatchSymbol(item.symbol)}
+                          aria-label={`${bi(lang, "移除", "Remove")} ${item.symbol}`}
+                          className="ml-0.5 rounded px-0.5 hover:opacity-80"
+                          style={{ color: "var(--down)" }}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </form>
+
               <div className="space-y-1.5">
                 <label className="font-semibold" style={{ color: "var(--ink)" }}>
                   {bi(lang, "平台篩選", "Platforms")}
@@ -1500,7 +1713,30 @@ export const SettingsDrawer: React.FC<Props> = ({
                       onClick={() => onUpdateSettings({ filter_platforms: toggleArr(settings.filter_platforms, p) })}
                       className="pp-btn uppercase"
                     >
-                      {p}
+                      {p === "x" ? "X (Twitter)" : p}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="font-semibold" style={{ color: "var(--ink)" }}>
+                  {bi(lang, "資產類別篩選（不選＝全部）", "Asset Classes (empty = all)")}
+                </label>
+                <div className="flex flex-wrap gap-1">
+                  {ASSET_CLASSES.map((ac) => (
+                    <button
+                      key={ac}
+                      type="button"
+                      aria-pressed={(settings.filter_asset_classes || []).includes(ac)}
+                      onClick={() =>
+                        onUpdateSettings({
+                          filter_asset_classes: toggleArr(settings.filter_asset_classes || [], ac),
+                        })
+                      }
+                      className="pp-btn"
+                    >
+                      {tAssetClass(lang, ac)}
                     </button>
                   ))}
                 </div>
@@ -1526,21 +1762,42 @@ export const SettingsDrawer: React.FC<Props> = ({
               </div>
 
               <div className="space-y-1.5">
-                <label className="font-semibold" style={{ color: "var(--ink)" }}>
-                  {bi(lang, "交易品種篩選（不選＝全部）", "Instruments (empty = all)")}
-                </label>
-                <div className="flex flex-wrap gap-1">
-                  {INSTRUMENTS.map((inst) => (
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <label className="font-semibold" style={{ color: "var(--ink)" }}>
+                    {bi(lang, "交易商品篩選（不選＝全部）", "Instruments / Symbols (empty = all)")}
+                  </label>
+                  <select
+                    value={effFilterInstClass}
+                    onChange={(e) => setFilterInstClass(e.target.value)}
+                    aria-label={bi(lang, "篩選商品分類", "Filter instrument category")}
+                    className="pp-input h-[22px] px-1.5 text-[10.5px]"
+                  >
+                    <option value="all">{bi(lang, "全部分類", "All Classes")}</option>
+                    <option value="futures">{tAssetClass(lang, "futures")}</option>
+                    <option value="us_etf">{tAssetClass(lang, "us_etf")}</option>
+                    <option value="us_stock">{tAssetClass(lang, "us_stock")}</option>
+                    <option value="hk_stock">{tAssetClass(lang, "hk_stock")}</option>
+                    <option value="intl_equity">{tAssetClass(lang, "intl_equity")}</option>
+                    <option value="crypto">{tAssetClass(lang, "crypto")}</option>
+                    <option value="forex_cfd">{tAssetClass(lang, "forex_cfd")}</option>
+                    {customSymbolsList.length > 0 && <option value="custom">{bi(lang, "自訂 Watchlist", "Custom Watchlist")}</option>}
+                  </select>
+                </div>
+                <div className="flex max-h-36 flex-wrap gap-1 overflow-y-auto pr-0.5">
+                  {visibleFilterInstruments.map((item) => (
                     <button
-                      key={inst}
+                      key={item.canonical}
                       type="button"
-                      aria-pressed={settings.filter_instruments.includes(inst)}
+                      aria-pressed={settings.filter_instruments.includes(item.canonical)}
                       onClick={() =>
-                        onUpdateSettings({ filter_instruments: toggleArr(settings.filter_instruments, inst) })
+                        onUpdateSettings({
+                          filter_instruments: toggleArr(settings.filter_instruments, item.canonical),
+                        })
                       }
                       className="pp-btn pp-mono"
+                      title={bi(lang, item.zh_name, item.name)}
                     >
-                      {inst}
+                      {fmtInstrumentPill(lang, item.canonical, item.zh_name, item.name, item.asset_class)}
                     </button>
                   ))}
                 </div>
@@ -1621,7 +1878,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                       onClick={() => setPasteOpen((v) => !v)}
                       aria-pressed={pasteOpen}
                       className="pp-btn h-[22px] text-[10.5px]"
-                      title={bi(lang, "直接貼上多行 YouTube / Twitch / Kick 連結（每行一條）", "Paste multiple YouTube / Twitch / Kick URLs (one per line)")}
+                      title={bi(lang, "直接貼上多行 YouTube / Twitch / Kick / X 連結（每行一條）", "Paste multiple YouTube / Twitch / Kick / X URLs (one per line)")}
                     >
                       <ClipboardPaste className="h-3 w-3" />
                       {bi(lang, "貼上連結", "Paste Links")}
@@ -1654,14 +1911,14 @@ export const SettingsDrawer: React.FC<Props> = ({
                       onChange={(e) => setPasteText(e.target.value)}
                       placeholder={bi(
                         lang,
-                        "每行一條網址，或用「名稱 | 網址 | 品種」：\nhttps://www.youtube.com/@ChannelA/live\nDesk B | https://www.twitch.tv/trader_b | NQ",
-                        "One URL per line, or 'Name | URL | Instrument':\nhttps://www.youtube.com/@ChannelA/live\nDesk B | https://www.twitch.tv/trader_b | NQ"
+                        "每行一條網址，或用「名稱 | 網址 | 商品 | 語言」：\nhttps://www.youtube.com/@ChannelA/live\nDesk B | https://x.com/i/broadcasts/1abc... | NVDA | en\n港股台 | https://www.twitch.tv/hk_desk | 0700.HK | yue",
+                        "One URL per line, or 'Name | URL | Symbol | Lang':\nhttps://www.youtube.com/@ChannelA/live\nDesk B | https://x.com/i/broadcasts/1abc... | NVDA | en\nHK Desk | https://www.twitch.tv/hk_desk | 0700.HK | yue"
                       )}
                       className="pp-input pp-mono w-full px-2 py-1.5 text-[11px]"
                     />
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px]" style={{ color: "var(--muted)" }}>
-                        {bi(lang, "自動識別 YouTube / Twitch / Kick 並略過重複網址", "Auto-detects YouTube / Twitch / Kick & skips duplicates")}
+                        {bi(lang, "自動識別 YouTube / Twitch / Kick / X.com 並略過重複網址", "Auto-detects YouTube / Twitch / Kick / X.com & skips duplicates")}
                       </span>
                       <button
                         type="button"
@@ -1698,6 +1955,7 @@ export const SettingsDrawer: React.FC<Props> = ({
                     <option value="youtube">YouTube</option>
                     <option value="kick">Kick</option>
                     <option value="twitch">Twitch</option>
+                    <option value="x">X (Twitter)</option>
                     <option value="custom">Custom</option>
                   </select>
                   <select
@@ -1713,10 +1971,39 @@ export const SettingsDrawer: React.FC<Props> = ({
                 </div>
                 <input
                   value={newUrl}
-                  onChange={(e) => setNewUrl(e.target.value)}
-                  placeholder={bi(lang, "https://youtube.com/@channel/live 或 Twitch/Kick 網址", "https://youtube.com/@channel/live or Twitch/Kick URL")}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setNewUrl(v);
+                    const inf = inferPlatformFromUrl(v);
+                    if (inf) setNewPlatform(inf);
+                  }}
+                  placeholder={bi(
+                    lang,
+                    "https://youtube.com/@ch/live · Twitch · Kick · x.com/i/broadcasts/...",
+                    "https://youtube.com/@ch/live · Twitch · Kick · x.com/i/broadcasts/..."
+                  )}
                   className="pp-input w-full px-2 py-1"
                 />
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    value={newMarketProfile}
+                    onChange={(e) => setNewMarketProfile(e.target.value as MarketProfile)}
+                    aria-label={bi(lang, "市場焦點", "Market focus")}
+                    className="pp-input px-2 py-1 text-[11px]"
+                  >
+                    {MARKET_PROFILES.map((mp) => (
+                      <option key={mp.id} value={mp.id}>
+                        {bi(lang, mp.zh, mp.en)}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={newDefaultInst}
+                    onChange={(e) => setNewDefaultInst(e.target.value.toUpperCase())}
+                    placeholder={bi(lang, "預設商品 (選填: NVDA / 0700.HK / NQ)", "Default symbol (opt: NVDA / 0700.HK)")}
+                    className="pp-input pp-mono px-2 py-1 text-[11px]"
+                  />
+                </div>
                 {addError && (
                   <div className="text-[11px] font-medium" style={{ color: "var(--down)" }}>
                     {addError}

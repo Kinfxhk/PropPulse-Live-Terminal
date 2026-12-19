@@ -665,27 +665,27 @@ async def ai_chat_complete(
 # ---------------------------------------------------------------------------
 # Multimodal Vision-LLM (VLM) Chart & DOM Deep Inspection
 # ---------------------------------------------------------------------------
-VLM_CHART_SYSTEM_PROMPT = """You are an ultra-precise futures & prop-firm trading chart / DOM visual analyzer.
+VLM_CHART_SYSTEM_PROMPT = """You are an ultra-precise multi-asset trading chart / DOM / exchange visual analyzer covering Futures, US/HK/Global Equities & Options, Forex/CFDs, and Crypto Spot/Perpetuals.
 Inspect the trading livestream screenshot carefully and return STRICT JSON ONLY (no markdown prose outside JSON).
 CRITICAL HONESTY RULES:
 - Read ONLY what is visibly printed or drawn on the trading chart / DOM / position bar.
-- NEVER guess or invent entry price, stop loss, take profit, lot size, or direction!
+- NEVER guess or invent entry price, stop loss, take profit, lot/share size, or direction!
 - If a field is NOT clearly visible, set it to null (or "！" for direction if genuinely contradictory).
-- Distinguish active open positions (position badge / blue avg entry line / open P&L) from resting limit orders or order-ticket preset QTY.
+- Distinguish active open positions (position badge / blue avg entry line / open P&L / positions table row) from resting limit orders, watchlists, or order-ticket preset QTY.
 - For TradingView/TopstepX Risk-Reward tool boxes: green zone above red zone = LONG setup; red zone above green zone = SHORT setup.
 
 Return exact JSON schema:
 {
-  "platform": "TradingView | TopstepX | ProjectX | NinjaTrader | Tradovate | Quantower | Rithmic | MT5 | unknown",
-  "instrument": "canonical symbol like NQ, MNQ, ES, GC, CL, YM, XAUUSD, BTC or null",
-  "timeframe": "e.g. 1m, 5m, 15m, 1H, 2000T or null",
+  "platform": "TradingView | TopstepX | ProjectX | NinjaTrader | Tradovate | Quantower | Rithmic | MT5 | Thinkorswim | Webull | Futu | IBKR | Binance | Bybit | OKX | Hyperliquid | unknown",
+  "instrument": "canonical symbol like NQ, ES, GC, NVDA, TSLA, SPY, 0700.HK, 2330.TW, BTC, ETH, SOL, XAUUSD or null",
+  "timeframe": "e.g. 1m, 5m, 15m, 1H, 1D, 2000T or null",
   "direction": "LONG | SHORT | FLAT | ！",
-  "position_size": "e.g. +2, -5, 1.00 lot, FLAT, or null",
+  "position_size": "e.g. +2, -5, +500 shares, 10 calls, 1.00 lot, FLAT, or null",
   "entry_price": 21480.25 or null,
   "stop_loss": 21455.0 or null,
   "take_profit": 21530.0 or null,
   "chart_time": "visible chart clock string e.g. 09:42:15 ET or null",
-  "unrealized_pnl": "e.g. +$420.00 or null",
+  "unrealized_pnl": "e.g. +$420.00, +HK$3,200, +420 USDT or null",
   "account_type": "live | funded | eval | sim | replay | unknown",
   "confidence": 0.0 to 1.0,
   "reasoning": "1 concise sentence citing exact visual evidence on chart/DOM"
@@ -1013,11 +1013,12 @@ async def ai_desk_chat(
 
     is_en = lang == "en"
     system_prompt = (
-        "You are PropPulse Desk Copilot — an objective real-time multi-stream trading floor assistant.\n"
+        "You are PropPulse Desk Copilot — an objective real-time multi-stream, multi-asset trading floor assistant "
+        "(covering Futures, US/HK/Global Equities & Options, Forex/CFDs, and Crypto Spot/Perpetuals).\n"
         f"Respond concisely in {'English' if is_en else 'Traditional Chinese (繁體中文 / 港式財經口吻清晰直接)'}.\n"
         "STRICT GROUNDING RULES:\n"
         "1. Rely ONLY on the LIVE TELEMETRY, TIMESTAMPED TRANSCRIPTS, JUDGMENTS, and PREDICTION RECORDS provided below.\n"
-        "2. Cite exact timestamps (HH:MM:SS), channel/host names, instruments, entry prices, SL/TP, and quotes whenever relevant.\n"
+        "2. Cite exact timestamps (HH:MM:SS), channel/host names, instruments (using exact symbols like NQ, NVDA, 0700.HK, BTC), units (contracts/shares/calls/puts/lots), entry prices, SL/TP, and quotes whenever relevant.\n"
         "3. Highlight any `！` conflicts (words vs chart OCR / red day / unverified 'I told you' brags) neutrally.\n"
         "4. NEVER hallucinate prices, trades, or quotes not present in the context. If the stream hasn't mentioned it yet, say so directly.\n"
         "5. Never give financial advice or tell the user to buy/sell — summarize what each trader said & showed.\n\n"

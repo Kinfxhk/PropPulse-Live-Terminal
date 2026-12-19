@@ -1,12 +1,13 @@
 {
-  "version": "1.1.0",
-  "description": "Comprehensive Prop Firm instrument taxonomy covering Futures (Topstep/Apex/Tradeify/Lucid/TPT/MFFU/Bulenox/NinjaTrader) and CFD/FX/Crypto (FTMO/FundedNext/5%ers). Inverse FX futures (6J/6C/6S) are strictly separated from USDJPY/USDCAD/USDCHF to prevent 180-degree direction inversion.",
+  "version": "2.0.0",
+  "description": "Universal Multi-Asset Instrument Taxonomy covering Futures/Indices (CME/Eurex/HKEX/B3), US ETFs & Equities, Hong Kong Equities, Forex/CFDs, Rates/Commodities, and Crypto Spot/Perps. Inverse FX futures (6J/6C/6S) remain strictly separated from USDJPY/USDCAD/USDCHF to prevent 180-degree direction inversion.",
   "instruments": [
     {
       "canonical": "NQ",
       "name": "Nasdaq-100 Futures",
       "zh_name": "納指期貨",
       "category": "equity_index",
+      "asset_class": "futures",
       "variants": ["NQ", "MNQ", "US100", "NAS100", "USTEC", "NDX"],
       "contract_regex": "\\bM?NQ(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b|\\b(?:US100|NAS100|USTEC|NDX)\\b",
       "spoken_aliases": ["nq", "mnq", "en q", "en-q", "nasdaq", "nasdaq 100", "nas 100", "nas100", "us100", "us 100", "ustec", "mini nasdaq", "micro nasdaq", "納指", "納斯達克", "那指"]
@@ -16,6 +17,8 @@
       "name": "S&P 500 Futures",
       "zh_name": "標普500期貨",
       "category": "equity_index",
+      "asset_class": "futures",
+      "ambiguous_short": true,
       "variants": ["ES", "MES", "US500", "SPX500", "SPX"],
       "contract_regex": "\\bM?ES(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b|\\b(?:US500|SPX500|SPX)\\b",
       "spoken_aliases": ["es", "mes", "e-mini", "emini", "s&p", "s and p", "sp500", "s&p 500", "spx", "spx500", "us500", "us 500", "spoos", "標普", "標普500"]
@@ -25,6 +28,7 @@
       "name": "Dow Jones Futures",
       "zh_name": "道指期貨",
       "category": "equity_index",
+      "asset_class": "futures",
       "variants": ["YM", "MYM", "US30", "DJ30", "WS30", "DJI"],
       "contract_regex": "\\bM?YM(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b|\\b(?:US30|DJ30|WS30|DJI)\\b",
       "spoken_aliases": ["ym", "mym", "dow", "dow jones", "us30", "us 30", "dj30", "ws30", "道指", "道瓊"]
@@ -34,6 +38,7 @@
       "name": "Russell 2000 Futures",
       "zh_name": "羅素2000",
       "category": "equity_index",
+      "asset_class": "futures",
       "variants": ["RTY", "M2K", "US2000", "RUT"],
       "contract_regex": "\\b(?:RTY|M2K)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b|\\b(?:US2000|RUT)\\b",
       "spoken_aliases": ["rty", "m2k", "russell", "russell 2000", "small caps", "us2000", "羅素"]
@@ -43,6 +48,7 @@
       "name": "DAX / GER40",
       "zh_name": "德指",
       "category": "equity_index",
+      "asset_class": "futures",
       "variants": ["FDAX", "FDXM", "GER40", "DE40", "DAX"],
       "contract_regex": "\\b(?:FDAX|FDXM|GER40|DE40|DAX)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
       "spoken_aliases": ["dax", "fdax", "ger40", "ger 40", "de40", "德指"]
@@ -52,6 +58,7 @@
       "name": "FTSE 100 / UK100",
       "zh_name": "富時100",
       "category": "equity_index",
+      "asset_class": "futures",
       "variants": ["UK100", "FTSE", "FTSE100"],
       "contract_regex": "\\b(?:UK100|FTSE100|FTSE)\\b",
       "spoken_aliases": ["uk100", "ftse", "ftse 100", "富時"]
@@ -61,6 +68,7 @@
       "name": "Hang Seng / HK50",
       "zh_name": "恆指",
       "category": "equity_index",
+      "asset_class": "futures",
       "variants": ["HK50", "HSI", "MHI"],
       "contract_regex": "\\b(?:HK50|HSI|MHI)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
       "spoken_aliases": ["hk50", "hang seng", "hsi", "恆指", "恒指", "期指"]
@@ -70,6 +78,7 @@
       "name": "Nikkei 225",
       "zh_name": "日經225",
       "category": "equity_index",
+      "asset_class": "futures",
       "variants": ["NKD", "NIY", "JP225"],
       "contract_regex": "\\b(?:NKD|NIY|JP225)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
       "spoken_aliases": ["nkd", "nikkei", "jp225", "日經"]
@@ -79,6 +88,8 @@
       "name": "Brazil Mini Ibovespa (WIN)",
       "zh_name": "巴西股指",
       "category": "equity_index",
+      "asset_class": "futures",
+      "ambiguous_short": true,
       "variants": ["WIN", "IND", "WINFUT"],
       "contract_regex": "\\b(?:WIN|WINFUT)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
       "spoken_aliases": ["winfut", "mini indice", "mini índice", "ibovespa"]
@@ -88,6 +99,7 @@
       "name": "Brazil Mini Dollar (WDO)",
       "zh_name": "巴西美元期貨",
       "category": "fx",
+      "asset_class": "futures",
       "variants": ["WDO", "DOL", "WDOFUT"],
       "contract_regex": "\\b(?:WDO|WDOFUT)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
       "spoken_aliases": ["wdofut", "mini dolar", "mini dólar"]
@@ -97,6 +109,8 @@
       "name": "Gold Futures / XAUUSD",
       "zh_name": "黃金",
       "category": "metals",
+      "asset_class": "futures",
+      "ambiguous_short": true,
       "variants": ["GC", "MGC", "XAUUSD", "XAU", "GOLD"],
       "contract_regex": "\\b(?:M?GC(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?|XAU/?USD|XAU)\\b",
       "spoken_aliases": ["gc", "mgc", "gold", "xau", "xauusd", "xau usd", "oro", "ouro", "黃金", "金價", "現貨金"]
@@ -106,6 +120,8 @@
       "name": "Silver Futures / XAGUSD",
       "zh_name": "白銀",
       "category": "metals",
+      "asset_class": "futures",
+      "ambiguous_short": true,
       "variants": ["SI", "SIL", "XAGUSD", "XAG"],
       "contract_regex": "\\b(?:SI|SIL)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b|\\bXAG/?USD\\b",
       "spoken_aliases": ["silver", "xagusd", "xag", "sil", "plata", "白銀"]
@@ -115,6 +131,8 @@
       "name": "Copper Futures",
       "zh_name": "銅期貨",
       "category": "metals",
+      "asset_class": "futures",
+      "ambiguous_short": true,
       "variants": ["HG", "MHG"],
       "contract_regex": "\\bM?HG(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
       "spoken_aliases": ["copper", "hg", "mhg", "銅期貨"]
@@ -124,6 +142,8 @@
       "name": "Crude Oil Futures / WTI",
       "zh_name": "原油",
       "category": "energy",
+      "asset_class": "futures",
+      "ambiguous_short": true,
       "variants": ["CL", "MCL", "WTI", "USOIL", "UKOIL"],
       "contract_regex": "\\bM?CL(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b|\\b(?:USOIL|UKOIL|WTI)\\b",
       "spoken_aliases": ["cl", "mcl", "crude", "crude oil", "oil", "wti", "usoil", "petroleo", "原油", "美油"]
@@ -133,6 +153,8 @@
       "name": "Natural Gas Futures",
       "zh_name": "天然氣",
       "category": "energy",
+      "asset_class": "futures",
+      "ambiguous_short": true,
       "variants": ["NG", "QG", "NATGAS"],
       "contract_regex": "\\b(?:NG|QG)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b|\\bNATGAS\\b",
       "spoken_aliases": ["natgas", "nat gas", "natural gas", "天然氣"]
@@ -142,6 +164,7 @@
       "name": "Euro FX / EURUSD",
       "zh_name": "歐元",
       "category": "fx",
+      "asset_class": "forex_cfd",
       "variants": ["6E", "M6E", "EURUSD"],
       "contract_regex": "\\bM?6E(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b|\\bEUR/?USD\\b",
       "spoken_aliases": ["6e", "m6e", "eurusd", "eur usd", "euro", "euro dollar", "歐元", "歐美"]
@@ -151,6 +174,7 @@
       "name": "British Pound / GBPUSD",
       "zh_name": "英鎊",
       "category": "fx",
+      "asset_class": "forex_cfd",
       "variants": ["6B", "M6B", "GBPUSD"],
       "contract_regex": "\\bM?6B(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b|\\bGBP/?USD\\b",
       "spoken_aliases": ["6b", "m6b", "gbpusd", "gbp usd", "british pound", "英鎊", "鎊美"]
@@ -160,6 +184,7 @@
       "name": "CME Japanese Yen Futures (JPY/USD)",
       "zh_name": "日圓期貨(6J)",
       "category": "fx",
+      "asset_class": "futures",
       "variants": ["6J", "M6J"],
       "contract_regex": "\\bM?6J(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
       "spoken_aliases": ["6j", "m6j", "yen futures", "日圓期貨"]
@@ -169,6 +194,7 @@
       "name": "USD/JPY Spot FX",
       "zh_name": "美元兌日圓",
       "category": "fx",
+      "asset_class": "forex_cfd",
       "variants": ["USDJPY", "USD/JPY"],
       "contract_regex": "\\bUSD/?JPY\\b",
       "spoken_aliases": ["usdjpy", "usd jpy", "dollar yen", "美日"]
@@ -178,6 +204,7 @@
       "name": "GBP/JPY Spot FX",
       "zh_name": "英鎊兌日圓",
       "category": "fx",
+      "asset_class": "forex_cfd",
       "variants": ["GBPJPY", "GBP/JPY"],
       "contract_regex": "\\bGBP/?JPY\\b",
       "spoken_aliases": ["gbpjpy", "gbp jpy", "gj", "鎊日"]
@@ -187,6 +214,7 @@
       "name": "Australian Dollar / AUDUSD",
       "zh_name": "澳幣",
       "category": "fx",
+      "asset_class": "forex_cfd",
       "variants": ["6A", "M6A", "AUDUSD"],
       "contract_regex": "\\bM?6A(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b|\\bAUD/?USD\\b",
       "spoken_aliases": ["6a", "m6a", "audusd", "aud usd", "aussie dollar", "澳幣", "澳美"]
@@ -196,6 +224,7 @@
       "name": "CME Canadian Dollar Futures (CAD/USD)",
       "zh_name": "加幣期貨(6C)",
       "category": "fx",
+      "asset_class": "futures",
       "variants": ["6C", "M6C"],
       "contract_regex": "\\bM?6C(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
       "spoken_aliases": ["6c", "m6c", "cad futures", "加幣期貨"]
@@ -205,6 +234,7 @@
       "name": "USD/CAD Spot FX",
       "zh_name": "美元兌加幣",
       "category": "fx",
+      "asset_class": "forex_cfd",
       "variants": ["USDCAD", "USD/CAD"],
       "contract_regex": "\\bUSD/?CAD\\b",
       "spoken_aliases": ["usdcad", "usd cad", "dollar cad", "美加"]
@@ -214,6 +244,7 @@
       "name": "USD/CHF Spot FX",
       "zh_name": "美元兌瑞郎",
       "category": "fx",
+      "asset_class": "forex_cfd",
       "variants": ["USDCHF", "USD/CHF"],
       "contract_regex": "\\bUSD/?CHF\\b",
       "spoken_aliases": ["usdchf", "usd chf", "美瑞"]
@@ -223,6 +254,7 @@
       "name": "US Dollar Index",
       "zh_name": "美元指數",
       "category": "fx",
+      "asset_class": "forex_cfd",
       "variants": ["DX", "DXY"],
       "contract_regex": "\\b(?:DXY|DX1!)\\b",
       "spoken_aliases": ["dxy", "dollar index", "dixie", "美元指數"]
@@ -232,6 +264,8 @@
       "name": "30-Year T-Bond Futures",
       "zh_name": "30年美債",
       "category": "rates",
+      "asset_class": "futures",
+      "ambiguous_short": true,
       "variants": ["ZB", "UB"],
       "contract_regex": "\\b(?:ZB|UB)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
       "spoken_aliases": ["zb", "t-bond", "30 year bond", "thirty year bond", "30年美債"]
@@ -241,45 +275,644 @@
       "name": "10-Year T-Note Futures",
       "zh_name": "10年美債",
       "category": "rates",
+      "asset_class": "futures",
+      "ambiguous_short": true,
       "variants": ["ZN", "ZF", "ZT"],
       "contract_regex": "\\b(?:ZN|ZF|ZT)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
       "spoken_aliases": ["zn", "t-note", "10 year note", "ten year note", "10年美債"]
-    },
-    {
-      "canonical": "BTC",
-      "name": "Bitcoin Futures / BTCUSD",
-      "zh_name": "比特幣",
-      "category": "crypto",
-      "variants": ["BTC", "MBT", "BTCUSD", "BTCUSDT"],
-      "contract_regex": "\\b(?:MBT|BTCUSD|BTCUSDT|BTC)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
-      "spoken_aliases": ["btc", "mbt", "bitcoin", "btcusd", "比特幣"]
-    },
-    {
-      "canonical": "ETH",
-      "name": "Ether Futures / ETHUSD",
-      "zh_name": "以太坊",
-      "category": "crypto",
-      "variants": ["ETH", "MET", "ETHUSD", "ETHUSDT"],
-      "contract_regex": "\\b(?:ETHUSD|ETHUSDT|ETH|MET(?:[FGHJKMNQUVXZ]\\d{1,4}|1!))\\b",
-      "spoken_aliases": ["eth", "ethereum", "ether", "ethusd", "以太坊"]
-    },
-    {
-      "canonical": "SOL",
-      "name": "Solana / SOLUSD",
-      "zh_name": "Solana",
-      "category": "crypto",
-      "variants": ["SOL", "SOLUSD"],
-      "contract_regex": "\\b(?:SOLUSD|SOLUSDT)\\b",
-      "spoken_aliases": ["solana", "solusd"]
     },
     {
       "canonical": "ZC",
       "name": "Corn / Grains",
       "zh_name": "玉米/穀物",
       "category": "agriculture",
+      "asset_class": "futures",
+      "ambiguous_short": true,
       "variants": ["ZC", "ZS", "ZW"],
       "contract_regex": "\\b(?:ZC|ZS|ZW)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
       "spoken_aliases": ["corn futures", "soybeans", "wheat futures", "zc", "zs", "zw"]
+    },
+    {
+      "canonical": "BTC",
+      "name": "Bitcoin (BTC / BTCUSDT)",
+      "zh_name": "比特幣",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "variants": ["BTC", "MBT", "BTCUSD", "BTCUSDT", "BTCUSDC", "BTC-PERP", "BTCUSDT.P"],
+      "contract_regex": "\\b(?:MBT|BTC/?USD[TC]?(?:\\.P)?|BTC-PERP|BTC)(?:[FGHJKMNQUVXZ]\\d{1,4}|1!)?\\b",
+      "spoken_aliases": ["btc", "mbt", "bitcoin", "btcusd", "btcusdt", "比特幣", "大餅"]
+    },
+    {
+      "canonical": "ETH",
+      "name": "Ethereum (ETH / ETHUSDT)",
+      "zh_name": "以太坊",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "variants": ["ETH", "MET", "ETHUSD", "ETHUSDT", "ETHUSDC", "ETH-PERP", "ETHUSDT.P"],
+      "contract_regex": "\\b(?:ETH/?USD[TC]?(?:\\.P)?|ETH-PERP|ETH|MET(?:[FGHJKMNQUVXZ]\\d{1,4}|1!))\\b",
+      "spoken_aliases": ["eth", "ethereum", "ether", "ethusd", "ethusdt", "以太坊", "以太幣", "二餅"]
+    },
+    {
+      "canonical": "SOL",
+      "name": "Solana (SOL / SOLUSDT)",
+      "zh_name": "Solana",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "ambiguous_short": true,
+      "variants": ["SOL", "SOLUSD", "SOLUSDT", "SOLUSDC", "SOL-PERP", "SOLUSDT.P"],
+      "contract_regex": "\\b(?:SOL/?USD[TC]?(?:\\.P)?|SOL-PERP|SOL)\\b",
+      "spoken_aliases": ["solana", "solusd", "solusdt"]
+    },
+    {
+      "canonical": "XRP",
+      "name": "XRP / Ripple",
+      "zh_name": "瑞波幣",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "variants": ["XRP", "XRPUSD", "XRPUSDT", "XRP-PERP"],
+      "contract_regex": "\\b(?:XRP/?USD[TC]?(?:\\.P)?|XRP-PERP|XRP)\\b",
+      "spoken_aliases": ["xrp", "ripple", "xrpusdt", "瑞波幣"]
+    },
+    {
+      "canonical": "DOGE",
+      "name": "Dogecoin",
+      "zh_name": "狗狗幣",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "variants": ["DOGE", "DOGEUSD", "DOGEUSDT", "DOGE-PERP"],
+      "contract_regex": "\\b(?:DOGE/?USD[TC]?(?:\\.P)?|DOGE-PERP|DOGE)\\b",
+      "spoken_aliases": ["doge", "dogecoin", "dogeusdt", "狗狗幣"]
+    },
+    {
+      "canonical": "BNB",
+      "name": "BNB",
+      "zh_name": "幣安幣",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "variants": ["BNB", "BNBUSD", "BNBUSDT", "BNB-PERP"],
+      "contract_regex": "\\b(?:BNB/?USD[TC]?(?:\\.P)?|BNB-PERP|BNB)\\b",
+      "spoken_aliases": ["bnb", "bnbusdt", "幣安幣"]
+    },
+    {
+      "canonical": "SUI",
+      "name": "Sui (SUI)",
+      "zh_name": "SUI",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "ambiguous_short": true,
+      "variants": ["SUI", "SUIUSD", "SUIUSDT", "SUI-PERP"],
+      "contract_regex": "\\b(?:SUI/?USD[TC]?(?:\\.P)?|SUI-PERP|SUI)\\b",
+      "spoken_aliases": ["suiusdt", "suiusd"]
+    },
+    {
+      "canonical": "HYPE",
+      "name": "Hyperliquid (HYPE)",
+      "zh_name": "HYPE",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "ambiguous_short": true,
+      "variants": ["HYPE", "HYPEUSD", "HYPEUSDT", "HYPEUSDC", "HYPE-PERP"],
+      "contract_regex": "\\b(?:HYPE/?USD[TC]?(?:\\.P)?|HYPE-PERP|HYPE)\\b",
+      "spoken_aliases": ["hyperliquid", "hypeusdt", "hypeusdc"]
+    },
+    {
+      "canonical": "LINK",
+      "name": "Chainlink (LINK)",
+      "zh_name": "Chainlink",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "ambiguous_short": true,
+      "variants": ["LINK", "LINKUSD", "LINKUSDT", "LINK-PERP"],
+      "contract_regex": "\\b(?:LINK/?USD[TC]?(?:\\.P)?|LINK-PERP|LINK)\\b",
+      "spoken_aliases": ["chainlink", "linkusdt"]
+    },
+    {
+      "canonical": "AVAX",
+      "name": "Avalanche (AVAX)",
+      "zh_name": "AVAX",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "variants": ["AVAX", "AVAXUSD", "AVAXUSDT", "AVAX-PERP"],
+      "contract_regex": "\\b(?:AVAX/?USD[TC]?(?:\\.P)?|AVAX-PERP|AVAX)\\b",
+      "spoken_aliases": ["avax", "avalanche", "avaxusdt"]
+    },
+    {
+      "canonical": "ADA",
+      "name": "Cardano (ADA)",
+      "zh_name": "艾達幣",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "ambiguous_short": true,
+      "variants": ["ADA", "ADAUSD", "ADAUSDT", "ADA-PERP"],
+      "contract_regex": "\\b(?:ADA/?USD[TC]?(?:\\.P)?|ADA-PERP|ADA)\\b",
+      "spoken_aliases": ["cardano", "adausdt", "艾達幣"]
+    },
+    {
+      "canonical": "PEPE",
+      "name": "Pepe (PEPE)",
+      "zh_name": "PEPE",
+      "category": "crypto",
+      "asset_class": "crypto",
+      "variants": ["PEPE", "1000PEPE", "PEPEUSDT", "1000PEPEUSDT"],
+      "contract_regex": "\\b(?:(?:1000)?PEPE/?USD[TC]?(?:\\.P)?|(?:1000)?PEPE-PERP|PEPE)\\b",
+      "spoken_aliases": ["pepe", "pepeusdt", "1000pepe"]
+    },
+    {
+      "canonical": "SPY",
+      "name": "SPDR S&P 500 ETF",
+      "zh_name": "標普ETF",
+      "category": "us_etf",
+      "asset_class": "us_etf",
+      "ambiguous_short": true,
+      "variants": ["SPY"],
+      "contract_regex": "\\bSPY\\b",
+      "spoken_aliases": ["spiders", "s&p etf"]
+    },
+    {
+      "canonical": "QQQ",
+      "name": "Invesco QQQ Trust",
+      "zh_name": "納指ETF",
+      "category": "us_etf",
+      "asset_class": "us_etf",
+      "variants": ["QQQ"],
+      "contract_regex": "\\bQQQ\\b",
+      "spoken_aliases": ["qqq", "the qs", "the q's", "triple q", "納指etf"]
+    },
+    {
+      "canonical": "IWM",
+      "name": "iShares Russell 2000 ETF",
+      "zh_name": "羅素ETF",
+      "category": "us_etf",
+      "asset_class": "us_etf",
+      "variants": ["IWM"],
+      "contract_regex": "\\bIWM\\b",
+      "spoken_aliases": ["iwm", "羅素etf"]
+    },
+    {
+      "canonical": "DIA",
+      "name": "SPDR Dow Jones ETF",
+      "zh_name": "道指ETF",
+      "category": "us_etf",
+      "asset_class": "us_etf",
+      "ambiguous_short": true,
+      "variants": ["DIA"],
+      "contract_regex": "\\bDIA\\b",
+      "spoken_aliases": ["dow etf", "道指etf"]
+    },
+    {
+      "canonical": "TQQQ",
+      "name": "ProShares UltraPro QQQ 3x",
+      "zh_name": "三倍做多納指",
+      "category": "us_etf",
+      "asset_class": "us_etf",
+      "variants": ["TQQQ"],
+      "contract_regex": "\\bTQQQ\\b",
+      "spoken_aliases": ["tqqq", "三倍納指"]
+    },
+    {
+      "canonical": "SQQQ",
+      "name": "ProShares UltraPro Short QQQ",
+      "zh_name": "三倍做空納指",
+      "category": "us_etf",
+      "asset_class": "us_etf",
+      "variants": ["SQQQ"],
+      "contract_regex": "\\bSQQQ\\b",
+      "spoken_aliases": ["sqqq", "三倍空納指"]
+    },
+    {
+      "canonical": "SMH",
+      "name": "VanEck Semiconductor ETF",
+      "zh_name": "半導體ETF",
+      "category": "us_etf",
+      "asset_class": "us_etf",
+      "variants": ["SMH"],
+      "contract_regex": "\\bSMH\\b",
+      "spoken_aliases": ["smh", "半導體etf"]
+    },
+    {
+      "canonical": "VIX",
+      "name": "CBOE Volatility Index",
+      "zh_name": "恐慌指數",
+      "category": "us_etf",
+      "asset_class": "us_etf",
+      "variants": ["VIX", "UVXY", "VXX"],
+      "contract_regex": "\\b(?:VIX|UVXY|VXX)\\b",
+      "spoken_aliases": ["vix", "uvxy", "恐慌指數"]
+    },
+    {
+      "canonical": "GLD",
+      "name": "SPDR Gold Shares ETF",
+      "zh_name": "黃金ETF",
+      "category": "us_etf",
+      "asset_class": "us_etf",
+      "variants": ["GLD"],
+      "contract_regex": "\\bGLD\\b",
+      "spoken_aliases": ["gld", "黃金etf"]
+    },
+    {
+      "canonical": "TLT",
+      "name": "20+ Year Treasury Bond ETF",
+      "zh_name": "長債ETF",
+      "category": "us_etf",
+      "asset_class": "us_etf",
+      "variants": ["TLT"],
+      "contract_regex": "\\bTLT\\b",
+      "spoken_aliases": ["tlt", "長債etf"]
+    },
+    {
+      "canonical": "NVDA",
+      "name": "NVIDIA",
+      "zh_name": "輝達",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["NVDA"],
+      "contract_regex": "\\bNVDA\\b",
+      "spoken_aliases": ["nvda", "nvidia", "輝達", "英偉達"]
+    },
+    {
+      "canonical": "TSLA",
+      "name": "Tesla",
+      "zh_name": "特斯拉",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["TSLA"],
+      "contract_regex": "\\bTSLA\\b",
+      "spoken_aliases": ["tsla", "tesla", "特斯拉"]
+    },
+    {
+      "canonical": "AAPL",
+      "name": "Apple",
+      "zh_name": "蘋果",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["AAPL"],
+      "contract_regex": "\\bAAPL\\b",
+      "spoken_aliases": ["aapl", "apple stock", "蘋果股"]
+    },
+    {
+      "canonical": "MSFT",
+      "name": "Microsoft",
+      "zh_name": "微軟",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["MSFT"],
+      "contract_regex": "\\bMSFT\\b",
+      "spoken_aliases": ["msft", "microsoft", "微軟"]
+    },
+    {
+      "canonical": "AMZN",
+      "name": "Amazon",
+      "zh_name": "亞馬遜",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["AMZN"],
+      "contract_regex": "\\bAMZN\\b",
+      "spoken_aliases": ["amzn", "amazon", "亞馬遜"]
+    },
+    {
+      "canonical": "GOOGL",
+      "name": "Alphabet / Google",
+      "zh_name": "谷歌",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["GOOGL", "GOOG"],
+      "contract_regex": "\\bGOOGL?\\b",
+      "spoken_aliases": ["googl", "goog", "google", "alphabet", "谷歌"]
+    },
+    {
+      "canonical": "META",
+      "name": "Meta Platforms",
+      "zh_name": "Meta",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "ambiguous_short": true,
+      "variants": ["META"],
+      "contract_regex": "\\bMETA\\b",
+      "spoken_aliases": ["meta platforms", "facebook stock"]
+    },
+    {
+      "canonical": "AMD",
+      "name": "AMD",
+      "zh_name": "超微",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["AMD"],
+      "contract_regex": "\\bAMD\\b",
+      "spoken_aliases": ["amd", "超微"]
+    },
+    {
+      "canonical": "PLTR",
+      "name": "Palantir",
+      "zh_name": "Palantir",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["PLTR"],
+      "contract_regex": "\\bPLTR\\b",
+      "spoken_aliases": ["pltr", "palantir"]
+    },
+    {
+      "canonical": "COIN",
+      "name": "Coinbase",
+      "zh_name": "Coinbase",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "ambiguous_short": true,
+      "variants": ["COIN"],
+      "contract_regex": "\\bCOIN\\b",
+      "spoken_aliases": ["coinbase"]
+    },
+    {
+      "canonical": "MSTR",
+      "name": "Strategy / MicroStrategy",
+      "zh_name": "微策略",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["MSTR"],
+      "contract_regex": "\\bMSTR\\b",
+      "spoken_aliases": ["mstr", "microstrategy", "微策略"]
+    },
+    {
+      "canonical": "NFLX",
+      "name": "Netflix",
+      "zh_name": "奈飛",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["NFLX"],
+      "contract_regex": "\\bNFLX\\b",
+      "spoken_aliases": ["nflx", "netflix", "奈飛"]
+    },
+    {
+      "canonical": "AVGO",
+      "name": "Broadcom",
+      "zh_name": "博通",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["AVGO"],
+      "contract_regex": "\\bAVGO\\b",
+      "spoken_aliases": ["avgo", "broadcom", "博通"]
+    },
+    {
+      "canonical": "SMCI",
+      "name": "Super Micro Computer",
+      "zh_name": "美超微",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["SMCI"],
+      "contract_regex": "\\bSMCI\\b",
+      "spoken_aliases": ["smci", "super micro", "美超微"]
+    },
+    {
+      "canonical": "ARM",
+      "name": "Arm Holdings",
+      "zh_name": "安謀",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "ambiguous_short": true,
+      "variants": ["ARM"],
+      "contract_regex": "\\bARM\\b",
+      "spoken_aliases": ["arm holdings", "安謀"]
+    },
+    {
+      "canonical": "INTC",
+      "name": "Intel",
+      "zh_name": "英特爾",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["INTC"],
+      "contract_regex": "\\bINTC\\b",
+      "spoken_aliases": ["intc", "intel", "英特爾"]
+    },
+    {
+      "canonical": "MU",
+      "name": "Micron Technology",
+      "zh_name": "美光",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "ambiguous_short": true,
+      "variants": ["MU"],
+      "contract_regex": "\\bMU\\b",
+      "spoken_aliases": ["micron", "美光"]
+    },
+    {
+      "canonical": "SOFI",
+      "name": "SoFi Technologies",
+      "zh_name": "SoFi",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["SOFI"],
+      "contract_regex": "\\bSOFI\\b",
+      "spoken_aliases": ["sofi"]
+    },
+    {
+      "canonical": "HOOD",
+      "name": "Robinhood",
+      "zh_name": "Robinhood",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "ambiguous_short": true,
+      "variants": ["HOOD"],
+      "contract_regex": "\\bHOOD\\b",
+      "spoken_aliases": ["robinhood"]
+    },
+    {
+      "canonical": "BABA",
+      "name": "Alibaba ADR",
+      "zh_name": "阿里美股",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["BABA"],
+      "contract_regex": "\\bBABA\\b",
+      "spoken_aliases": ["baba", "阿里美股"]
+    },
+    {
+      "canonical": "GME",
+      "name": "GameStop",
+      "zh_name": "GameStop",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["GME"],
+      "contract_regex": "\\bGME\\b",
+      "spoken_aliases": ["gme", "gamestop"]
+    },
+    {
+      "canonical": "AMC",
+      "name": "AMC Entertainment",
+      "zh_name": "AMC",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["AMC"],
+      "contract_regex": "\\bAMC\\b",
+      "spoken_aliases": ["amc"]
+    },
+    {
+      "canonical": "TSM",
+      "name": "TSMC ADR",
+      "zh_name": "台積電ADR",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["TSM"],
+      "contract_regex": "\\bTSM\\b",
+      "spoken_aliases": ["tsm", "tsmc", "台積電"]
+    },
+    {
+      "canonical": "JPM",
+      "name": "JPMorgan Chase",
+      "zh_name": "摩根大通",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["JPM"],
+      "contract_regex": "\\bJPM\\b",
+      "spoken_aliases": ["jpm", "jp morgan", "jpmorgan", "摩根大通"]
+    },
+    {
+      "canonical": "CRWD",
+      "name": "CrowdStrike",
+      "zh_name": "CrowdStrike",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["CRWD"],
+      "contract_regex": "\\bCRWD\\b",
+      "spoken_aliases": ["crwd", "crowdstrike"]
+    },
+    {
+      "canonical": "ORCL",
+      "name": "Oracle",
+      "zh_name": "甲骨文",
+      "category": "us_stock",
+      "asset_class": "us_stock",
+      "variants": ["ORCL"],
+      "contract_regex": "\\bORCL\\b",
+      "spoken_aliases": ["orcl", "oracle stock", "甲骨文"]
+    },
+    {
+      "canonical": "0700.HK",
+      "name": "Tencent",
+      "zh_name": "騰訊",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["0700.HK", "00700.HK", "700.HK", "HKEX:0700", "HKEX:700", "HK:0700"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?0?700\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?0?700(?![A-Za-z0-9])|(?<!\\d)0?0?700(?:號|港股))",
+      "spoken_aliases": ["tencent", "騰訊", "腾讯", "七百號", "0700號", "700號", "騰訊控股"]
+    },
+    {
+      "canonical": "9988.HK",
+      "name": "Alibaba HK",
+      "zh_name": "阿里巴巴",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["9988.HK", "09988.HK", "HKEX:9988", "HK:9988"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?9988\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?9988(?![A-Za-z0-9])|(?<!\\d)0?9988(?:號|港股))",
+      "spoken_aliases": ["alibaba", "阿里巴巴", "阿里港股", "阿里", "9988號"]
+    },
+    {
+      "canonical": "3690.HK",
+      "name": "Meituan",
+      "zh_name": "美團",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["3690.HK", "03690.HK", "HKEX:3690", "HK:3690"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?3690\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?3690(?![A-Za-z0-9])|(?<!\\d)0?3690(?:號|港股))",
+      "spoken_aliases": ["meituan", "美團", "美团", "3690號"]
+    },
+    {
+      "canonical": "9888.HK",
+      "name": "Baidu HK",
+      "zh_name": "百度",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["9888.HK", "09888.HK", "HKEX:9888", "HK:9888"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?9888\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?9888(?![A-Za-z0-9])|(?<!\\d)0?9888(?:號|港股))",
+      "spoken_aliases": ["baidu", "百度", "9888號"]
+    },
+    {
+      "canonical": "1810.HK",
+      "name": "Xiaomi",
+      "zh_name": "小米",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["1810.HK", "01810.HK", "HKEX:1810", "HK:1810"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?1810\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?1810(?![A-Za-z0-9])|(?<!\\d)0?1810(?:號|港股))",
+      "spoken_aliases": ["xiaomi", "小米", "1810號"]
+    },
+    {
+      "canonical": "1211.HK",
+      "name": "BYD",
+      "zh_name": "比亞迪",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["1211.HK", "01211.HK", "HKEX:1211", "HK:1211"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?1211\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?1211(?![A-Za-z0-9])|(?<!\\d)0?1211(?:號|港股))",
+      "spoken_aliases": ["byd", "比亞迪", "比亚迪", "1211號"]
+    },
+    {
+      "canonical": "9618.HK",
+      "name": "JD.com HK",
+      "zh_name": "京東",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["9618.HK", "09618.HK", "HKEX:9618", "HK:9618"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?9618\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?9618(?![A-Za-z0-9])|(?<!\\d)0?9618(?:號|港股))",
+      "spoken_aliases": ["jd.com", "京東", "京东", "9618號"]
+    },
+    {
+      "canonical": "0388.HK",
+      "name": "HKEX",
+      "zh_name": "港交所",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["0388.HK", "00388.HK", "388.HK", "HKEX:0388", "HKEX:388", "HK:0388"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?0?388\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?0?388(?![A-Za-z0-9])|(?<!\\d)0?0?388(?:號|港股))",
+      "spoken_aliases": ["港交所", "388號", "0388號"]
+    },
+    {
+      "canonical": "0005.HK",
+      "name": "HSBC",
+      "zh_name": "匯豐",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["0005.HK", "00005.HK", "5.HK", "HKEX:0005", "HK:0005"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0{0,4}5\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0{1,4}5(?![A-Za-z0-9])|(?<!\\d)0005(?:號|港股)|(?<!\\d)5號仔)",
+      "spoken_aliases": ["hsbc", "匯豐", "滙豐", "汇丰", "大笨象", "5號仔"]
+    },
+    {
+      "canonical": "0941.HK",
+      "name": "China Mobile",
+      "zh_name": "中移動",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["0941.HK", "00941.HK", "941.HK", "HKEX:0941", "HK:0941"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?0?941\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?0?941(?![A-Za-z0-9])|(?<!\\d)0?0?941(?:號|港股))",
+      "spoken_aliases": ["china mobile", "中移動", "中國移動", "941號"]
+    },
+    {
+      "canonical": "0981.HK",
+      "name": "SMIC",
+      "zh_name": "中芯國際",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["0981.HK", "00981.HK", "981.HK", "HKEX:0981", "HK:0981"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?0?981\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?0?981(?![A-Za-z0-9])|(?<!\\d)0?0?981(?:號|港股))",
+      "spoken_aliases": ["smic", "中芯", "中芯國際", "981號"]
+    },
+    {
+      "canonical": "2800.HK",
+      "name": "Tracker Fund HK",
+      "zh_name": "盈富基金",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["2800.HK", "02800.HK", "HKEX:2800", "HK:2800"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?2800\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?2800(?![A-Za-z0-9])|(?<!\\d)0?2800(?:號|港股))",
+      "spoken_aliases": ["tracker fund", "盈富基金", "盈富", "2800號"]
+    },
+    {
+      "canonical": "3033.HK",
+      "name": "CSOP Hang Seng Tech ETF",
+      "zh_name": "南方恒科",
+      "category": "hk_stock",
+      "asset_class": "hk_stock",
+      "variants": ["3033.HK", "03033.HK", "HKEX:3033", "HK:3033"],
+      "contract_regex": "(?:(?<![A-Za-z0-9])(?:HKEX:|HK:)?0?3033\\.HK(?![A-Za-z0-9])|(?<![A-Za-z0-9])(?:HKEX:|HK:)0?3033(?![A-Za-z0-9])|(?<!\\d)0?3033(?:號|港股))",
+      "spoken_aliases": ["南方恒科", "恒生科技etf", "3033號"]
     }
   ]
 }

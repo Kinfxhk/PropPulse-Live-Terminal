@@ -20,44 +20,13 @@ from typing import Any
 
 import httpx
 
+from backend.instrument_registry import InstrumentRegistry, STATIC_YAHOO_SYMBOL_MAP
 from backend.storage import LocalStore
 
-# Canonical PropPulse instrument -> Yahoo Finance public chart ticker
-YAHOO_SYMBOL_MAP: dict[str, str] = {
-    "NQ": "NQ=F",
-    "MNQ": "NQ=F",
-    "US100": "NQ=F",
-    "ES": "ES=F",
-    "MES": "ES=F",
-    "US500": "ES=F",
-    "YM": "YM=F",
-    "MYM": "YM=F",
-    "US30": "YM=F",
-    "RTY": "RTY=F",
-    "M2K": "RTY=F",
-    "GC": "GC=F",
-    "MGC": "GC=F",
-    "XAUUSD": "GC=F",
-    "CL": "CL=F",
-    "MCL": "CL=F",
-    "SI": "SI=F",
-    "XAGUSD": "SI=F",
-    "6E": "6E=F",
-    "EURUSD": "EURUSD=X",
-    "6B": "6B=F",
-    "GBPUSD": "GBPUSD=X",
-    "6J": "6J=F",
-    "USDJPY": "USDJPY=X",
-    "BTC": "BTC-USD",
-    "ETH": "ETH-USD",
-    "SOL": "SOL-USD",
-    "GER40": "^GDAXI",
-    "DAX": "^GDAXI",
-    "SPY": "SPY",
-    "QQQ": "QQQ",
-}
+# Backwards-compatible canonical -> Yahoo Finance map (dynamic equities/HK/intl resolved via InstrumentRegistry!)
+YAHOO_SYMBOL_MAP: dict[str, str] = dict(STATIC_YAHOO_SYMBOL_MAP)
 
-DIRECTIONAL_HIT_PCT = 0.08  # 0.08% minimum move to count as a meaningful HIT or MISS
+DIRECTIONAL_HIT_PCT = 0.08  # Default futures/ETF minimum move; stocks (0.20%) & crypto (0.35%) scale per asset class
 
 
 def grade_prediction_move(
@@ -66,6 +35,7 @@ def grade_prediction_move(
     check_price: float | None,
     target_price: float | None = None,
     is_final_horizon: bool = False,
+    hit_pct: float | None = None,
 ) -> tuple[str | None, float | None, float | None]:
     """
     Grade a directional prediction honestly against actual forward market price.
@@ -73,6 +43,7 @@ def grade_prediction_move(
     """
     if entry_price is None or check_price is None or entry_price <= 0:
         return (None, None, None)
+    threshold = float(hit_pct) if (hit_pct is not None and hit_pct > 0) else DIRECTIONAL_HIT_PCT
     raw_diff = check_price - entry_price
     signed_diff = raw_diff if direction == "LONG" else -raw_diff
     signed_pct = (signed_diff / entry_price) * 100.0
@@ -84,9 +55,9 @@ def grade_prediction_move(
         if direction == "SHORT" and target_price < entry_price and check_price <= target_price:
             return ("HIT", round(signed_diff, 4), round(signed_pct, 3))
 
-    if signed_pct >= DIRECTIONAL_HIT_PCT:
+    if signed_pct >= threshold:
         return ("HIT", round(signed_diff, 4), round(signed_pct, 3))
-    if signed_pct <= -DIRECTIONAL_HIT_PCT:
+    if signed_pct <= -threshold:
         return ("MISS", round(signed_diff, 4), round(signed_pct, 3))
     if is_final_horizon:
         return ("FLAT", round(signed_diff, 4), round(signed_pct, 3))
@@ -94,46 +65,127 @@ def grade_prediction_move(
 
 
 class LiveMarketQuoteFetcher:
-    """Zero-API-key Yahoo Finance v8 public quote fetcher with 20s per-symbol cache."""
+    """
+    Zero-API-key multi-asset live quote router with 20s hit cache & 60s negative cache:
+    - Crypto: Binance public 24/7 ticker (`BTCUSDT`, `HYPEUSDT`, `PEPEUSDT`) -> Yahoo Finance fallback (`XXX-USD`)
+    - Futures / FX / US Stocks / HK Stocks / Global Equities: Yahoo Finance v8 dynamic routing
+      (`NQ=F`, `NVDA`, `0700.HK`, `2330.TW`, `7203.T`, `EURUSD=X`)
+    """
 
-    def __init__(self, ttl_s: float = 20.0) -> None:
+    def __init__(
+        self,
+        ttl_s: float = 20.0,
+        miss_ttl_s: float = 60.0,
+        registry: InstrumentRegistry | None = None,
+    ) -> None:
         self._ttl_s = ttl_s
+        self._miss_ttl_s = miss_ttl_s
+        self.registry: InstrumentRegistry = registry if registry is not None else InstrumentRegistry()
         self._cache: dict[str, tuple[float, float]] = {}
+        self._miss_cache: dict[str, float] = {}
+        self.registry.add_change_listener(self.clear_miss_cache)
+
+    def clear_miss_cache(self) -> None:
+        self._miss_cache.clear()
+
+    async def _fetch_binance(self, client: httpx.AsyncClient, pair: str) -> tuple[float | None, bool]:
+        """Return `(price, is_definitive_miss)`. Only 400/404 invalid-symbol responses are definitive misses."""
+        url = f"https://api.binance.com/api/v3/ticker/price?symbol={pair}"
+        try:
+            r = await client.get(url)
+            if r.status_code in (400, 404):
+                return (None, True)
+            if r.status_code != 200:
+                return (None, False)
+            px = r.json().get("price")
+            if px is not None and float(px) > 0:
+                return (round(float(px), 6), False)
+            return (None, True)
+        except Exception:
+            return (None, False)
+
+    async def _fetch_yahoo(self, client: httpx.AsyncClient, sym: str) -> tuple[float | None, bool]:
+        """Return `(price, is_definitive_miss)`. Transient timeouts/5xx/429 are NEVER negative-cached."""
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1m&range=1d"
+        try:
+            r = await client.get(url)
+            if r.status_code == 404:
+                return (None, True)
+            if r.status_code != 200:
+                return (None, False)
+            body = r.json()
+            chart = body.get("chart") or {}
+            if chart.get("error") and not chart.get("result"):
+                return (None, True)
+            meta = (chart.get("result") or [{}])[0].get("meta") or {}
+            px = meta.get("regularMarketPrice") or meta.get("previousClose")
+            if px is not None and float(px) > 0:
+                return (round(float(px), 6), False)
+            return (None, False)
+        except Exception:
+            return (None, False)
 
     async def get_price(self, instrument: str, *, offline: bool = False) -> float | None:
         if offline or not instrument:
             return None
-        sym = YAHOO_SYMBOL_MAP.get(instrument.upper())
-        if not sym:
+        key = instrument.strip().upper().lstrip("/$")
+        if not key or key in ("—", "！"):
             return None
+
         now = time.monotonic()
-        cached = self._cache.get(sym)
+        cached = self._cache.get(key)
         if cached and (now - cached[0]) <= self._ttl_s:
             return cached[1]
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1m&range=1d"
-        try:
-            async with httpx.AsyncClient(timeout=3.5, headers={"User-Agent": "Mozilla/5.0 PropPulse/2.5"}) as client:
-                r = await client.get(url)
-                if r.status_code != 200:
-                    return None
-                meta = ((r.json().get("chart") or {}).get("result") or [{}])[0].get("meta") or {}
-                px = meta.get("regularMarketPrice") or meta.get("previousClose")
-                if px is not None and float(px) > 0:
-                    val = round(float(px), 4)
-                    self._cache[sym] = (now, val)
-                    return val
-        except Exception:
+        missed_at = self._miss_cache.get(key)
+        if missed_at and (now - missed_at) <= self._miss_ttl_s:
             return None
+
+        binance_pair = self.registry.get_binance_symbol(key)
+        yahoo_sym = YAHOO_SYMBOL_MAP.get(key) or self.registry.get_yahoo_symbol(key)
+        if not binance_pair and not yahoo_sym:
+            self._miss_cache[key] = now
+            return None
+
+        val: float | None = None
+        definitive_miss = True
+        async with httpx.AsyncClient(timeout=3.5, headers={"User-Agent": "Mozilla/5.0 PropPulse/3.6"}) as client:
+            if binance_pair:
+                b_val, b_miss = await self._fetch_binance(client, binance_pair)
+                val = b_val
+                if not b_miss:
+                    definitive_miss = False
+            if val is None and yahoo_sym:
+                y_val, y_miss = await self._fetch_yahoo(client, yahoo_sym)
+                val = y_val
+                if not y_miss:
+                    definitive_miss = False
+
+        if val is not None:
+            self._cache[key] = (now, val)
+            self._miss_cache.pop(key, None)
+            return val
+        if definitive_miss:
+            self._miss_cache[key] = now
+            return None
+        # Transient network/5xx failure: reuse recent cached price (up to 5m) if available, and do NOT negative-cache!
+        if cached and (now - cached[0]) <= 300.0:
+            return cached[1]
         return None
 
 
 class PredictionOracle:
     """Records pre-move calls, grades forward horizons, and fact-checks 'I told you' claims."""
 
-    def __init__(self, store: LocalStore, offline: bool = False) -> None:
+    def __init__(
+        self,
+        store: LocalStore,
+        offline: bool = False,
+        registry: InstrumentRegistry | None = None,
+    ) -> None:
         self.store = store
         self.offline = offline
-        self.quotes = LiveMarketQuoteFetcher()
+        self.registry: InstrumentRegistry = registry if registry is not None else InstrumentRegistry()
+        self.quotes = LiveMarketQuoteFetcher(registry=self.registry)
         self._last_call_dedup: dict[tuple[str, str, str, str, str], float] = {}
 
     async def record_pre_move_call(
@@ -245,6 +297,7 @@ class PredictionOracle:
                 cur_px,
                 matched.get("target_price"),
                 is_final_horizon=False,
+                hit_pct=self.registry.get_oracle_hit_threshold(prior_inst),
             )
             if m_pts is not None:
                 move_pts = m_pts
@@ -327,7 +380,12 @@ class PredictionOracle:
                     graded_count += 1
                 continue
             outcome, m_pts, m_pct = grade_prediction_move(
-                pred["direction"], entry_px, cur_px, pred.get("target_price"), is_final_horizon=is_final
+                pred["direction"],
+                entry_px,
+                cur_px,
+                pred.get("target_price"),
+                is_final_horizon=is_final,
+                hit_pct=self.registry.get_oracle_hit_threshold(pred.get("instrument")),
             )
             if outcome is not None:
                 self.store.update_prediction_grade(pred["id"], outcome, cur_px, m_pts, m_pct, horizon_label=horizon)

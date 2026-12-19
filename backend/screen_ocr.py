@@ -28,6 +28,7 @@ import cv2
 import numpy as np
 
 from backend.chart_vision_engine import analyze_chart_geometry, parse_chart_trade_fields
+from backend.instrument_registry import InstrumentRegistry, normalize_symbol_code
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTRUMENTS_JSON = ROOT / "data" / "instruments_dict.json"
@@ -68,57 +69,25 @@ def _sanitize_ocr_boxes_for_language(
     return out
 
 
-def _build_ticker_pattern() -> re.Pattern[str]:
-    """Dynamically build an UPPERCASE-only ticker regex from `instruments_dict.json`."""
-    tokens: list[str] = []
-    if INSTRUMENTS_JSON.exists():
-        try:
-            data = json.loads(INSTRUMENTS_JSON.read_text(encoding="utf-8"))
-            for item in data.get("instruments", []):
-                for v in item.get("variants", []):
-                    v_clean = str(v).strip().upper()
-                    if not v_clean or v_clean in ("GOLD", "IND", "DOL", "DX", "MET"):
-                        continue
-                    if "/" in v_clean:
-                        a, b = v_clean.split("/", 1)
-                        tokens.append(f"{re.escape(a)}/?{re.escape(b)}")
-                    elif v_clean in ("NQ", "MNQ", "ES", "MES", "YM", "MYM", "RTY", "M2K",
-                                     "GC", "MGC", "SI", "SIL", "HG", "MHG", "CL", "MCL",
-                                     "NG", "QG", "6E", "M6E", "6B", "M6B", "6J", "M6J",
-                                     "6A", "M6A", "6C", "M6C", "ZB", "UB", "ZN", "ZF", "ZT",
-                                     "NKD", "NIY", "HSI", "MHI", "MBT", "BTC", "ZC", "ZS", "ZW",
-                                     "FDAX", "FDXM", "WIN", "WDO"):
-                        tokens.append(f"{re.escape(v_clean)}(?:[FGHJKMNQUVXZ]\\d{{1,4}}|1!)?")
-                    else:
-                        tokens.append(re.escape(v_clean))
-        except Exception:
-            pass
-    if not tokens:
-        tokens = [
-            r"M?NQ(?:[FGHJKMNQUVXZ]\d{1,4}|1!)?",
-            r"M?ES(?:[FGHJKMNQUVXZ]\d{1,4}|1!)?",
-            r"M?YM(?:[FGHJKMNQUVXZ]\d{1,4}|1!)?",
-            r"M?GC(?:[FGHJKMNQUVXZ]\d{1,4}|1!)?",
-            r"M?CL(?:[FGHJKMNQUVXZ]\d{1,4}|1!)?",
-            r"XAU/?USD", r"US100", r"US500", r"US30", r"GER40", r"EUR/?USD", r"GBP/?USD", r"USD/?JPY", r"BTCUSD",
-        ]
-    # Sort longest-first so MNQ/XAUUSD match before NQ/XAU
-    uniq = sorted(set(tokens), key=len, reverse=True)
-    # Strictly case-sensitive UPPERCASE on OCR so Spanish "es" or UI "cl" never false-match!
-    return re.compile(r"(?<![A-Za-z0-9])/?(" + "|".join(uniq) + r")(?![A-Za-z0-9])")
+_DEFAULT_OCR_REGISTRY = InstrumentRegistry(dict_path=INSTRUMENTS_JSON)
+TICKER_PATTERN = _DEFAULT_OCR_REGISTRY.get_ocr_ticker_pattern()
 
-
-TICKER_PATTERN = _build_ticker_pattern()
+# Universal TradingView / broker header pattern (e.g. `NVDA · 5 · NASDAQ`, `0700 · 15 · HKEX`, `BTCUSDT.P · 1 · BINANCE`)
+RE_TV_EXCHANGE_HEADER = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z0-9]{1,10}(?:\.[A-Z]{1,3})?)\s*[·•|,/\-]\s*"
+    r"(?:\d{1,3}\s*[mMhHdDwW]?|1[DHW]|5m|15m|1H|4H|1D)\s*[·•|,/\-]\s*"
+    r"(NASDAQ|NYSE|AMEX|ARCA|HKEX|TWSE|TSE|SSE|SZSE|BINANCE|BYBIT|OKX|COINBASE|HYPERLIQUID|BITGET|CME|CBOT|NYMEX|COMEX)\b"
+)
 
 # Position patterns: explicitly excludes order-ticket presets (`QTY:`, `SIZE:`, `CONTRACTS:`)
-# and bare action buttons (`FLATTEN`) while supporting TopstepX, NinjaTrader, Tradovate, MT4/5!
+# and bare action buttons (`FLATTEN`) while supporting Futures, US/HK Stocks, FX & Crypto exchanges!
 POS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("side_qty_sym", re.compile(
-        r"\b(LONG|SHORT|BUY|SELL)\s+(\d{1,4}(?:\.\d{1,2})?)(?!\s*%)\s*(?:LOTS?\s+)?/?([A-Z0-9]{2,8}(?:/[A-Z]{3})?)\b",
+        r"\b(LONG|SHORT|BUY|SELL)\s+(\d{1,6}(?:\.\d{1,2})?)(?!\s*%)\s*(?:(?:LOTS?|SHARES?|SH|CONTRACTS?|CTS?)\s+(?:OF\s+)?)?[/\$]?([A-Z0-9]{1,10}(?:[./-][A-Z0-9]{1,4})?)\b",
         re.IGNORECASE,
     )),
     ("signed_sym", re.compile(
-        r"(?<![A-Za-z0-9])([+-]\d{1,4})\s*/?(M?NQ|M?ES|M?YM|RTY|M2K|M?GC|M?CL|M?6[EBJAC]|ZB|ZN|CTS?)\b",
+        r"(?<![A-Za-z0-9])([+-]\d{1,6})\s*[/\$]?([A-Z0-9]{2,10}(?:[./-][A-Z0-9]{1,4})?|CTS?)\b",
         re.IGNORECASE,
     )),
     ("nt_at_price", re.compile(
@@ -169,8 +138,8 @@ RE_NON_TRADING_PAGE = re.compile(
 )
 
 # PnL extraction: requires explicit PnL label OR skips Balance/Equity/Threshold/Account/$50K!
-# Supports: `+$1,250.00`, `-$450`, `$-450.00`, `($1,200.00)`, `( $450 )`, `Day P&L: -450.00`, `€340.50`, `£-250`, `R$ 1.250,50`
-_AMT = r"(?:\(\s*[€£$]?\s*\d+(?:[,\.]\d{3})*(?:[.,]\d{1,2})?\s*\)|[+-]?\s*(?:R\$|[€£$])\s*[+-]?\s*\d+(?:[,\.]\d{3})*(?:[.,]\d{1,2})?(?![0-9KkMm]))"
+# Supports: `+$1,250.00`, `-$450`, `$-450.00`, `($1,200.00)`, `( $450 )`, `Day P&L: -450.00`, `€340.50`, `£-250`, `R$ 1.250,50`, `HK$ 12,400`, `NT$ 8,500`, `¥50,000`, `+420.5 USDT`
+_AMT = r"(?:\(\s*(?:HK\$|NT\$|R\$|[€£$¥])?\s*\d+(?:[,\.]\d{3})*(?:[.,]\d{1,2})?\s*\)|[+-]?\s*(?:HK\$|NT\$|R\$|[€£$¥])\s*[+-]?\s*\d+(?:[,\.]\d{3})*(?:[.,]\d{1,2})?(?![0-9KkMm])|[+-]\s*\d+(?:,\d{3})*(?:\.\d{1,2})?\s*(?:USDT|USDC)\b)"
 _BARE_NUM = r"[+-]\s*\d+(?:,\d{3})*(?:\.\d{2})?(?![0-9KkMm])"
 
 PNL_LABELED_PATTERN = re.compile(
@@ -188,13 +157,56 @@ PNL_UNLABELED_PATTERN = re.compile(rf"({_AMT})", re.IGNORECASE)
 PNL_PATTERN = PNL_LABELED_PATTERN
 
 
+_PNL_FX_TO_USD: dict[str, float] = {
+    "USD": 1.0,
+    "USDT": 1.0,
+    "USDC": 1.0,
+    "EUR": 1.08,
+    "GBP": 1.27,
+    "HKD": 1.0 / 7.8,
+    "TWD": 1.0 / 32.0,
+    "BRL": 1.0 / 5.5,
+    "JPY": 1.0 / 150.0,
+}
+
+
+def _detect_money_currency(raw: str | None) -> str:
+    if not raw:
+        return "USD"
+    u = raw.upper()
+    if "HK$" in u:
+        return "HKD"
+    if "NT$" in u:
+        return "TWD"
+    if "R$" in u:
+        return "BRL"
+    if "USDT" in u:
+        return "USDT"
+    if "USDC" in u:
+        return "USDC"
+    if "€" in raw:
+        return "EUR"
+    if "£" in raw:
+        return "GBP"
+    if "¥" in raw:
+        return "JPY"
+    return "USD"
+
+
+def pnl_to_usd_approx(val: float | None, currency: str | None) -> float | None:
+    if val is None:
+        return None
+    rate = _PNL_FX_TO_USD.get((currency or "USD").upper(), 1.0)
+    return round(val * rate, 2)
+
+
 def _parse_money_str(raw: str) -> float | None:
     s = raw.strip()
     if not s:
         return None
     neg = ("(" in s and ")" in s) or ("-" in s)
     # Strip currency symbols and signs
-    cleaned = re.sub(r"[R$€£()+\-\s]", "", s)
+    cleaned = re.sub(r"(?:HK\$|NT\$|R\$|USDT|USDC|[€£$¥()+\-\s])", "", s, flags=re.IGNORECASE)
     # Handle European/Brazilian `1.250,50` vs US `1,250.50`
     if "," in cleaned and "." in cleaned:
         if cleaned.rfind(",") > cleaned.rfind("."):
@@ -234,7 +246,25 @@ def _preprocess_for_ocr(bgr_crop: np.ndarray) -> np.ndarray:
     return out
 
 
-# 6 Major Prop Firm Trading Platform Fingerprints (Phase 2)
+# Multi-Asset Trading Platform Fingerprints (Futures, Stocks/Options, FX/CFD, Crypto Perps)
+# Explicit brand names are checked BEFORE generic UI-label heuristics (e.g. `UP&L` must not shadow `Futu`/`Binance`).
+PLATFORM_BRAND_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("TopstepX", re.compile(r"\b(?:TOPSTEPX|PROJECTX)\b", re.IGNORECASE)),
+    ("NinjaTrader", re.compile(r"\bNINJATRADER\b", re.IGNORECASE)),
+    ("Tradovate", re.compile(r"\bTRADOVATE\b", re.IGNORECASE)),
+    ("Quantower", re.compile(r"\bQUANTOWER\b", re.IGNORECASE)),
+    ("TradingView", re.compile(r"\bTRADINGVIEW\b", re.IGNORECASE)),
+    ("MetaTrader", re.compile(r"\b(?:METATRADER|MT4|MT5)\b", re.IGNORECASE)),
+    ("Thinkorswim", re.compile(r"\bTHINKORSWIM\b", re.IGNORECASE)),
+    ("Webull", re.compile(r"\b(?:WEBULL|TURBOTRADER)\b", re.IGNORECASE)),
+    ("Futu", re.compile(r"\b(?:FUTU|MOOMOO)\b|富途牛牛|富途", re.IGNORECASE)),
+    ("IBKR", re.compile(r"\b(?:INTERACTIVE\s+BROKERS|IBKR|TRADER\s+WORKSTATION)\b", re.IGNORECASE)),
+    ("Binance", re.compile(r"\bBINANCE\b", re.IGNORECASE)),
+    ("Bybit", re.compile(r"\bBYBIT\b", re.IGNORECASE)),
+    ("OKX", re.compile(r"\bOKX\b", re.IGNORECASE)),
+    ("Hyperliquid", re.compile(r"\bHYPERLIQUID\b", re.IGNORECASE)),
+]
+
 PLATFORM_DETECT_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("TopstepX", re.compile(r"\b(?:TOPSTEPX|PROJECTX|50KTC|100KTC|150KTC|UP&L|RP&L|FLATTEN\s+ALL)\b", re.IGNORECASE)),
     ("NinjaTrader", re.compile(r"\b(?:NINJATRADER|SIM101|BUY\s+MKT|SELL\s+MKT|REV\s+MKT|ATM\s+STRATEGY|CHART\s+TRADER)\b", re.IGNORECASE)),
@@ -242,6 +272,14 @@ PLATFORM_DETECT_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("Quantower", re.compile(r"\b(?:QUANTOWER|DOM\s+SURFACE|TPO\s+PROFILE|NET\s+P&L)\b", re.IGNORECASE)),
     ("TradingView", re.compile(r"\b(?:TRADINGVIEW|PAPER\s+TRADING|BAR\s+REPLAY|ORDER\s+PANEL)\b", re.IGNORECASE)),
     ("MetaTrader", re.compile(r"\b(?:METATRADER|MT4|MT5|FREE\s+MARGIN|MARGIN\s+LEVEL)\b", re.IGNORECASE)),
+    ("Thinkorswim", re.compile(r"\b(?:THINKORSWIM|ACTIVE\s+TRADER|P/L\s+OPEN|P/L\s+DAY)\b", re.IGNORECASE)),
+    ("Webull", re.compile(r"\b(?:WEBULL|TURBOTRADER|OPEN\s+P&L)\b", re.IGNORECASE)),
+    ("Futu", re.compile(r"\b(?:FUTU|MOOMOO)\b|富途牛牛|富途", re.IGNORECASE)),
+    ("IBKR", re.compile(r"\b(?:INTERACTIVE\s+BROKERS|IBKR|TRADER\s+WORKSTATION|TWS)\b", re.IGNORECASE)),
+    ("Binance", re.compile(r"\b(?:BINANCE|USD[SⓈ]-M|MARK\s+PRICE|LIQ\.?\s*PRICE)\b", re.IGNORECASE)),
+    ("Bybit", re.compile(r"\b(?:BYBIT|UNIFIED\s+TRADING|USDT\s+PERPETUAL)\b", re.IGNORECASE)),
+    ("OKX", re.compile(r"\b(?:OKX|PERP\s+USDT)\b", re.IGNORECASE)),
+    ("Hyperliquid", re.compile(r"\b(?:HYPERLIQUID|HLP|PERPS\s+EQUITY)\b", re.IGNORECASE)),
 ]
 
 
@@ -504,6 +542,9 @@ def parse_multi_host_banner(t_top: str, top_boxes: list[dict[str, Any]] | None =
 def detect_platform_layout(raw_text: str) -> str:
     if not raw_text:
         return "unknown"
+    for name, pat in PLATFORM_BRAND_RULES:
+        if pat.search(raw_text):
+            return name
     for name, pat in PLATFORM_DETECT_RULES:
         if pat.search(raw_text):
             return name
@@ -612,7 +653,7 @@ class OCRTemporalDebouncer:
 class CrossPlatformScreenOCR:
     MAX_PENDING_OCR = 3
 
-    def __init__(self):
+    def __init__(self, registry: InstrumentRegistry | None = None):
         self.backend = "opencv_heuristic"
         self._rapid = None
         self._tesseract = shutil.which("tesseract")
@@ -621,6 +662,7 @@ class CrossPlatformScreenOCR:
         self._pending_ocr = 0
         self.skipped_busy_count = 0
         self.debouncer = OCRTemporalDebouncer()
+        self.registry: InstrumentRegistry = registry if registry is not None else _DEFAULT_OCR_REGISTRY
 
         try:
             from rapidocr_onnxruntime import RapidOCR
@@ -802,15 +844,36 @@ class CrossPlatformScreenOCR:
 
         is_non_trading_page = bool(RE_NON_TRADING_PAGE.search(raw_text))
 
-        # Anti-marquee & anti-watchlist guard on BOTH top_strip and dom_crop!
-        dom_tickers = list(dict.fromkeys(m.group(1).upper() for m in TICKER_PATTERN.finditer(t_dom)))
-        bot_tickers = list(dict.fromkeys(m.group(1).upper() for m in TICKER_PATTERN.finditer(t_bottom)))
-        top_tickers = list(dict.fromkeys(m.group(1).upper() for m in TICKER_PATTERN.finditer(t_top)))
+        # Anti-marquee & anti-watchlist guard on BOTH top_strip and dom_crop (using hot-updated registry pattern!)
+        ticker_pat = self.registry.get_ocr_ticker_pattern()
+        dom_tickers = list(dict.fromkeys(m.group(1).upper() for m in ticker_pat.finditer(t_dom)))
+        bot_tickers = list(dict.fromkeys(m.group(1).upper() for m in ticker_pat.finditer(t_bottom)))
+        top_tickers = list(dict.fromkeys(m.group(1).upper() for m in ticker_pat.finditer(t_top)))
+
+        # Universal TradingView / Broker header extraction (`NVDA · 5 · NASDAQ`, `0700 · 15 · HKEX`, `BTCUSDT.P · 1 · BINANCE`)
+        tv_header_ticker: str | None = None
+        for hdr_chunk in (t_top, t_dom):
+            if not hdr_chunk:
+                continue
+            m_tv = RE_TV_EXCHANGE_HEADER.search(hdr_chunk)
+            if m_tv:
+                raw_sym = m_tv.group(1).upper()
+                exch = m_tv.group(2).upper()
+                norm_tv, _ = normalize_symbol_code(f"{exch}:{raw_sym}")
+                if norm_tv and (self.registry.get_entry(norm_tv) is not None or exch in ("NASDAQ", "NYSE", "AMEX", "HKEX", "TWSE", "TSE", "BINANCE", "BYBIT", "OKX", "HYPERLIQUID")):
+                    tv_header_ticker = norm_tv
+                    break
+
         dom_is_watchlist = len(dom_tickers) >= 3
         top_is_marquee = len(top_tickers) >= 3
 
+        # Prefer explicit TradingView / broker exchange header (`NVDA · 5 · NASDAQ`, `0700 · 15 · HKEX`)
+        # over unanchored DOM/bottom ticker mentions (e.g. a 2-row watchlist `SPY QQQ`).
+        # An active position row (`LONG 1000 0700.HK`, `+500 NVDA`) still overrides below via `pos_ticker`!
         ticker = None
-        if dom_tickers and not dom_is_watchlist:
+        if tv_header_ticker:
+            ticker = tv_header_ticker
+        elif dom_tickers and not dom_is_watchlist:
             ticker = dom_tickers[0]
         elif bot_tickers and len(bot_tickers) < 3:
             ticker = bot_tickers[0]
@@ -820,6 +883,7 @@ class CrossPlatformScreenOCR:
         # Search position sequentially across dom -> bottom -> top (never block top just because dom had a price tick!)
         screen_position = None
         screen_direction = None
+        pos_ticker: str | None = None
         search_chunks = [c for c in (t_dom, t_bottom, "" if top_is_marquee else t_top) if c]
         if not is_non_trading_page:
             for chunk in search_chunks:
@@ -836,22 +900,30 @@ class CrossPlatformScreenOCR:
                             qty_f = float(qty)
                         except Exception:
                             continue
-                        # Reject poll percentages, 0-size, or index prices misread as decimal contract qty (e.g. `BUY 106.6 DXY`)
-                        if qty_f <= 0.0 or qty_f > 500.0 or ("." in qty and qty_f > 25.0):
+                        if not ticker_pat.fullmatch(sym):
                             continue
-                        if not TICKER_PATTERN.fullmatch(sym):
+                        ac = self.registry.get_asset_class(sym)
+                        # Reject poll percentages, 0-size, or index prices misread as contract qty (e.g. `BUY 106.6 DXY`)
+                        max_qty = 1_000_000.0 if ac in ("us_etf", "us_stock", "hk_stock", "intl_equity", "crypto") else 500.0
+                        if qty_f <= 0.0 or qty_f > max_qty:
+                            continue
+                        if "." in qty and ac not in ("crypto",) and qty_f > 25.0:
                             continue
                         is_long = side in ("LONG", "BUY")
                         screen_direction = "LONG" if is_long else "SHORT"
                         screen_position = f"+{qty}" if is_long else f"-{qty}"
-                        if not ticker:
-                            ticker = sym
+                        pos_ticker = sym
                         found_in_chunk = True
                         break
                     elif kind == "signed_sym":
                         val = pm.group(1)
+                        sym_tok = pm.group(2).upper()
+                        if sym_tok not in ("CT", "CTS") and not ticker_pat.fullmatch(sym_tok):
+                            continue
                         screen_position = val
                         screen_direction = "SHORT" if val.startswith("-") else "LONG"
+                        if sym_tok not in ("CT", "CTS"):
+                            pos_ticker = sym_tok
                         found_in_chunk = True
                         break
                     elif kind == "nt_at_price":
@@ -1066,6 +1138,14 @@ class CrossPlatformScreenOCR:
             if screen_direction is None and has_explicit_open_qty and chart_fields["price_geometry_direction"]:
                 screen_direction = chart_fields["price_geometry_direction"]
 
+        if pos_ticker:
+            ticker = pos_ticker
+
+        pnl_currency = _detect_money_currency(pnl_text)
+        day_pnl_currency = _detect_money_currency(day_pnl_text) if day_pnl_text else pnl_currency
+        pnl_usd_equiv = pnl_to_usd_approx(pnl_usd, pnl_currency)
+        day_pnl_usd_equiv = pnl_to_usd_approx(day_pnl_usd, day_pnl_currency)
+
         return {
             "raw_text": raw_text or None,
             "platform_detected": platform_detected,
@@ -1073,9 +1153,13 @@ class CrossPlatformScreenOCR:
             "screen_position": screen_position,
             "screen_direction": screen_direction,
             "pnl_usd": pnl_usd,
+            "pnl_currency": pnl_currency,
+            "pnl_usd_equiv": pnl_usd_equiv,
             "pnl_text": pnl_text,
             "pnl_scope": pnl_scope,
             "day_pnl_usd": day_pnl_usd,
+            "day_pnl_currency": day_pnl_currency,
+            "day_pnl_usd_equiv": day_pnl_usd_equiv,
             "day_pnl_text": day_pnl_text,
             "unrealized_pnl_usd": unreal_pnl_usd,
             "unrealized_pnl_text": unreal_pnl_text,
