@@ -84,6 +84,7 @@ CamKind = Literal["human_real", "avatar_2d_vtuber", "static_logo", "no_cam", "un
 CamFilterMode = Literal["all", "human_only", "cam_or_vtuber"]
 ConsensusGranularity = Literal["channel", "host"]
 UILanguage = Literal["zh", "en"]
+ASREngine = Literal["auto", "faster-whisper", "mlx-whisper"]
 AIProviderKind = Literal[
     "disabled",
     "lmstudio",
@@ -113,6 +114,7 @@ class AIProviderConfig(BaseModel):
     max_tokens: int = Field(default=700, ge=128, le=4096)
 
 ALLOWED_WHISPER_MODELS = {"tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "large-v3", "large-v3-turbo"}
+ALLOWED_ASR_ENGINES = {"auto", "faster-whisper", "mlx-whisper"}
 
 
 class ConflictDetail(BaseModel):
@@ -123,6 +125,7 @@ class ConflictDetail(BaseModel):
 
 class UserSettings(BaseModel):
     ram_cap_gb: int = Field(default=16, ge=8, le=32)
+    ram_unlimited: bool = False
     max_tiles: int = Field(default=12, ge=1, le=12)
     layout_mode: LayoutMode = "bento"
     consensus_mode: ConsensusMode = "equal"
@@ -146,6 +149,7 @@ class UserSettings(BaseModel):
     locale_initialized: bool = False
     ui_language: UILanguage = Field(default_factory=detect_system_ui_language)
     target_timezone: str = Field(default_factory=detect_system_timezone)
+    asr_engine: ASREngine = "auto"
     whisper_model: str = "base"
     cookies_from_browser: str | None = None
     filter_platforms: list[str] = Field(default_factory=lambda: ["youtube", "kick", "twitch", "custom"])
@@ -164,6 +168,12 @@ class UserSettings(BaseModel):
             return v
         except Exception:
             return detect_system_timezone()
+
+    @field_validator("asr_engine", mode="before")
+    @classmethod
+    def _validate_asr_engine(cls, v: Any) -> str:
+        s = str(v or "auto").strip().lower()
+        return s if s in ALLOWED_ASR_ENGINES else "auto"
 
     @field_validator("whisper_model")
     @classmethod

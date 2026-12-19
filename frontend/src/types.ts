@@ -14,6 +14,7 @@ export type CamKind = "human_real" | "avatar_2d_vtuber" | "static_logo" | "no_ca
 export type CamFilterMode = "all" | "human_only" | "cam_or_vtuber";
 export type ConsensusGranularity = "channel" | "host";
 export type UILanguage = "zh" | "en";
+export type ASREngine = "auto" | "faster-whisper" | "mlx-whisper";
 export type AIProviderKind =
   | "disabled"
   | "lmstudio"
@@ -65,7 +66,8 @@ export interface ConflictDetail {
 }
 
 export interface UserSettings {
-  ram_cap_gb: 16 | 24 | 32;
+  ram_cap_gb: number;
+  ram_unlimited?: boolean;
   max_tiles: number;
   layout_mode: LayoutMode;
   consensus_mode: ConsensusMode;
@@ -89,6 +91,7 @@ export interface UserSettings {
   locale_initialized?: boolean;
   ui_language?: UILanguage;
   target_timezone: string;
+  asr_engine?: ASREngine;
   whisper_model: string;
   cookies_from_browser: string | null;
   filter_platforms: string[];
@@ -452,14 +455,34 @@ export interface MemoryInfo {
   total_gb?: number;
   reclaimable_gb?: number;
   app_tree_gb?: number;
-  ram_cap_gb?: number;
-  cap_ratio_pct?: number;
+  ram_cap_gb?: number | null;
+  ram_unlimited?: boolean;
+  cap_ratio_pct?: number | null;
   swap_percent?: number;
   shed_level?: number;
   ram_shed_level?: number;
   playback_shed_level?: number;
   worst_dropped_pct?: number;
   probe_method?: string;
+}
+
+export interface ASRStats {
+  chunks_processed: number;
+  avg_ms: number;
+  p95_ms?: number;
+  avg_queue_ms?: number;
+  pending_chunks?: number;
+  dropped_stale?: number;
+  vad_backend?: string;
+  backend: string;
+  requested_engine?: ASREngine;
+  active_engine?: string;
+  fallback_active?: boolean;
+  fallback_code?: string | null;
+  fallback_reason?: string | null;
+  apple_silicon?: boolean;
+  available_engines?: string[];
+  model: string;
 }
 
 export interface AIWarmupState {
@@ -479,17 +502,7 @@ export interface StateSnapshot {
   demo_active: boolean;
   last_discovery_utc: string | null;
   memory: MemoryInfo;
-  asr_stats: {
-    chunks_processed: number;
-    avg_ms: number;
-    p95_ms?: number;
-    avg_queue_ms?: number;
-    pending_chunks?: number;
-    dropped_stale?: number;
-    vad_backend?: string;
-    backend: string;
-    model: string;
-  };
+  asr_stats: ASRStats;
   ai_warmup?: AIWarmupState;
   settings: UserSettings;
   consensus: ConsensusPayload;

@@ -1587,6 +1587,457 @@ class TestPropPulseCore(unittest.TestCase):
         self.assertTrue(any("臉頰潮紅(+5.8)" in c for c in cong_flush.evidence_chips))
         self.assertFalse(any("a*" in c for c in cong_flush.evidence_chips))
 
+    def test_36_asr_engine_selection_fallback_and_mlx_repo_mapping(self):
+        import json
+        import sys
+        import tempfile
+        import types
+        from pathlib import Path
+        from unittest import mock
+        import numpy as np
+
+        from backend.asr_hub import SharedASRHub, resolve_asr_engine_plan, resolve_mlx_whisper_repo
+        from backend.models_schema import UserSettings
+        from backend.storage import LocalStore
+
+        # 1. Legacy user_settings.json without asr_engine / ram_unlimited loads cleanly with unchanged defaults
+        with tempfile.TemporaryDirectory(prefix="pp_asr_ram_legacy_") as td:
+            sp = Path(td) / "user_settings.json"
+            dbp = Path(td) / "test.db"
+            sp.write_text(
+                json.dumps({"ram_cap_gb": 16, "whisper_model": "base", "ui_language": "zh"}),
+                encoding="utf-8",
+            )
+            st = LocalStore(db_path=dbp, settings_path=sp)
+            try:
+                s = st.load_settings()
+                self.assertEqual(s.asr_engine, "auto")
+                self.assertFalse(s.ram_unlimited)
+                self.assertEqual(s.ram_cap_gb, 16)
+                self.assertEqual(s.whisper_model, "base")
+            finally:
+                st.close()
+
+        # Unknown asr_engine coerces safely to auto; medium / large-v3-turbo accepted
+        self.assertEqual(UserSettings(asr_engine="nonexistent_engine").asr_engine, "auto")  # type: ignore[arg-type]
+        self.assertEqual(UserSettings(whisper_model="medium").whisper_model, "medium")
+        self.assertEqual(UserSettings(whisper_model="large-v3-turbo").whisper_model, "large-v3-turbo")
+
+        # 2. MLX repo mapping (large-v3-turbo omits `-mlx` suffix!)
+        self.assertEqual(resolve_mlx_whisper_repo("large-v3-turbo"), "mlx-community/whisper-large-v3-turbo")
+        self.assertEqual(resolve_mlx_whisper_repo("medium"), "mlx-community/whisper-medium-mlx")
+        self.assertEqual(resolve_mlx_whisper_repo("base.en"), "mlx-community/whisper-base.en-mlx")
+
+        # 3. Engine plan matrix across Apple Silicon (with/without mlx) & non-Apple Silicon
+        cap_as_both = {
+            "preferred": "faster-whisper",
+            "available": ["mlx-whisper", "faster-whisper"],
+            "device": "cpu",
+            "compute_type": "int8",
+            "apple_silicon": True,
+        }
+        cap_as_fw_only = {
+            "preferred": "faster-whisper",
+            "available": ["faster-whisper"],
+            "device": "cpu",
+            "compute_type": "int8",
+            "apple_silicon": True,
+        }
+        cap_as_mlx_only = {
+            "preferred": "mlx-whisper",
+            "available": ["mlx-whisper"],
+            "device": "cpu",
+            "compute_type": "int8",
+            "apple_silicon": True,
+        }
+        cap_linux = {
+            "preferred": "faster-whisper",
+            "available": ["faster-whisper"],
+            "device": "cpu",
+            "compute_type": "int8",
+            "apple_silicon": False,
+        }
+
+        # Auto preserves existing behavior (prefers faster-whisper even on Apple Silicon when both installed)
+        self.assertEqual(resolve_asr_engine_plan("auto", cap_as_both), ("faster-whisper", None, None))
+        self.assertEqual(resolve_asr_engine_plan("auto", cap_as_mlx_only), ("mlx-whisper", None, None))
+        self.assertEqual(resolve_asr_engine_plan("faster-whisper", cap_as_both), ("faster-whisper", None, None))
+        self.assertEqual(resolve_asr_engine_plan("mlx-whisper", cap_as_both), ("mlx-whisper", None, None))
+
+        # Missing mlx-whisper on Apple Silicon -> clear fallback to faster-whisper
+        tgt, code, reason = resolve_asr_engine_plan("mlx-whisper", cap_as_fw_only)
+        self.assertEqual((tgt, code), ("faster-whisper", "mlx_not_installed"))
+        self.assertTrue(reason and "mlx-whisper" in reason)
+
+        # Non-Apple Silicon requesting mlx-whisper -> clear fallback to faster-whisper
+        tgt2, code2, reason2 = resolve_asr_engine_plan("mlx-whisper", cap_linux)
+        self.assertEqual((tgt2, code2), ("faster-whisper", "mlx_requires_apple_silicon"))
+        self.assertTrue(reason2 and "Apple Silicon" in reason2)
+
+        # Missing faster-whisper on Apple Silicon with mlx installed -> clear fallback to mlx-whisper
+        tgt3, code3, _ = resolve_asr_engine_plan("faster-whisper", cap_as_mlx_only)
+        self.assertEqual((tgt3, code3), ("mlx-whisper", "faster_whisper_not_installed"))
+
+        # 4. SharedASRHub actually routes transcription to mlx-whisper when explicitly selected on Apple Silicon
+        calls: list[dict] = []
+        fake_mlx = types.ModuleType("mlx_whisper")
+
+        def _fake_transcribe(audio, **kw):
+            calls.append(kw)
+            return {
+                "language": "en",
+                "segments": [{"text": "long two NQ contracts", "no_speech_prob": 0.05, "avg_logprob": -0.2, "compression_ratio": 1.1}],
+            }
+
+        fake_mlx.transcribe = _fake_transcribe  # type: ignore[attr-defined]
+        pcm = (np.sin(np.linspace(0, 80, 16000)) * 10000).astype(np.int16).tobytes()
+
+        with mock.patch.dict(sys.modules, {"mlx_whisper": fake_mlx}):
+            hub = SharedASRHub(model_name="large-v3-turbo", engine="mlx-whisper", cap=cap_as_both)
+            self.assertEqual(hub.stats["requested_engine"], "mlx-whisper")
+            self.assertEqual(hub.stats["active_engine"], "mlx-whisper")
+            self.assertFalse(hub.stats["fallback_active"])
+            res = hub.transcribe_pcm16_sync(pcm, language_hint="en")
+            self.assertEqual(res["text"], "long two NQ contracts")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["path_or_hf_repo"], "mlx-community/whisper-large-v3-turbo")
+
+            # Hot-switch engine to faster-whisper clears cached model & updates stats
+            hub.set_engine("faster-whisper")
+            self.assertEqual(hub.stats["requested_engine"], "faster-whisper")
+            self.assertEqual(hub.stats["active_engine"], "faster-whisper")
+            self.assertIsNone(hub._model)
+
+        # 5. Runtime import failure for mlx-whisper falls back cleanly to faster-whisper
+        fake_fw_mod = types.ModuleType("faster_whisper")
+
+        class _FakeWhisperModel:
+            def __init__(self, model_name, **kw):
+                self.model_name = model_name
+
+        fake_fw_mod.WhisperModel = _FakeWhisperModel  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"mlx_whisper": None, "faster_whisper": fake_fw_mod}):
+            hub_fb = SharedASRHub(model_name="base", engine="mlx-whisper", cap=cap_as_both)
+            loaded = hub_fb._ensure_loaded()
+            self.assertIsInstance(loaded, _FakeWhisperModel)
+            self.assertTrue(hub_fb.stats["fallback_active"])
+            self.assertEqual(hub_fb.stats["fallback_code"], "mlx_runtime_fallback")
+            self.assertEqual(hub_fb.stats["active_engine"], "faster-whisper")
+
+    def test_37_ram_unlimited_disables_ratio_shed_preserves_emergency_and_worker_guards(self):
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from backend.models_schema import UserSettings
+        from backend.storage import LocalStore
+        from backend.supervisor import (
+            StreamSupervisor,
+            WORKER_HARD_RSS_MB,
+            WORKER_SOFT_RSS_MB,
+            evaluate_ram_shed,
+        )
+
+        # 1. Fixed cap triggers ratio shedding; Unlimited disables ratio shedding completely
+        shed_cap, pct_cap = evaluate_ram_shed(
+            app_tree_gb=14.4,
+            ram_cap_gb=16,
+            ram_unlimited=False,
+            reclaimable_gb=12.0,
+            swap_percent=5.0,
+            cur_shed=0,
+        )
+        self.assertEqual(shed_cap, 2)
+        self.assertEqual(pct_cap, 90.0)
+
+        shed_unlim, pct_unlim = evaluate_ram_shed(
+            app_tree_gb=48.0,
+            ram_cap_gb=16,
+            ram_unlimited=True,
+            reclaimable_gb=12.0,
+            swap_percent=5.0,
+            cur_shed=0,
+        )
+        self.assertEqual(shed_unlim, 0)
+        self.assertIsNone(pct_unlim)
+
+        # 2. Unlimited STILL enforces host reclaimable memory & swap emergency guards!
+        self.assertEqual(
+            evaluate_ram_shed(app_tree_gb=4.0, ram_cap_gb=16, ram_unlimited=True, reclaimable_gb=2.5, swap_percent=10.0)[0],
+            1,
+        )
+        self.assertEqual(
+            evaluate_ram_shed(app_tree_gb=4.0, ram_cap_gb=16, ram_unlimited=True, reclaimable_gb=1.8, swap_percent=10.0)[0],
+            2,
+        )
+        self.assertEqual(
+            evaluate_ram_shed(app_tree_gb=4.0, ram_cap_gb=16, ram_unlimited=True, reclaimable_gb=1.2, swap_percent=10.0)[0],
+            3,
+        )
+        self.assertEqual(
+            evaluate_ram_shed(app_tree_gb=4.0, ram_cap_gb=16, ram_unlimited=True, reclaimable_gb=12.0, swap_percent=90.0)[0],
+            3,
+        )
+        # Hysteresis hold still applies on low reclaimable memory
+        self.assertEqual(
+            evaluate_ram_shed(app_tree_gb=4.0, ram_cap_gb=16, ram_unlimited=True, reclaimable_gb=3.4, swap_percent=10.0, cur_shed=1)[0],
+            1,
+        )
+
+        # 3. Analysis CV FPS uses the >=24 GB higher tier when ram_unlimited=True even if ram_cap_gb==16
+        ram_state = {"cap": 16, "unlimited": False}
+
+        async def _noop_ev(_cid, _ev):
+            return None
+
+        sup = StreamSupervisor(
+            orchestrator_port=18765,
+            on_worker_event=_noop_ev,
+            get_ram_cap_gb=lambda: ram_state["cap"],
+            get_ram_unlimited=lambda: ram_state["unlimited"],
+            get_analysis_mode=lambda: "full",
+        )
+        self.assertEqual(
+            (sup._compute_target_cv_fps("hero", 0), sup._compute_target_cv_fps("medium", 0), sup._compute_target_cv_fps("compact", 0)),
+            (6.0, 4.0, 3.0),
+        )
+        ram_state["unlimited"] = True
+        self.assertEqual(
+            (sup._compute_target_cv_fps("hero", 0), sup._compute_target_cv_fps("medium", 0), sup._compute_target_cv_fps("compact", 0)),
+            (8.0, 5.0, 4.0),
+        )
+
+        # 4. Per-worker 600 MB GC trim and 950 MB hard leak-restart remain active under ram_unlimited=True
+        import time
+        from types import SimpleNamespace
+        from backend.platform_hw import MemorySnapshot
+        from backend.supervisor import ManagedSlot
+
+        self.assertEqual(WORKER_SOFT_RSS_MB, 600.0)
+        self.assertEqual(WORKER_HARD_RSS_MB, 950.0)
+
+        fake_proc_gc = SimpleNamespace(returncode=None, pid=1111)
+        fake_proc_oom = SimpleNamespace(returncode=None, pid=2222)
+        slot_gc = ManagedSlot(
+            channel_id="ch_gc", stream_url="https://ex/1", platform="youtube", size_tier="compact", language="en",
+            proc=fake_proc_gc, last_telemetry_ts=time.monotonic(),  # type: ignore[arg-type]
+        )
+        slot_oom = ManagedSlot(
+            channel_id="ch_oom", stream_url="https://ex/2", platform="youtube", size_tier="hero", language="en",
+            proc=fake_proc_oom, last_telemetry_ts=time.monotonic(),  # type: ignore[arg-type]
+        )
+        sup.slots["ch_gc"] = slot_gc
+        sup.slots["ch_oom"] = slot_oom
+        sent_cmds: list[tuple[str, dict]] = []
+        restarted: list[str] = []
+
+        async def _fake_send(cid, cmd):
+            sent_cmds.append((cid, cmd))
+            return True
+
+        async def _fake_term(slot):
+            restarted.append(f"term:{slot.channel_id}")
+
+        async def _fake_spawn(slot):
+            restarted.append(f"spawn:{slot.channel_id}")
+            return True
+
+        sleep_calls = {"n": 0}
+
+        async def _one_tick_sleep(_sec):
+            sleep_calls["n"] += 1
+            if sleep_calls["n"] > 1:
+                raise asyncio.CancelledError()
+
+        fake_snap = MemorySnapshot(
+            total_gb=64.0, reclaimable_gb=20.0, used_gb=44.0, app_tree_gb=40.0,
+            percent_used=68.8, probe_method="test", swap_percent=5.0,
+        )
+        with (
+            mock.patch("backend.supervisor.asyncio.sleep", side_effect=_one_tick_sleep),
+            mock.patch("backend.supervisor.probe_system_memory", return_value=fake_snap),
+            mock.patch.object(sup, "_tree_rss_mb", side_effect=lambda pid: 700.0 if pid == 1111 else 990.0),
+            mock.patch.object(sup, "send_command", side_effect=_fake_send),
+            mock.patch.object(sup, "_terminate_slot_locked", side_effect=_fake_term),
+            mock.patch.object(sup, "_spawn_locked", side_effect=_fake_spawn),
+        ):
+            asyncio.run(sup._watchdog_loop())
+
+        self.assertEqual(sup.global_shed_level, 0)
+        self.assertTrue(sup.last_memory_snapshot["ram_unlimited"])
+        self.assertIsNone(sup.last_memory_snapshot["ram_cap_gb"])
+        self.assertIsNone(sup.last_memory_snapshot["cap_ratio_pct"])
+        self.assertIn(("ch_gc", {"cmd": "GC_TRIM"}), sent_cmds)
+        self.assertEqual(restarted, ["term:ch_oom", "spawn:ch_oom"])
+        self.assertEqual(slot_oom.restarts, 1)
+
+        # 5. Orchestrator PUT /api/settings persists ram_unlimited + asr_engine + large-v3-turbo and syncs hub & supervisor
+        import backend.orchestrator as orch_mod
+
+        with tempfile.TemporaryDirectory(prefix="pp_settings_api_") as td:
+            st = LocalStore(db_path=Path(td) / "test.db", settings_path=Path(td) / "user_settings.json")
+            orig_store_cls = orch_mod.LocalStore
+            orig_global = orch_mod.state
+            try:
+                orch_mod.LocalStore = lambda *a, **kw: st  # type: ignore[assignment]
+                app_state = orch_mod.AppState()
+                app_state.supervisor.last_memory_snapshot = {
+                    "app_tree_gb": 1.5,
+                    "ram_cap_gb": 16,
+                    "ram_unlimited": False,
+                    "cap_ratio_pct": 9.4,
+                }
+                orch_mod.state = app_state
+                with mock.patch.object(app_state, "sync_workers_to_visible", return_value=None), \
+                     mock.patch.object(app_state, "broadcast_state", return_value=None):
+                    updated = UserSettings(
+                        ram_cap_gb=16,
+                        ram_unlimited=True,
+                        asr_engine="mlx-whisper",
+                        whisper_model="large-v3-turbo",
+                    )
+                    res_dict = asyncio.run(orch_mod.api_update_settings(updated))
+                self.assertTrue(res_dict["ram_unlimited"])
+                self.assertEqual(res_dict["asr_engine"], "mlx-whisper")
+                self.assertEqual(res_dict["whisper_model"], "large-v3-turbo")
+                self.assertEqual(app_state.asr.requested_engine, "mlx-whisper")
+                self.assertEqual(app_state.asr.model_name, "large-v3-turbo")
+                self.assertTrue(app_state.supervisor.last_memory_snapshot["ram_unlimited"])
+                self.assertIsNone(app_state.supervisor.last_memory_snapshot["ram_cap_gb"])
+                self.assertIsNone(app_state.supervisor.last_memory_snapshot["cap_ratio_pct"])
+                # Reload from disk confirms persistence
+                reloaded = st.load_settings()
+                self.assertTrue(reloaded.ram_unlimited)
+                self.assertEqual(reloaded.asr_engine, "mlx-whisper")
+                self.assertEqual(reloaded.whisper_model, "large-v3-turbo")
+            finally:
+                orch_mod.state = orig_global
+                orch_mod.LocalStore = orig_store_cls  # type: ignore[assignment]
+                st.close()
+
+    def test_38_engine_switch_does_not_dispatch_stale_model(self):
+        """A chunk that starts loading before an engine switch must not call the new backend on the old model."""
+        import threading
+        import numpy as np
+        from backend.asr_hub import SharedASRHub
+
+        cap = {
+            "preferred": "faster-whisper",
+            "available": ["faster-whisper", "mlx-whisper"],
+            "device": "cpu",
+            "compute_type": "int8",
+            "apple_silicon": True,
+        }
+
+        class OldFaster:
+            def transcribe(self, audio, **kwargs):
+                if "path_or_hf_repo" in kwargs:
+                    raise TypeError("faster-whisper model got mlx kwargs")
+
+                class Seg:
+                    text = "hello market"
+                    no_speech_prob = 0.0
+                    compression_ratio = 1.0
+                    avg_logprob = -0.2
+
+                class Info:
+                    language = "en"
+                    language_probability = 0.9
+
+                return [Seg()], Info()
+
+        hub = SharedASRHub(model_name="base", engine="faster-whisper", cap=cap)
+        hub._model = OldFaster()
+        hub._backend_active = "faster-whisper"
+        hub._active_engine = "faster-whisper"
+
+        orig = hub._ensure_loaded
+        gate = threading.Event()
+        released = threading.Event()
+
+        def loaded():
+            model = orig()
+            gate.set()
+            released.wait(3)
+            return model
+
+        hub._ensure_loaded = loaded
+        pcm = (np.sin(np.linspace(0, 40, 16000)) * 8000).astype(np.int16).tobytes()
+        result = {}
+
+        def worker():
+            result["out"] = hub.transcribe_pcm16_sync(pcm, "en")
+
+        t = threading.Thread(target=worker)
+        t.start()
+        self.assertTrue(gate.wait(3))
+        cfg_done = threading.Event()
+
+        def switch():
+            hub.configure(engine="mlx-whisper")
+            cfg_done.set()
+
+        c = threading.Thread(target=switch)
+        c.start()
+        self.assertFalse(cfg_done.wait(0.4), "engine switch must wait until the in-flight chunk binds its model")
+        released.set()
+        t.join(4)
+        c.join(4)
+        self.assertEqual(result.get("out", {}).get("text"), "hello market")
+        self.assertNotIn("error", result.get("out", {}))
+        self.assertEqual(hub.requested_engine, "mlx-whisper")
+        self.assertEqual(hub._pending_chunks, 0)
+
+
+
+    def test_39_cold_model_load_is_not_treated_as_stale_queue(self):
+        """A slow first model load must still transcribe; only waiting for the inference lock is queue wait."""
+        import time
+        import numpy as np
+        from backend.asr_hub import SharedASRHub
+
+        cap = {
+            "preferred": "faster-whisper",
+            "available": ["faster-whisper"],
+            "device": "cpu",
+            "compute_type": "int8",
+            "apple_silicon": True,
+        }
+
+        class SlowLoadModel:
+            def transcribe(self, audio, **kwargs):
+                class Seg:
+                    text = "cold load ok"
+                    no_speech_prob = 0.0
+                    compression_ratio = 1.0
+                    avg_logprob = -0.2
+
+                class Info:
+                    language = "en"
+                    language_probability = 0.9
+
+                return [Seg()], Info()
+
+        hub = SharedASRHub(model_name="large-v3-turbo", engine="faster-whisper", cap=cap)
+
+        def slow_load():
+            time.sleep(4.7)
+            hub._model = SlowLoadModel()
+            hub._backend_active = "faster-whisper(cpu)"
+            hub._batched_model = None
+            return hub._model
+
+        hub._ensure_loaded = slow_load
+        pcm = (np.sin(np.linspace(0, 40, 16000)) * 8000).astype(np.int16).tobytes()
+        out = hub.transcribe_pcm16_sync(pcm, "en")
+        self.assertEqual(out.get("text"), "cold load ok")
+        self.assertNotEqual(out.get("dropped"), "stale_queue_timeout")
+        self.assertLess(out.get("queue_wait_ms", 0), 1000)
+        self.assertEqual(hub._pending_chunks, 0)
+
+
+
 
 if __name__ == "__main__":
     unittest.main()

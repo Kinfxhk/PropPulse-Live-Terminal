@@ -494,12 +494,14 @@ export const TopConsensusBar: React.FC<Props> = ({
             }}
             title={bi(
               lang,
-              `本工具進程樹 ${memory.app_tree_gb ?? 0} GB / 上限 ${settings.ram_cap_gb} GB · 系統可回收 ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%${(memory.playback_shed_level || 0) > 0 ? ` · 播放護航降載 PB-L${memory.playback_shed_level}` : ""}`,
-              `App process tree ${memory.app_tree_gb ?? 0} GB / cap ${settings.ram_cap_gb} GB · Reclaimable ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%${(memory.playback_shed_level || 0) > 0 ? ` · Playback protection PB-L${memory.playback_shed_level}` : ""}`
+              `本工具進程樹 ${memory.app_tree_gb ?? 0} GB / ${settings.ram_unlimited ? "無限制（仍保留系統緊急保護與單路 950 MB 防洩漏重啟）" : `上限 ${settings.ram_cap_gb} GB`} · 系統可回收 ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%${(memory.playback_shed_level || 0) > 0 ? ` · 播放護航降載 PB-L${memory.playback_shed_level}` : ""}`,
+              `App process tree ${memory.app_tree_gb ?? 0} GB / ${settings.ram_unlimited ? "Unlimited (host emergency guard & per-worker 950 MB leak restart still active)" : `cap ${settings.ram_cap_gb} GB`} · Reclaimable ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%${(memory.playback_shed_level || 0) > 0 ? ` · Playback protection PB-L${memory.playback_shed_level}` : ""}`
             )}
           >
             <Cpu className="h-3 w-3" />
-            {(memory.app_tree_gb ?? 0).toFixed(1)}/{settings.ram_cap_gb}G
+            {settings.ram_unlimited
+              ? `${(memory.app_tree_gb ?? 0).toFixed(1)}G/${bi(lang, "無限制", "Unlimited")}`
+              : `${(memory.app_tree_gb ?? 0).toFixed(1)}/${settings.ram_cap_gb}G`}
             {(memory.playback_shed_level || 0) > 0 && (
               <span
                 className="rounded px-1 text-[9.5px] font-semibold"

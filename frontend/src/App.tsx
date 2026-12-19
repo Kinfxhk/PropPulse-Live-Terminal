@@ -1198,6 +1198,8 @@ export default function App() {
               <span>·</span>
               <span className="pp-mono">
                 Whisper: {snapshot.asr_stats.model}
+                {snapshot.asr_stats.active_engine ? ` (${snapshot.asr_stats.active_engine})` : ""}
+                {snapshot.asr_stats.fallback_active ? bi(lang, " [已回退]", " [Fallback]") : ""}
                 {snapshot.asr_stats.vad_backend === "silero_onnx" ? " + SileroVAD" : ""}
                 {typeof snapshot.asr_stats.p95_ms === "number" && snapshot.asr_stats.p95_ms > 0
                   ? ` P95 ${Math.round(snapshot.asr_stats.p95_ms)}ms`
@@ -1272,6 +1274,7 @@ export default function App() {
           lang={lang}
           initialTab={settingsTab}
           settings={s}
+          asrStats={snapshot.asr_stats}
           aiWarmup={snapshot.ai_warmup}
           serverUtc={snapshot.server_utc}
           allChannels={snapshot.all_channels_summary}
