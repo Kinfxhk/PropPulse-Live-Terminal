@@ -2,7 +2,8 @@
 
 # PropPulse Live Terminal
 
-**All-Asset Multi-Stream Trading Desk Monitor · Video-First 60fps AI 全市場交易直播監控終端**
+Local multi-stream trading desk monitor for YouTube, Twitch, Kick, and X livestreams.  
+本機多路交易直播監控終端（支援 YouTube、Twitch、Kick、X 及自訂串流）
 
 [![Release](https://img.shields.io/github/v/release/Kinfxhk/PropPulse-Live-Terminal?style=flat-square&color=10b981)](https://github.com/Kinfxhk/PropPulse-Live-Terminal/releases)
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9?style=flat-square)](#quick-start--快速啟動)
@@ -18,7 +19,17 @@
 
 </div>
 
-Monitor up to **12 process-isolated trading livestreams simultaneously** (YouTube, Twitch, Kick, **X / Twitter video livestreams**, or custom URLs) across **all major asset classes** (Futures, US ETFs/Stocks & Options, HK/Global Equities, Forex/CFDs, and Crypto Spot/Perps + hot-reloadable **Custom Watchlist**) with a **Video-First 60fps zero-reencode pipeline**, real-time 60fps micro-expression & pose HUD, **3×–5× Face Scope magnifier**, **zero-disk 0.5× slow-motion replay**, **selectable Whisper ASR engines (`faster-whisper` / Apple Silicon `mlx-whisper`) & per-tile ASR/OCR hot toggles**, **optional Unlimited RAM mode**, **Local/Cloud AI Desk Copilot**, strict **`！` No-Guessing Conflict Protocol**, and the **"I Told You" Prediction Oracle**.
+PropPulse is a local web terminal built for active traders, prop-firm desk watchers, and market researchers who follow several trading livestreams at the same time. Rather than juggling muted browser tabs, it puts up to 12 streams in a single window on your own machine—keeping video playback smooth while transcribing host speech, reading on-screen positions and P&L, and summarizing cross-desk discussion.
+
+適合同時收看多個交易直播台的交易員與盤房觀察者：在單一本機介面內同時監看最多 12 路直播，將即時畫面、語音轉錄、圖表倉位讀數與跨台摘要集中呈現，毋須在多個分頁之間反覆切換。
+
+### At a Glance · 核心用途
+
+- **Multi-stream video wall**: Runs up to 12 process-isolated feeds (YouTube, Twitch, Kick, X video livestreams, or custom URLs) through a zero-reencode fMP4 pipeline so video playback stays smooth independently of AI tasks, with live-edge sync and 0.5× zero-disk instant replay.
+- **Multi-asset symbol tracking**: Covers futures, US ETFs/stocks/options, HK and global equities, forex/CFDs, and crypto via a built-in symbol registry and a hot-reloadable custom watchlist.
+- **Speech transcription & chart OCR**: Pairs selectable Whisper ASR (`faster-whisper` or Apple Silicon `mlx-whisper`) with 14-platform screen/DOM OCR and per-tile ASR/OCR switches (plus configurable memory caps, including Unlimited RAM mode).
+- **Observational telemetry with conflict flags**: Surfaces face, pose, and voice-prosody cues alongside a 3×–5× Face Scope for human review, marking speech-vs-screen discrepancies or occluded webcams with `！` instead of guessing.
+- **Local or cloud desk Q&A and call log**: Summarizes recent transcripts and visible positions using LM Studio, Ollama, llama.cpp, cloud APIs, local CLIs, or a built-in offline digest, and tracks directional calls against live quotes.
 
 > [!NOTE]
 > **Open-Source Privacy Default · 開源去敏原則：** `data/traders_catalog.json` ships **completely empty** with zero pre-populated streamer links. All gallery screenshots below use the built-in offline synthetic Demo streams (`Demo Trader #1–#6`) and empty-catalog onboarding — zero third-party channels, faces, or brand promotion.

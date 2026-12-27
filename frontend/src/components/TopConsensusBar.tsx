@@ -8,11 +8,12 @@ import {
   Eye,
   EyeOff,
   FlaskConical,
+  LayoutGrid,
   Lock,
   MessageSquareText,
-  MoreHorizontal,
   RefreshCw,
   Settings,
+  SlidersHorizontal,
   Sparkles,
   Trophy,
   Unlock,
@@ -160,11 +161,13 @@ export const TopConsensusBar: React.FC<Props> = ({
     return () => window.clearInterval(id);
   }, [settings.target_timezone, syncedReplayEpochMs]);
 
-  // Close popovers on Esc or outside click
+  // Close popovers on Esc or outside click (capture phase so Esc only dismisses this popover, not the right dock)
   useEffect(() => {
     if (!selectedInst && !moreMenuOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         setSelectedInst(null);
         setMoreMenuOpen(false);
       }
@@ -175,10 +178,10 @@ export const TopConsensusBar: React.FC<Props> = ({
         setMoreMenuOpen(false);
       }
     };
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     document.addEventListener("mousedown", onPointerDown);
     return () => {
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
       document.removeEventListener("mousedown", onPointerDown);
     };
   }, [selectedInst, moreMenuOpen]);
@@ -262,25 +265,69 @@ export const TopConsensusBar: React.FC<Props> = ({
     return parts.join(" · ") || "—";
   };
 
+  const camFilterMode = settings.cam_filter_mode || (settings.cam_only ? "cam_or_vtuber" : "all");
+  const secondaryActiveCount =
+    (demoActive ? 1 : 0) +
+    (layoutLocked ? 1 : 0) +
+    (settings.three_d_hud_enabled ? 1 : 0) +
+    (camFilterMode !== "all" ? 1 : 0) +
+    (!settings.global_overlay_enabled ? 1 : 0) +
+    (scorecardOpen ? 1 : 0);
+
+  const cycleCamFilter = () => {
+    const next = camFilterMode === "all" ? "human_only" : camFilterMode === "human_only" ? "cam_or_vtuber" : "all";
+    onUpdateSettings({ cam_filter_mode: next, cam_only: next !== "all" });
+  };
+
+  const camFilterLabel =
+    camFilterMode === "human_only"
+      ? bi(lang, "真人Cam", "Human Only")
+      : camFilterMode === "cam_or_vtuber"
+      ? bi(lang, "含VTuber", "Cam + VTuber")
+      : bi(lang, "全部鏡頭", "All Cams");
+
+  const layoutLabel =
+    settings.layout_mode === "grid"
+      ? bi(lang, "等格", "Grid")
+      : settings.layout_mode === "bento"
+      ? bi(lang, "主次格", "Bento")
+      : bi(lang, "焦點", "Focus");
+
+  const ramReadoutText = settings.ram_unlimited
+    ? `${(memory.app_tree_gb ?? 0).toFixed(1)}G/${bi(lang, "無限制", "Unlimited")}`
+    : `${(memory.app_tree_gb ?? 0).toFixed(1)}/${settings.ram_cap_gb}G`;
+
+  const ramTooltip = bi(
+    lang,
+    `本工具進程樹 ${memory.app_tree_gb ?? 0} GB / ${settings.ram_unlimited ? "無限制（仍保留系統緊急保護與單路 950 MB 防洩漏重啟）" : `上限 ${settings.ram_cap_gb} GB`} · 系統可回收 ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%${(memory.playback_shed_level || 0) > 0 ? ` · 播放護航降載 PB-L${memory.playback_shed_level}` : ""}`,
+    `App process tree ${memory.app_tree_gb ?? 0} GB / ${settings.ram_unlimited ? "Unlimited (host emergency guard & per-worker 950 MB leak restart still active)" : `cap ${settings.ram_cap_gb} GB`} · Reclaimable ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%${(memory.playback_shed_level || 0) > 0 ? ` · Playback protection PB-L${memory.playback_shed_level}` : ""}`
+  );
+
+  const ramHasPressure = (memory.ram_shed_level || 0) >= 1;
+
   return (
     <header
       ref={headerRef}
-      className="sticky top-0 z-40 border-b"
+      className="sticky top-0 z-[45] border-b"
       style={{ background: "var(--bar)", borderColor: "var(--line)" }}
     >
-      {/* Row 1: Compact Native Toolbar (strictly 36px, zero wrap) */}
-      <div className="flex h-9 flex-nowrap items-center justify-between gap-1.5 overflow-hidden px-2.5">
-        <div className="flex min-w-0 items-center gap-2">
+      {/* Row 1: Grouped Native Toolbar (40px, zero wrap, spacious hierarchy) */}
+      <div className="flex h-10 flex-nowrap items-center justify-between gap-2 overflow-hidden px-3">
+        {/* Group A: Brand + Live Desk Status */}
+        <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex shrink-0 items-center gap-1.5">
             <Activity className="h-4 w-4" style={{ color: "var(--accent)" }} />
-            <span className="text-[13px] font-semibold tracking-tight" style={{ color: "var(--ink)" }}>
+            <span className="text-[13.5px] font-semibold tracking-tight" style={{ color: "var(--ink)" }}>
               PropPulse
             </span>
           </div>
 
+          <span className="pp-divider-v hidden md:inline-block" aria-hidden="true" />
+
           <span
-            className="pp-mono hidden truncate rounded px-1.5 py-0.5 text-[11px] font-medium md:inline"
-            style={{ background: "var(--paper)", color: "var(--soft)", border: "1px solid var(--rule)" }}
+            className="pp-mono hidden truncate text-[11.5px] font-medium md:inline"
+            style={{ color: "var(--soft)" }}
+            title={clockText}
           >
             {clockText}
           </span>
@@ -295,475 +342,477 @@ export const TopConsensusBar: React.FC<Props> = ({
 
           {offlineMode && (
             <span
-              className="hidden shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-semibold lg:inline"
+              className="hidden shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium lg:inline"
               style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
             >
-              {bi(lang, "離線預覽", "Offline")}
+              {bi(lang, "離線", "Offline")}
             </span>
           )}
         </div>
 
-        {/* Right: Dense Native Controls + Overflow Menu + 3-Theme Switcher */}
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            onClick={() => onUpdateSettings({ global_overlay_enabled: !settings.global_overlay_enabled })}
-            aria-pressed={settings.global_overlay_enabled}
-            className="pp-btn hidden md:inline-flex"
-            title={bi(lang, "一鍵開關全部直播框的追蹤評估畫面 (快捷鍵 O)", "Toggle tracking overlay on all tiles (Hotkey O)")}
-          >
-            {settings.global_overlay_enabled ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-            <span className="hidden xl:inline">{bi(lang, "追蹤", "Track")}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onUpdateSettings({ three_d_hud_enabled: !settings.three_d_hud_enabled })}
-            aria-pressed={settings.three_d_hud_enabled}
-            className="pp-btn hidden lg:inline-flex"
-            title={bi(lang, "單一共享 WebGL Context Three.js 3D 頭姿骨架", "Shared WebGL Three.js 3D Head-Pose HUD")}
-          >
-            <Box className="h-3.5 w-3.5" />
-            <span>3D</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onSyncAll}
-            className={`pp-btn pp-mono hidden sm:inline-flex ${anyLagging ? "pp-lag-alert-btn" : ""}`}
-            title={
-              maxLagSimulated
-                ? bi(lang, "偵測到模擬測試漂移 — 點擊跳轉最新緩衝邊緣", "Simulated drift detected — click to jump to live edge")
-                : bi(lang, "跳轉播放器至最新緩衝邊緣（快捷鍵 S）", "Jump all players to live edge (Hotkey S)")
-            }
-          >
-            <Zap className="h-3.5 w-3.5" />
-            <span>
-              {anyLagging
-                ? `${maxLag.toFixed(1)}s${maxLagSimulated ? bi(lang, " 模", " sim") : ""}`
-                : bi(lang, "追最新", "Sync")}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onMuteAll}
-            className="pp-btn hidden lg:inline-flex"
-            title={bi(lang, "一鍵靜音本分頁全部畫面聲音（AI 後端仍持續聽寫全部 12 路 · 快捷鍵 M）", "Mute all players in this tab (Backend ASR keeps transcribing all 12 · Hotkey M)")}
-          >
-            <VolumeX className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">{bi(lang, "靜音", "Mute")}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleLayoutLock}
-            aria-pressed={layoutLocked}
-            className="pp-btn hidden xl:inline-flex"
-            title={bi(lang, "鎖定目前平鋪順序，避免快市時直播格跳位（快捷鍵 L）", "Lock tile order to prevent jumping (Hotkey L)")}
-          >
-            {layoutLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
-            <span>{bi(lang, "鎖位", "Lock")}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const cur = settings.cam_filter_mode || (settings.cam_only ? "cam_or_vtuber" : "all");
-              const next = cur === "all" ? "human_only" : cur === "human_only" ? "cam_or_vtuber" : "all";
-              onUpdateSettings({ cam_filter_mode: next, cam_only: next !== "all" });
-            }}
-            aria-pressed={(settings.cam_filter_mode || (settings.cam_only ? "cam_or_vtuber" : "all")) !== "all"}
-            className="pp-btn hidden md:inline-flex"
-            title={bi(
-              lang,
-              "鏡頭篩選：全部 → 只看真人Cam → 真人+VTuber（點擊切換）",
-              "Camera filter: All -> Human Cam Only -> Human + VTuber"
-            )}
-          >
-            <Camera className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">
-              {(settings.cam_filter_mode || (settings.cam_only ? "cam_or_vtuber" : "all")) === "human_only"
-                ? bi(lang, "真人Cam", "Human")
-                : (settings.cam_filter_mode || (settings.cam_only ? "cam_or_vtuber" : "all")) === "cam_or_vtuber"
-                ? bi(lang, "含VTuber", "Cam+VT")
-                : bi(lang, "有Cam", "Cam")}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onOpenDockTab("judgments")}
-            aria-pressed={speechOpen && dockTab === "judgments"}
-            className="pp-btn"
-            title={bi(lang, "打開即時 AI 追蹤判斷評論面板", "Open real-time AI Tracking Judgments panel")}
-          >
-            <Brain className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">{bi(lang, "判斷", "Signals")}</span>
-            {judgmentCount > 0 && (
-              <span className="pp-mono text-[10px]" style={{ color: "var(--muted)" }}>
-                {judgmentCount}
+        {/* Right: 3 Clear Functional Groups (Playback | Side Dock | Tools & Workspace) */}
+        <div className="flex shrink-0 items-center gap-2">
+          {/* Group B: Primary Playback Controls */}
+          <div className="hidden items-center gap-1 sm:flex">
+            <button
+              type="button"
+              onClick={onSyncAll}
+              className={`pp-btn pp-mono ${anyLagging ? "pp-lag-alert-btn" : ""}`}
+              title={
+                maxLagSimulated
+                  ? bi(lang, "偵測到模擬測試漂移 — 點擊跳轉最新緩衝邊緣", "Simulated drift detected — click to jump to live edge")
+                  : bi(lang, "跳轉播放器至最新緩衝邊緣（快捷鍵 S）", "Jump all players to live edge (Hotkey S)")
+              }
+            >
+              <Zap className="h-3.5 w-3.5" />
+              <span>
+                {anyLagging
+                  ? `${maxLag.toFixed(1)}s${maxLagSimulated ? bi(lang, " 模", " sim") : ""}`
+                  : bi(lang, "追最新", "Sync")}
               </span>
-            )}
-          </button>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => onOpenDockTab("speech")}
-            aria-pressed={speechOpen && dockTab === "speech"}
-            className="pp-btn hidden md:inline-flex"
-            title={bi(lang, "打開統一語音發言串（全靜音時仍實時轉錄）", "Open unified speech transcript feed")}
-          >
-            <MessageSquareText className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">{bi(lang, "發言", "Speech")}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onOpenDockTab("ai_chat")}
-            aria-pressed={speechOpen && dockTab === "ai_chat"}
-            className="pp-btn hidden sm:inline-flex"
-            title={
-              aiWarmup?.state === "warming"
-                ? bi(lang, "本機 AI 模型預熱載入中…（點擊打開 AI 助手）", "Warming up local AI model… (Click to open AI Chat)")
-                : bi(lang, "打開即時 AI 交易室問答與多台總結（LM Studio / Ollama / llama.cpp / API / CLI）", "Open Live Desk AI Chat & Multi-Stream Summary")
-            }
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">{bi(lang, "AI 助手", "AI Chat")}</span>
-            {aiWarmup?.state === "warming" && (
-              <span
-                className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[9.5px] font-semibold"
-                style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
-              >
-                <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full" style={{ background: "var(--warn)" }} />
-                {bi(lang, "預熱中", "Warming")}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleScorecard}
-            aria-pressed={scorecardOpen}
-            className="pp-btn hidden sm:inline-flex"
-            title={bi(
-              lang,
-              '本次觀察紀錄與「I Told You」預言準確度榜（嚴格來源隔離）',
-              'Observed Session Log & "I Told You" Prediction Oracle Leaderboard'
-            )}
-          >
-            <Trophy className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">{bi(lang, "紀錄/預言", "Log/Oracle")}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleScan}
-            disabled={scanning || offlineMode}
-            className="pp-btn hidden lg:inline-flex"
-            style={{ width: 26, padding: 0 }}
-            title={offlineMode ? bi(lang, "離線預覽已停用網路掃描", "Offline mode") : bi(lang, "立即重新掃描頻道開播狀態", "Rescan live channels")}
-            aria-label={bi(lang, "重新掃描", "Rescan")}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
-          </button>
-
-          <button
-            type="button"
-            onClick={handleToggleDemo}
-            aria-pressed={demoActive}
-            className="pp-btn hidden xl:inline-flex"
-            title={bi(lang, "離峰休市時啟動 8 路多模態測試流", "Toggle 8-channel offline multimodal demo")}
-          >
-            <FlaskConical className="h-3.5 w-3.5" />
-            <span>{demoActive ? bi(lang, "停測", "Stop") : bi(lang, "測試", "Demo")}</span>
-          </button>
-
-          {/* Compact Overflow Menu for <1280px viewports so ZERO controls become unreachable */}
-          <button
-            type="button"
-            onClick={() => setMoreMenuOpen((v) => !v)}
-            aria-pressed={moreMenuOpen}
-            aria-label={bi(lang, "更多工具", "More tools")}
-            className="pp-btn xl:hidden"
-            style={{ width: 26, padding: 0 }}
-            title={bi(lang, "更多操作（全靜音、鎖位、3D、測試流、觀察紀錄）", "More actions (Mute, Lock, 3D, Demo, Log)")}
-          >
-            <MoreHorizontal className="h-3.5 w-3.5" />
-          </button>
-
-          {/* RAM Guard Readout (colored strictly by RAM pressure — playback shed shown separately!) */}
-          <div
-            className="pp-mono hidden shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium xl:inline-flex"
-            style={{
-              background: (memory.ram_shed_level || 0) >= 2 ? "var(--down-bg)" : (memory.ram_shed_level || 0) === 1 ? "var(--warn-bg)" : "var(--paper)",
-              color: (memory.ram_shed_level || 0) >= 2 ? "var(--down)" : (memory.ram_shed_level || 0) === 1 ? "var(--warn)" : "var(--soft)",
-              border: "1px solid var(--rule)",
-            }}
-            title={bi(
-              lang,
-              `本工具進程樹 ${memory.app_tree_gb ?? 0} GB / ${settings.ram_unlimited ? "無限制（仍保留系統緊急保護與單路 950 MB 防洩漏重啟）" : `上限 ${settings.ram_cap_gb} GB`} · 系統可回收 ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%${(memory.playback_shed_level || 0) > 0 ? ` · 播放護航降載 PB-L${memory.playback_shed_level}` : ""}`,
-              `App process tree ${memory.app_tree_gb ?? 0} GB / ${settings.ram_unlimited ? "Unlimited (host emergency guard & per-worker 950 MB leak restart still active)" : `cap ${settings.ram_cap_gb} GB`} · Reclaimable ${memory.reclaimable_gb ?? "-"} GB · Swap ${memory.swap_percent ?? 0}%${(memory.playback_shed_level || 0) > 0 ? ` · Playback protection PB-L${memory.playback_shed_level}` : ""}`
-            )}
-          >
-            <Cpu className="h-3 w-3" />
-            {settings.ram_unlimited
-              ? `${(memory.app_tree_gb ?? 0).toFixed(1)}G/${bi(lang, "無限制", "Unlimited")}`
-              : `${(memory.app_tree_gb ?? 0).toFixed(1)}/${settings.ram_cap_gb}G`}
-            {(memory.playback_shed_level || 0) > 0 && (
-              <span
-                className="rounded px-1 text-[9.5px] font-semibold"
-                style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
-              >
-                PB-L{memory.playback_shed_level}
-              </span>
-            )}
+            <button
+              type="button"
+              onClick={onMuteAll}
+              className="pp-btn hidden md:inline-flex"
+              title={bi(lang, "一鍵靜音本分頁全部畫面聲音（AI 後端仍持續聽寫全部 12 路 · 快捷鍵 M）", "Mute all players in this tab (Backend ASR keeps transcribing all 12 · Hotkey M)")}
+            >
+              <VolumeX className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">{bi(lang, "靜音", "Mute")}</span>
+            </button>
           </div>
 
-          <Appearance lang={lang} />
+          <span className="pp-divider-v hidden sm:inline-block" aria-hidden="true" />
 
-          <button
-            type="button"
-            onClick={onToggleLang}
-            className="pp-btn pp-mono px-1.5 text-[10.5px] font-semibold"
-            title={bi(lang, "切換介面語言：繁體中文 / English", "Switch interface language to Traditional Chinese")}
-            aria-label="Language"
+          {/* Group C: Cohesive Side-Dock Switcher (Signals / Speech / AI Chat) */}
+          <div
+            className="segments"
+            role="group"
+            aria-label={bi(lang, "右側分析面板", "Right intelligence dock")}
           >
-            {lang === "zh" ? "EN" : "中文"}
-          </button>
+            <button
+              type="button"
+              onClick={() => onOpenDockTab("judgments")}
+              aria-pressed={speechOpen && dockTab === "judgments"}
+              title={bi(lang, "打開即時 AI 追蹤判斷評論面板", "Open real-time AI Tracking Judgments panel")}
+            >
+              <Brain className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{bi(lang, "判斷", "Signals")}</span>
+              {judgmentCount > 0 && (
+                <span className="pp-mono hidden text-[11px] sm:inline" style={{ color: "var(--muted)" }}>
+                  {judgmentCount}
+                </span>
+              )}
+            </button>
 
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="pp-btn relative"
-            title={bi(lang, "系統設定、篩選與頻道目錄", "Settings, filters & channels")}
-            aria-label={bi(lang, "設定", "Settings")}
-          >
-            <Settings className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">{bi(lang, "設定", "Settings")}</span>
-            {activeFilterCount > 0 && (
-              <span
-                className="pp-mono rounded-full px-1 text-[9.5px] font-semibold"
-                style={{ background: "var(--selected)", color: "var(--accent)" }}
-                title={bi(lang, `已啟用 ${activeFilterCount} 項篩選`, `${activeFilterCount} active filters`)}
-              >
-                {activeFilterCount}
-              </span>
-            )}
-          </button>
+            <button
+              type="button"
+              onClick={() => onOpenDockTab("speech")}
+              aria-pressed={speechOpen && dockTab === "speech"}
+              className="hidden md:inline-flex"
+              title={bi(lang, "打開統一語音發言串（全靜音時仍實時轉錄）", "Open unified speech transcript feed")}
+            >
+              <MessageSquareText className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">{bi(lang, "發言", "Speech")}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenDockTab("ai_chat")}
+              aria-pressed={speechOpen && dockTab === "ai_chat"}
+              className="hidden sm:inline-flex"
+              title={
+                aiWarmup?.state === "warming"
+                  ? bi(lang, "本機 AI 模型預熱載入中…（點擊打開 AI 助手）", "Warming up local AI model… (Click to open AI Chat)")
+                  : bi(lang, "打開即時 AI 交易室問答與多台總結（LM Studio / Ollama / llama.cpp / API / CLI）", "Open Live Desk AI Chat & Multi-Stream Summary")
+              }
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>{bi(lang, "AI 助手", "AI Chat")}</span>
+              {aiWarmup?.state === "warming" && (
+                <span
+                  className="inline-block h-1.5 w-1.5 animate-pulse rounded-full"
+                  style={{ background: "var(--warn)" }}
+                />
+              )}
+            </button>
+          </div>
+
+          <span className="pp-divider-v hidden sm:inline-block" aria-hidden="true" />
+
+          {/* Group D: Overflow Tools Menu + Quiet RAM Readout + Workspace Preferences */}
+          <div className="flex items-center gap-1.5">
+            {/* Grouped Overflow / Secondary Tools Menu (always available on all viewports) */}
+            <button
+              type="button"
+              onClick={() => setMoreMenuOpen((v) => !v)}
+              aria-pressed={moreMenuOpen}
+              aria-expanded={moreMenuOpen}
+              aria-label={bi(lang, "更多工具", "More tools")}
+              className="pp-btn"
+              title={bi(
+                lang,
+                "畫面追蹤、版面與統計選項、紀錄/預言、重新掃描與模擬測試",
+                "Display overlays, layout & aggregation options, Log/Oracle, Rescan & Demo"
+              )}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">{bi(lang, "工具", "Tools")}</span>
+              {secondaryActiveCount > 0 && (
+                <span
+                  className="pp-mono rounded-full px-1.5 py-px text-[10.5px] font-semibold leading-tight"
+                  style={{
+                    background: demoActive ? "var(--warn-bg)" : "var(--selected)",
+                    color: demoActive ? "var(--warn)" : "var(--accent)",
+                  }}
+                >
+                  {secondaryActiveCount}
+                </span>
+              )}
+            </button>
+
+            {/* Quiet RAM Guard Readout (preserves Unlimited RAM visibility without badge clutter) */}
+            <div
+              className="pp-mono hidden shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium xl:inline-flex"
+              style={{
+                background:
+                  (memory.ram_shed_level || 0) >= 2
+                    ? "var(--down-bg)"
+                    : (memory.ram_shed_level || 0) === 1
+                    ? "var(--warn-bg)"
+                    : "transparent",
+                color:
+                  (memory.ram_shed_level || 0) >= 2
+                    ? "var(--down)"
+                    : (memory.ram_shed_level || 0) === 1
+                    ? "var(--warn)"
+                    : "var(--muted)",
+                border: ramHasPressure ? "1px solid var(--rule)" : "1px solid transparent",
+              }}
+              title={ramTooltip}
+            >
+              <Cpu className="h-3.5 w-3.5" />
+              <span>{ramReadoutText}</span>
+              {(memory.playback_shed_level || 0) > 0 && (
+                <span className="text-[11px] font-semibold" style={{ color: "var(--warn)" }}>
+                  · PB-L{memory.playback_shed_level}
+                </span>
+              )}
+            </div>
+
+            <Appearance lang={lang} />
+
+            <button
+              type="button"
+              onClick={onToggleLang}
+              className="pp-btn pp-mono px-2 text-[11px] font-semibold"
+              title={bi(lang, "切換介面語言：繁體中文 / English", "Switch interface language to Traditional Chinese")}
+              aria-label="Language"
+            >
+              {lang === "zh" ? "EN" : "中文"}
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="pp-btn relative"
+              title={bi(lang, "系統設定、篩選與頻道目錄", "Settings, filters & channels")}
+              aria-label={bi(lang, "設定", "Settings")}
+            >
+              <Settings className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{bi(lang, "設定", "Settings")}</span>
+              {activeFilterCount > 0 && (
+                <span
+                  className="pp-mono rounded-full px-1.5 py-px text-[10.5px] font-semibold leading-tight"
+                  style={{ background: "var(--selected)", color: "var(--accent)" }}
+                  title={bi(lang, `已啟用 ${activeFilterCount} 項篩選`, `${activeFilterCount} active filters`)}
+                >
+                  {activeFilterCount}
+                </span>
+              )}
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Overflow Menu Popover (<1280px) */}
+      {/* Grouped Overflow / Desk Tools Popover (all viewports) */}
       {moreMenuOpen && (
         <div
-          className="absolute right-2.5 top-9 z-50 flex w-56 flex-col gap-1 rounded-md border p-1.5 text-xs xl:hidden"
+          className="absolute right-3 top-10 z-50 max-h-[calc(100vh-52px)] w-72 space-y-2.5 overflow-y-auto rounded-lg border p-2.5 text-xs"
           style={{ background: "var(--paper)", borderColor: "var(--line)", boxShadow: "var(--float)" }}
         >
-          <button
-            type="button"
-            onClick={() => {
-              onUpdateSettings({ global_overlay_enabled: !settings.global_overlay_enabled });
-              setMoreMenuOpen(false);
-            }}
-            aria-pressed={settings.global_overlay_enabled}
-            className="pp-btn justify-start"
+          {/* Section 1: Display & Layout */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between px-1 text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
+              <span>{bi(lang, "畫面與追蹤", "Display & Tracking")}</span>
+              <span className="pp-mono text-[10.5px] font-normal">O / L</span>
+            </div>
+
+            {/* Layout Mode Segmented Selector */}
+            <div className="flex items-center justify-between gap-2 px-1">
+              <span className="flex items-center gap-1.5 text-[12px]" style={{ color: "var(--soft)" }}>
+                <LayoutGrid className="h-3.5 w-3.5" />
+                {bi(lang, "版面", "Layout")}
+              </span>
+              <div className="segments" role="group" aria-label={bi(lang, "直播牆版面", "Wall layout")}>
+                {(
+                  [
+                    ["bento", bi(lang, "主次格", "Bento")],
+                    ["grid", bi(lang, "等格", "Grid")],
+                    ["focus", bi(lang, "焦點", "Focus")],
+                  ] as const
+                ).map(([mode, lbl]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={settings.layout_mode === mode}
+                    onClick={() => onUpdateSettings({ layout_mode: mode })}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-1">
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ global_overlay_enabled: !settings.global_overlay_enabled })}
+                aria-pressed={settings.global_overlay_enabled}
+                className="pp-btn w-full justify-between"
+              >
+                <span className="flex items-center gap-2">
+                  {settings.global_overlay_enabled ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                  {bi(lang, "追蹤疊加畫面 (O)", "Tracking Overlay (O)")}
+                </span>
+                <span className="pp-mono text-[11px]">{settings.global_overlay_enabled ? bi(lang, "開", "ON") : bi(lang, "關", "OFF")}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ three_d_hud_enabled: !settings.three_d_hud_enabled })}
+                aria-pressed={settings.three_d_hud_enabled}
+                className="pp-btn w-full justify-between"
+              >
+                <span className="flex items-center gap-2">
+                  <Box className="h-3.5 w-3.5" />
+                  {bi(lang, "3D 頭姿骨架", "3D Head-Pose HUD")}
+                </span>
+                <span className="pp-mono text-[11px]">{settings.three_d_hud_enabled ? bi(lang, "開", "ON") : bi(lang, "關", "OFF")}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleLayoutLock}
+                aria-pressed={layoutLocked}
+                className="pp-btn w-full justify-between"
+              >
+                <span className="flex items-center gap-2">
+                  {layoutLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+                  {bi(lang, "鎖定平鋪順序 (L)", "Lock Tile Order (L)")}
+                </span>
+                <span className="pp-mono text-[11px]">{layoutLocked ? bi(lang, "開", "ON") : bi(lang, "關", "OFF")}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={cycleCamFilter}
+                aria-pressed={camFilterMode !== "all"}
+                className="pp-btn w-full justify-between"
+              >
+                <span className="flex items-center gap-2">
+                  <Camera className="h-3.5 w-3.5" />
+                  {bi(lang, "鏡頭篩選", "Camera Filter")}
+                </span>
+                <span className="text-[11px]">{camFilterLabel}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Section 2: Position Aggregation Options */}
+          <div className="space-y-1.5 border-t pt-2" style={{ borderColor: "var(--rule)" }}>
+            <div className="px-1 text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
+              {bi(lang, "持倉統計方式", "Position Aggregation")}
+            </div>
+            <div className="grid grid-cols-1 gap-1">
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSettings({ consensus_mode: settings.consensus_mode === "smart" ? "equal" : "smart" })
+                }
+                className="pp-btn w-full justify-between"
+              >
+                <span>{bi(lang, "計票權重", "Weighting")}</span>
+                <span style={{ color: "var(--accent)" }}>
+                  {settings.consensus_mode === "smart" ? bi(lang, "自訂權重", "Weighted") : bi(lang, "平等計數", "Equal")}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSettings({
+                    consensus_granularity: settings.consensus_granularity === "host" ? "channel" : "host",
+                  })
+                }
+                className="pp-btn w-full justify-between"
+              >
+                <span>{bi(lang, "多人台粒度", "Multi-Host Count")}</span>
+                <span style={{ color: "var(--soft)" }}>
+                  {settings.consensus_granularity === "host" ? bi(lang, "按主持", "By Host") : bi(lang, "按台", "By Channel")}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onUpdateSettings({ merge_micro_contracts: !settings.merge_micro_contracts })}
+                className="pp-btn w-full justify-between"
+              >
+                <span>{bi(lang, "微型合約", "Micro Contracts")}</span>
+                <span style={{ color: "var(--soft)" }}>
+                  {settings.merge_micro_contracts ? bi(lang, "合併微約", "Merged") : bi(lang, "分開計算", "Separate")}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Section 3: Desk Operations & Tools */}
+          <div className="space-y-1.5 border-t pt-2" style={{ borderColor: "var(--rule)" }}>
+            <div className="px-1 text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
+              {bi(lang, "分析與控制", "Desk Actions")}
+            </div>
+            <div className="grid grid-cols-1 gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleScorecard();
+                  setMoreMenuOpen(false);
+                }}
+                aria-pressed={scorecardOpen}
+                className="pp-btn w-full justify-start"
+              >
+                <Trophy className="h-3.5 w-3.5" />
+                {bi(lang, "觀察紀錄 / 預言榜", "Observed Log & Oracle")}
+              </button>
+
+              {/* Narrow-viewport fallback shortcuts so zero controls become unreachable */}
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenDockTab("speech");
+                  setMoreMenuOpen(false);
+                }}
+                className="pp-btn w-full justify-start md:hidden"
+              >
+                <MessageSquareText className="h-3.5 w-3.5" />
+                {bi(lang, "統一語音發言串", "Unified Speech Feed")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenDockTab("ai_chat");
+                  setMoreMenuOpen(false);
+                }}
+                className="pp-btn w-full justify-start sm:hidden"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {bi(lang, "AI 助手與多台總結", "AI Desk Chat")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSyncAll();
+                  setMoreMenuOpen(false);
+                }}
+                className="pp-btn w-full justify-start sm:hidden"
+              >
+                <Zap className="h-3.5 w-3.5" />
+                {bi(lang, "追到最新畫面 (S)", "Sync to Live Edge (S)")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onMuteAll();
+                  setMoreMenuOpen(false);
+                }}
+                className="pp-btn w-full justify-start md:hidden"
+              >
+                <VolumeX className="h-3.5 w-3.5" />
+                {bi(lang, "全部靜音 (M)", "Mute All (M)")}
+              </button>
+
+              <button
+                type="button"
+                disabled={scanning || offlineMode}
+                onClick={() => {
+                  handleScan();
+                  setMoreMenuOpen(false);
+                }}
+                className="pp-btn w-full justify-start"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
+                {bi(lang, "重新掃描開播頻道", "Rescan Live Channels")}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  handleToggleDemo();
+                  setMoreMenuOpen(false);
+                }}
+                aria-pressed={demoActive}
+                className="pp-btn w-full justify-start"
+              >
+                <FlaskConical className="h-3.5 w-3.5" />
+                {demoActive ? bi(lang, "停止模擬測試流", "Stop Demo Streams") : bi(lang, "啟動 8 路模擬測試", "Start 8-Stream Demo")}
+              </button>
+            </div>
+          </div>
+
+          {/* Footer Memory Status inside menu (useful on <1280px viewports too) */}
+          <div
+            className="pp-mono flex items-center justify-between border-t px-1 pt-2 text-[11px]"
+            style={{ borderColor: "var(--rule)", color: "var(--muted)" }}
+            title={ramTooltip}
           >
-            {settings.global_overlay_enabled ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-            {bi(lang, `追蹤疊加：${settings.global_overlay_enabled ? "開" : "關"}`, `Tracking Overlay: ${settings.global_overlay_enabled ? "ON" : "OFF"}`)}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onUpdateSettings({ three_d_hud_enabled: !settings.three_d_hud_enabled });
-              setMoreMenuOpen(false);
-            }}
-            aria-pressed={settings.three_d_hud_enabled}
-            className="pp-btn justify-start"
-          >
-            <Box className="h-3.5 w-3.5" />
-            {bi(lang, `3D 頭姿骨架：${settings.three_d_hud_enabled ? "開" : "關"}`, `3D Head-Pose HUD: ${settings.three_d_hud_enabled ? "ON" : "OFF"}`)}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onMuteAll();
-              setMoreMenuOpen(false);
-            }}
-            className="pp-btn justify-start"
-          >
-            <VolumeX className="h-3.5 w-3.5" />
-            {bi(lang, "全部靜音 (M)", "Mute All (M)")}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onToggleLayoutLock();
-              setMoreMenuOpen(false);
-            }}
-            aria-pressed={layoutLocked}
-            className="pp-btn justify-start"
-          >
-            {layoutLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
-            {bi(lang, `鎖定平鋪順序 (L)：${layoutLocked ? "開" : "關"}`, `Lock Tile Order (L): ${layoutLocked ? "ON" : "OFF"}`)}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onOpenDockTab("speech");
-              setMoreMenuOpen(false);
-            }}
-            className="pp-btn justify-start"
-          >
-            <MessageSquareText className="h-3.5 w-3.5" />
-            {bi(lang, "統一語音發言串", "Unified Speech Feed")}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onOpenDockTab("ai_chat");
-              setMoreMenuOpen(false);
-            }}
-            className="pp-btn justify-start"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            {bi(lang, "AI 助手與多台總結", "AI Desk Chat")}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onToggleScorecard();
-              setMoreMenuOpen(false);
-            }}
-            className="pp-btn justify-start"
-          >
-            <Trophy className="h-3.5 w-3.5" />
-            {bi(lang, "本次觀察紀錄", "Observed Session Log")}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onSyncAll();
-              setMoreMenuOpen(false);
-            }}
-            className="pp-btn justify-start"
-          >
-            <Zap className="h-3.5 w-3.5" />
-            {bi(lang, "追到最新畫面 (S)", "Sync to Live Edge (S)")}
-          </button>
-          <button
-            type="button"
-            disabled={scanning || offlineMode}
-            onClick={() => {
-              handleScan();
-              setMoreMenuOpen(false);
-            }}
-            className="pp-btn justify-start"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
-            {bi(lang, "重新掃描頻道", "Rescan Channels")}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              handleToggleDemo();
-              setMoreMenuOpen(false);
-            }}
-            aria-pressed={demoActive}
-            className="pp-btn justify-start"
-          >
-            <FlaskConical className="h-3.5 w-3.5" />
-            {demoActive ? bi(lang, "停止模擬測試流", "Stop Demo Streams") : bi(lang, "啟動 8 路模擬測試", "Start 8-Stream Demo")}
-          </button>
+            <span className="flex items-center gap-1.5">
+              <Cpu className="h-3.5 w-3.5" />
+              {bi(lang, "記憶體", "RAM")} {ramReadoutText}
+            </span>
+            {(memory.playback_shed_level || 0) > 0 && (
+              <span style={{ color: "var(--warn)" }}>PB-L{memory.playback_shed_level}</span>
+            )}
+          </div>
         </div>
       )}
 
-      {/* Row 2: Ultra-Dense Top Multi-Instrument Distribution Strip (30px, horizontal scroll) */}
+      {/* Row 2: Clean Instrument Distribution Strip (34px, horizontal scroll) */}
       <div
-        className="no-scrollbar flex h-[30px] flex-nowrap items-center gap-1.5 overflow-x-auto border-t px-2.5"
+        className="no-scrollbar flex h-[34px] flex-nowrap items-center gap-2 overflow-x-auto border-t px-3"
         style={{ background: "var(--paper)", borderColor: "var(--rule)" }}
       >
-        <span className="shrink-0 text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
-          {bi(lang, "可見持倉分布", "Positions")}
-        </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="text-[11.5px] font-semibold" style={{ color: "var(--muted)" }}>
+            {bi(lang, "可見持倉", "Positions")}
+          </span>
 
-        {consensus.source_scope &&
-          consensus.source_scope !== "live" &&
-          consensus.source_scope !== "none" &&
-          consensus.source_scope !== "untagged_live" && (
-            <span
-              className="shrink-0 rounded px-1.5 py-px text-[10px] font-semibold"
-              style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
-            >
-              {consensus.source_scope === "synthetic"
-                ? bi(lang, "模擬流", "Demo")
-                : consensus.source_scope === "replay"
-                ? bi(lang, "錄播回放", "Replay")
-                : bi(lang, "非直播", "Non-Live")}
-            </span>
-          )}
+          {consensus.source_scope &&
+            consensus.source_scope !== "live" &&
+            consensus.source_scope !== "none" &&
+            consensus.source_scope !== "untagged_live" && (
+              <span
+                className="rounded px-1.5 py-0.5 text-[11px] font-medium"
+                style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
+              >
+                {consensus.source_scope === "synthetic"
+                  ? bi(lang, "模擬流", "Demo")
+                  : consensus.source_scope === "replay"
+                  ? bi(lang, "回放", "Replay")
+                  : bi(lang, "非直播", "Non-Live")}
+              </span>
+            )}
+        </div>
 
-        <button
-          type="button"
-          onClick={() =>
-            onUpdateSettings({ consensus_mode: settings.consensus_mode === "smart" ? "equal" : "smart" })
-          }
-          className="h-[20px] shrink-0 rounded px-1.5 text-[10.5px] font-medium transition"
-          style={{ background: "var(--bar)", color: "var(--accent)", border: "1px solid var(--rule)" }}
-          title={bi(lang, "切換：平等計數（預設）vs 自訂權重（非預測模型）", "Toggle Equal Count vs Custom Weighted")}
-        >
-          {settings.consensus_mode === "smart" ? bi(lang, "自訂權重", "Weighted") : bi(lang, "平等計數", "Equal")}
-        </button>
-
-        <button
-          type="button"
-          onClick={() =>
-            onUpdateSettings({
-              consensus_granularity: settings.consensus_granularity === "host" ? "channel" : "host",
-            })
-          }
-          className="hidden h-[20px] shrink-0 rounded px-1.5 text-[10.5px] font-medium transition md:inline-flex md:items-center"
-          style={{ background: "var(--bar)", color: "var(--soft)", border: "1px solid var(--rule)" }}
-          title={bi(
-            lang,
-            "多人台計票方式：按台計 1 票 vs 展開多主持各自計票",
-            "Multi-host vote granularity: 1 per Channel vs per Individual Sub-Host"
-          )}
-        >
-          {settings.consensus_granularity === "host" ? bi(lang, "按主持", "By Host") : bi(lang, "按台", "By Ch")}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onUpdateSettings({ merge_micro_contracts: !settings.merge_micro_contracts })}
-          className="hidden h-[20px] shrink-0 rounded px-1.5 text-[10.5px] font-medium transition sm:inline-flex sm:items-center"
-          style={{ background: "var(--bar)", color: "var(--soft)", border: "1px solid var(--rule)" }}
-          title={bi(lang, "切換合併微型合約 (NQ+MNQ -> NQ) 或分開計算", "Merge micro contracts (NQ+MNQ -> NQ) or keep separate")}
-        >
-          {settings.merge_micro_contracts ? bi(lang, "合併微約", "Merge Micro") : bi(lang, "分開微約", "Split Micro")}
-        </button>
-
-        <button
-          type="button"
-          onClick={() =>
-            onUpdateSettings({
-              layout_mode:
-                settings.layout_mode === "grid" ? "bento" : settings.layout_mode === "bento" ? "focus" : "grid",
-            })
-          }
-          className="hidden h-[20px] shrink-0 rounded px-1.5 text-[10.5px] font-medium transition md:inline-flex md:items-center"
-          style={{ background: "var(--bar)", color: "var(--soft)", border: "1px solid var(--rule)" }}
-          title={bi(lang, "切換直播牆版面：均分等格 / 訂閱主次格 (Bento) / 單一焦點", "Switch layout: Equal Grid / Bento / Focus")}
-        >
-          {settings.layout_mode === "grid"
-            ? bi(lang, "等格", "Grid")
-            : settings.layout_mode === "bento"
-            ? bi(lang, "主次格", "Bento")
-            : bi(lang, "焦點", "Focus")}
-        </button>
-
-        <span className="h-3.5 w-px shrink-0" style={{ background: "var(--rule)" }} />
+        <span className="pp-divider-v" aria-hidden="true" />
 
         {activeStripClasses.length >= 2 && (
           <div className="flex shrink-0 items-center gap-1">
@@ -771,7 +820,7 @@ export const TopConsensusBar: React.FC<Props> = ({
               type="button"
               onClick={() => setStripAssetClass("all")}
               aria-pressed={effStripClass === "all"}
-              className="h-[20px] shrink-0 rounded px-1.5 text-[10px] font-medium transition"
+              className="h-[22px] shrink-0 rounded px-2 text-[11px] font-medium transition"
               style={{
                 background: effStripClass === "all" ? "var(--selected)" : "var(--bar)",
                 color: effStripClass === "all" ? "var(--accent)" : "var(--soft)",
@@ -786,7 +835,7 @@ export const TopConsensusBar: React.FC<Props> = ({
                 type="button"
                 onClick={() => setStripAssetClass(ac)}
                 aria-pressed={effStripClass === ac}
-                className="h-[20px] shrink-0 rounded px-1.5 text-[10px] font-medium transition"
+                className="h-[22px] shrink-0 rounded px-2 text-[11px] font-medium transition"
                 style={{
                   background: effStripClass === ac ? "var(--selected)" : "var(--bar)",
                   color: effStripClass === ac ? "var(--accent)" : "var(--soft)",
@@ -796,12 +845,12 @@ export const TopConsensusBar: React.FC<Props> = ({
                 {tAssetClass(lang, ac)}
               </button>
             ))}
-            <span className="h-3.5 w-px shrink-0" style={{ background: "var(--rule)" }} />
+            <span className="pp-divider-v ml-1" aria-hidden="true" />
           </div>
         )}
 
         {stripInstruments.length === 0 ? (
-          <span className="truncate text-[11px]" style={{ color: "var(--muted)" }}>
+          <span className="truncate text-[11.5px]" style={{ color: "var(--muted)" }}>
             {bi(lang, "尚無可見直播品種（開播後即時依可見格彙算）", "No active instruments yet (updates live once streams connect)")}
           </span>
         ) : (
@@ -839,7 +888,7 @@ export const TopConsensusBar: React.FC<Props> = ({
                 key={inst.instrument}
                 type="button"
                 onClick={() => setSelectedInst(isSel ? null : inst.instrument)}
-                className="flex h-[22px] shrink-0 items-center gap-1.5 rounded px-2 text-[11px] transition"
+                className="flex h-[24px] shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[11.5px] transition"
                 style={{
                   background: isSel ? "var(--selected)" : "var(--bg)",
                   border: `1px solid ${isSel ? "var(--accent)" : "var(--line)"}`,
@@ -857,18 +906,18 @@ export const TopConsensusBar: React.FC<Props> = ({
                   {inst.bear_pct > 0 && <span style={{ width: `${inst.bear_pct}%`, background: "var(--down)" }} />}
                   {inst.flat_pct > 0 && <span style={{ width: `${inst.flat_pct}%`, background: "var(--warn)" }} />}
                 </span>
-                <span className="pp-mono text-[10.5px]" style={{ color: "var(--up)" }}>
+                <span className="pp-mono text-[11px]" style={{ color: "var(--up)" }}>
                   ▲{inst.bull_count}
                 </span>
-                <span className="pp-mono text-[10.5px]" style={{ color: "var(--down)" }}>
+                <span className="pp-mono text-[11px]" style={{ color: "var(--down)" }}>
                   ▼{inst.bear_count}
                 </span>
                 {inst.uncertain_count > 0 && (
-                  <span className="pp-mono font-bold text-[10.5px]" style={{ color: "var(--conflict)" }}>
+                  <span className="pp-mono text-[11px] font-bold" style={{ color: "var(--conflict)" }}>
                     {lang === "en" ? "!" : "！"}{inst.uncertain_count}
                   </span>
                 )}
-                <span className="text-[10.5px] font-semibold" style={{ color: verdictColor }}>
+                <span className="text-[11px] font-semibold" style={{ color: verdictColor }}>
                   {verdictLabel}
                 </span>
               </button>
@@ -876,15 +925,30 @@ export const TopConsensusBar: React.FC<Props> = ({
           })
         )}
 
-        {consensus.global_uncertain.length > 0 && (
-          <span
-            className="ml-auto shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
-            style={{ background: "var(--conflict-bg)", color: "var(--conflict)" }}
-            title={consensus.global_uncertain.map((u) => `${u.trader}: ${tServerText(lang, u.reason)}`).join("\n")}
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          {consensus.global_uncertain.length > 0 && (
+            <span
+              className="shrink-0 rounded px-2 py-0.5 text-[11px] font-semibold"
+              style={{ background: "var(--conflict-bg)", color: "var(--conflict)" }}
+              title={consensus.global_uncertain.map((u) => `${u.trader}: ${tServerText(lang, u.reason)}`).join("\n")}
+            >
+              {bi(lang, `！ ${consensus.global_uncertain.length} 台待判定`, `! ${consensus.global_uncertain.length} Uncertain`)}
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setMoreMenuOpen((v) => !v)}
+            className="hidden shrink-0 items-center gap-1 rounded px-2 py-0.5 text-[11px] transition hover:underline md:inline-flex"
+            style={{ color: "var(--muted)" }}
+            title={bi(lang, "點擊調整版面、計票權重、多人台粒度與微約合併", "Adjust layout, vote weighting, multi-host granularity & micro contract merge")}
           >
-            {bi(lang, `！ ${consensus.global_uncertain.length} 台待判定`, `! ${consensus.global_uncertain.length} Uncertain`)}
-          </span>
-        )}
+            <span>
+              {layoutLabel} · {settings.consensus_mode === "smart" ? bi(lang, "加權", "Weighted") : bi(lang, "平等", "Equal")}
+              {settings.merge_micro_contracts ? ` · ${bi(lang, "合微約", "Merged")}` : ""}
+            </span>
+          </button>
+        </div>
       </div>
 
       {/* Expandable Voter Roster Popover */}
@@ -906,13 +970,13 @@ export const TopConsensusBar: React.FC<Props> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-4">
-            <div className="rounded-md border p-2" style={{ borderColor: "var(--rule)", background: "var(--up-bg)" }}>
-              <div className="mb-1 text-[11px] font-semibold" style={{ color: "var(--up)" }}>
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-4">
+            <div className="rounded-md border p-2.5" style={{ borderColor: "var(--rule)", background: "var(--up-bg)" }}>
+              <div className="mb-1.5 text-[12px] font-semibold" style={{ color: "var(--up)" }}>
                 {bi(lang, `▲ 看升（${expandedItem.bull_count} · ${expandedItem.bull_pct}%）`, `▲ Bullish (${expandedItem.bull_count} · ${expandedItem.bull_pct}%)`)}
               </div>
               {expandedItem.bull_traders.length === 0 ? (
-                <div className="text-[11px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
+                <div className="text-[11.5px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
               ) : (
                 expandedItem.bull_traders.map((t) => (
                   <button
@@ -922,11 +986,11 @@ export const TopConsensusBar: React.FC<Props> = ({
                       onHighlightTile(t.channel_id);
                       setSelectedInst(null);
                     }}
-                    className="flex w-full items-center justify-between gap-1 rounded px-1 py-0.5 text-left text-[11.5px] transition hover:underline"
+                    className="flex w-full items-center justify-between gap-1.5 rounded px-1 py-0.5 text-left text-[12px] transition hover:underline"
                     style={{ color: "var(--ink)" }}
                   >
                     <span className="truncate">{t.name}</span>
-                    <span className="pp-mono shrink-0 text-[10px]" style={{ color: "var(--soft)" }}>
+                    <span className="pp-mono shrink-0 text-[11px]" style={{ color: "var(--soft)" }}>
                       {fmtTraderTag(t)}
                     </span>
                   </button>
@@ -934,12 +998,12 @@ export const TopConsensusBar: React.FC<Props> = ({
               )}
             </div>
 
-            <div className="rounded-md border p-2" style={{ borderColor: "var(--rule)", background: "var(--down-bg)" }}>
-              <div className="mb-1 text-[11px] font-semibold" style={{ color: "var(--down)" }}>
+            <div className="rounded-md border p-2.5" style={{ borderColor: "var(--rule)", background: "var(--down-bg)" }}>
+              <div className="mb-1.5 text-[12px] font-semibold" style={{ color: "var(--down)" }}>
                 {bi(lang, `▼ 看跌（${expandedItem.bear_count} · ${expandedItem.bear_pct}%）`, `▼ Bearish (${expandedItem.bear_count} · ${expandedItem.bear_pct}%)`)}
               </div>
               {expandedItem.bear_traders.length === 0 ? (
-                <div className="text-[11px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
+                <div className="text-[11.5px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
               ) : (
                 expandedItem.bear_traders.map((t) => (
                   <button
@@ -949,11 +1013,11 @@ export const TopConsensusBar: React.FC<Props> = ({
                       onHighlightTile(t.channel_id);
                       setSelectedInst(null);
                     }}
-                    className="flex w-full items-center justify-between gap-1 rounded px-1 py-0.5 text-left text-[11.5px] transition hover:underline"
+                    className="flex w-full items-center justify-between gap-1.5 rounded px-1 py-0.5 text-left text-[12px] transition hover:underline"
                     style={{ color: "var(--ink)" }}
                   >
                     <span className="truncate">{t.name}</span>
-                    <span className="pp-mono shrink-0 text-[10px]" style={{ color: "var(--soft)" }}>
+                    <span className="pp-mono shrink-0 text-[11px]" style={{ color: "var(--soft)" }}>
                       {fmtTraderTag(t)}
                     </span>
                   </button>
@@ -961,12 +1025,12 @@ export const TopConsensusBar: React.FC<Props> = ({
               )}
             </div>
 
-            <div className="rounded-md border p-2" style={{ borderColor: "var(--rule)", background: "var(--warn-bg)" }}>
-              <div className="mb-1 text-[11px] font-semibold" style={{ color: "var(--warn)" }}>
+            <div className="rounded-md border p-2.5" style={{ borderColor: "var(--rule)", background: "var(--warn-bg)" }}>
+              <div className="mb-1.5 text-[12px] font-semibold" style={{ color: "var(--warn)" }}>
                 {bi(lang, `─ 觀望/空倉（${expandedItem.flat_count} · ${expandedItem.flat_pct}%）`, `─ Flat / Watching (${expandedItem.flat_count} · ${expandedItem.flat_pct}%)`)}
               </div>
               {expandedItem.flat_traders.length === 0 ? (
-                <div className="text-[11px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
+                <div className="text-[11.5px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
               ) : (
                 expandedItem.flat_traders.map((t) => (
                   <button
@@ -976,22 +1040,22 @@ export const TopConsensusBar: React.FC<Props> = ({
                       onHighlightTile(t.channel_id);
                       setSelectedInst(null);
                     }}
-                    className="flex w-full items-center justify-between rounded px-1 py-0.5 text-left text-[11.5px] transition hover:underline"
+                    className="flex w-full items-center justify-between rounded px-1 py-0.5 text-left text-[12px] transition hover:underline"
                     style={{ color: "var(--ink)" }}
                   >
                     <span className="truncate">{t.name}</span>
-                    <span className="pp-mono text-[10.5px]" style={{ color: "var(--soft)" }}>FLAT</span>
+                    <span className="pp-mono text-[11px]" style={{ color: "var(--soft)" }}>FLAT</span>
                   </button>
                 ))
               )}
             </div>
 
-            <div className="rounded-md border p-2" style={{ borderColor: "var(--rule)", background: "var(--conflict-bg)" }}>
-              <div className="mb-1 text-[11px] font-semibold" style={{ color: "var(--conflict)" }}>
+            <div className="rounded-md border p-2.5" style={{ borderColor: "var(--rule)", background: "var(--conflict-bg)" }}>
+              <div className="mb-1.5 text-[12px] font-semibold" style={{ color: "var(--conflict)" }}>
                 {bi(lang, `！ 衝突/無法判定（${expandedItem.uncertain_count}）`, `! Conflict / Uncertain (${expandedItem.uncertain_count})`)}
               </div>
               {expandedItem.uncertain_traders.length === 0 ? (
-                <div className="text-[11px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
+                <div className="text-[11.5px]" style={{ color: "var(--muted)" }}>{bi(lang, "無", "None")}</div>
               ) : (
                 expandedItem.uncertain_traders.map((t) => (
                   <button
@@ -1001,11 +1065,11 @@ export const TopConsensusBar: React.FC<Props> = ({
                       onHighlightTile(t.channel_id);
                       setSelectedInst(null);
                     }}
-                    className="block w-full rounded px-1 py-0.5 text-left text-[11px]"
+                    className="block w-full rounded px-1 py-0.5 text-left text-[12px]"
                     style={{ color: "var(--ink)" }}
                   >
                     <div className="font-semibold">{t.name}</div>
-                    <div className="truncate text-[10px]" style={{ color: "var(--conflict)" }}>{t.reason}</div>
+                    <div className="truncate text-[11px]" style={{ color: "var(--conflict)" }}>{t.reason}</div>
                   </button>
                 ))
               )}
