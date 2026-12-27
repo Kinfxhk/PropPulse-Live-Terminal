@@ -449,6 +449,7 @@ export default function App() {
   // Global keyboard shortcuts (Esc, M=Mute All, O=Overlay, L=Lock Layout, S=Sync All)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === "Escape") {
         if (scorecardOpen) setScorecardOpen(false);
         else if (settingsOpen) setSettingsOpen(false);

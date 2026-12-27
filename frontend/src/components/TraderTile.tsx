@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   Headphones,
+  MoreHorizontal,
   Pin,
   Radio,
   RefreshCw,
@@ -140,6 +141,8 @@ const TraderTileInner: React.FC<Props> = ({
   const videoBoxRef = useRef<HTMLDivElement | null>(null);
   const [showDetails, setShowDetails] = useState(false);
   const [showFaceScope, setShowFaceScope] = useState(false);
+  const [tileMenuOpen, setTileMenuOpen] = useState(false);
+  const tileMenuRef = useRef<HTMLDivElement | null>(null);
   const [slowMoActive, setSlowMoActive] = useState(false);
   const [playbackMetrics, setPlaybackMetrics] = useState<PlaybackMetrics | undefined>(undefined);
   const [overrideBusy, setOverrideBusy] = useState(false);
@@ -172,19 +175,44 @@ const TraderTileInner: React.FC<Props> = ({
   const st = LIGHT_META[tile.status_light] || LIGHT_META.grey;
   const stLabel = bi(lang, st.zh, st.en);
 
-  // Cancel ROI calibration cleanly on Escape
+  // Cancel ROI calibration cleanly on Escape (capture phase so parent dock stays open)
   useEffect(() => {
     if (!calibratingMode) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         setCalibratingMode(null);
         setDragRect(null);
         dragStartRef.current = null;
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [calibratingMode]);
+
+  // Close per-tile actions menu on Escape or outside click
+  useEffect(() => {
+    if (!tileMenuOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setTileMenuOpen(false);
+      }
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (tileMenuRef.current && !tileMenuRef.current.contains(e.target as Node)) {
+        setTileMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [tileMenuOpen]);
 
   // Connect HTML5 <video> via binary WebSocket -> MSE (with ManagedMediaSource, backoff reconnect & clean teardown)
   useEffect(() => {
@@ -1019,12 +1047,12 @@ const TraderTileInner: React.FC<Props> = ({
         contain: "layout paint style",
       }}
     >
-      {/* Ultra-Tight 28px Tile Header (container-query responsive so channel name is NEVER crushed to 0px!) */}
+      {/* Clean 32px Tile Header (strong host hierarchy, legible >=11px controls, overflow for secondary tools) */}
       <div
-        className="flex h-7 items-center justify-between gap-1 overflow-hidden border-b px-1.5 @[420px]:px-2"
+        className="flex h-8 items-center justify-between gap-1 border-b px-2 @[420px]:gap-1.5 @[420px]:px-2.5"
         style={{ background: "var(--bar)", borderColor: "var(--rule)" }}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden @[420px]:gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{ background: st.dotColor }}
@@ -1033,7 +1061,7 @@ const TraderTileInner: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => onFocusTile(tile.channel_id)}
-            className="min-w-[56px] flex-1 truncate text-left text-[11.5px] font-semibold hover:underline"
+            className="min-w-[72px] flex-1 truncate text-left text-[12.5px] font-semibold tracking-tight hover:underline @[360px]:text-[13px]"
             style={{ color: "var(--ink)" }}
             title={`${tile.channel_name} · ${fmtSubs(tile.subscribers)} · ${tServerText(lang, tile.live_title) || ""}`}
           >
@@ -1041,16 +1069,16 @@ const TraderTileInner: React.FC<Props> = ({
           </button>
           {!isCompact && (
             <span
-              className="pp-mono hidden shrink-0 rounded px-1 py-px text-[10px] @[460px]:inline"
-              style={{ background: "var(--paper)", color: "var(--soft)", border: "1px solid var(--rule)" }}
+              className="pp-mono hidden shrink-0 text-[11px] @[520px]:inline"
+              style={{ color: "var(--muted)" }}
             >
               {fmtSubs(tile.subscribers)}
             </span>
           )}
           {sourceTag && (sourceKindTag === "sim" || !isCompact) && (
             <span
-              className={`shrink-0 rounded px-1 py-px text-[9.5px] font-semibold ${
-                sourceKindTag === "sim" ? "inline" : "hidden @[500px]:inline"
+              className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium leading-none ${
+                sourceKindTag === "sim" ? "inline" : "hidden @[560px]:inline"
               }`}
               style={{
                 background:
@@ -1073,7 +1101,7 @@ const TraderTileInner: React.FC<Props> = ({
           )}
           {!isCompact && tile.active_platform && (
             <span
-              className="hidden shrink-0 text-[9.5px] font-medium uppercase @[540px]:inline"
+              className="hidden shrink-0 text-[11px] font-medium uppercase @[560px]:inline"
               style={{ color: "var(--muted)" }}
             >
               {tile.active_platform === "youtube" ? "YT" : tile.active_platform === "x" ? "X" : tile.active_platform}
@@ -1081,7 +1109,7 @@ const TraderTileInner: React.FC<Props> = ({
           )}
           {!isCompact && isLive && (
             <span
-              className="hidden shrink-0 rounded px-1 py-px text-[9.5px] font-semibold @[580px]:inline"
+              className="hidden shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium leading-none @[600px]:inline"
               style={{
                 background:
                   tile.cam_kind === "avatar_2d_vtuber" || tile.cam_kind === "static_logo"
@@ -1117,7 +1145,7 @@ const TraderTileInner: React.FC<Props> = ({
           )}
           {!isCompact && ((tile.i_told_you_verified || 0) > 0 || (tile.i_told_you_unverified || 0) > 0) && (
             <span
-              className="pp-mono hidden shrink-0 rounded px-1 py-px text-[9.5px] font-semibold @[620px]:inline"
+              className="pp-mono hidden shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold leading-none @[660px]:inline"
               style={{
                 background: (tile.i_told_you_verified || 0) >= (tile.i_told_you_unverified || 0) ? "var(--up-bg)" : "var(--conflict-bg)",
                 color: (tile.i_told_you_verified || 0) >= (tile.i_told_you_unverified || 0) ? "var(--up)" : "var(--conflict)",
@@ -1134,7 +1162,7 @@ const TraderTileInner: React.FC<Props> = ({
           )}
           {tile.in_trade_while_red && tile.status_light === "green" && (
             <span
-              className="hidden shrink-0 rounded px-1 py-px text-[9.5px] font-semibold @[420px]:inline"
+              className="hidden shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold leading-none @[440px]:inline"
               style={{ background: "var(--down-bg)", color: "var(--down)" }}
               title={bi(lang, "當日累計虧損但目前仍在持倉", "Red on the day while currently in an active trade")}
             >
@@ -1143,7 +1171,7 @@ const TraderTileInner: React.FC<Props> = ({
           )}
           {isLive && tile.worker.degraded_level > 0 && (
             <span
-              className="pp-mono hidden shrink-0 rounded px-1 py-px text-[9px] font-semibold @[380px]:inline"
+              className="pp-mono hidden shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold leading-none @[600px]:inline"
               style={{ background: "var(--warn-bg)", color: "var(--warn)" }}
               title={bi(lang, `保護降載等級 L${tile.worker.degraded_level}`, `Protection degraded level L${tile.worker.degraded_level}`)}
             >
@@ -1152,13 +1180,13 @@ const TraderTileInner: React.FC<Props> = ({
           )}
         </div>
 
-        {/* Per-Tile Controls */}
+        {/* Per-Tile Primary Controls + Compact Overflow Menu */}
         <div className="flex shrink-0 items-center gap-0.5">
           {isLive && (
             <button
               type="button"
               onClick={handleInstantSync}
-              className={`pp-mono flex h-[20px] items-center gap-0.5 rounded px-1 text-[10px] font-semibold ${
+              className={`pp-mono flex h-[22px] items-center gap-1 rounded px-1.5 text-[11px] font-semibold ${
                 isLagging ? "pp-lag-alert-btn" : ""
               }`}
               style={
@@ -1184,8 +1212,8 @@ const TraderTileInner: React.FC<Props> = ({
                     )
               }
             >
-              <Zap className="h-2.5 w-2.5 shrink-0" />
-              <span className="hidden @[315px]:inline">
+              <Zap className="h-3 w-3 shrink-0" />
+              <span className="hidden @[340px]:inline">
                 {totalLag !== null
                   ? `${totalLag.toFixed(1)}s${isSimDrift ? bi(lang, " 模", " sim") : ""}`
                   : `${bi(lang, "緩", "Buf ")}${clientLag.toFixed(1)}s`}
@@ -1211,7 +1239,7 @@ const TraderTileInner: React.FC<Props> = ({
             type="button"
             onClick={() => onSolo(tile.channel_id)}
             aria-pressed={isSolo}
-            className="pp-icon-btn"
+            className="pp-icon-btn hidden @[320px]:inline-flex"
             title={
               isSolo
                 ? bi(lang, "取消獨聽（全部靜音）", "Exit solo (mute all)")
@@ -1232,7 +1260,7 @@ const TraderTileInner: React.FC<Props> = ({
                     .catch((err) => onNotifyError?.(err?.message || bi(lang, "切換語音失敗", "Toggle ASR failed")));
                 }}
                 aria-pressed={tile.asr_active ?? true}
-                className="rounded border px-1 py-0.5 text-[9.5px] font-semibold leading-none transition-colors"
+                className="flex h-[22px] items-center rounded border px-1 text-[11px] font-semibold leading-none transition-colors @[320px]:px-1.5"
                 style={{
                   borderColor: (tile.asr_active ?? true) ? "var(--up)" : "var(--line)",
                   color: (tile.asr_active ?? true) ? "var(--up)" : "var(--muted)",
@@ -1257,11 +1285,11 @@ const TraderTileInner: React.FC<Props> = ({
                     .catch((err) => onNotifyError?.(err?.message || bi(lang, "切換 OCR 失敗", "Toggle OCR failed")));
                 }}
                 aria-pressed={tile.ocr_active ?? true}
-                className="rounded border px-1 py-0.5 text-[9.5px] font-semibold leading-none transition-colors"
+                className="flex h-[22px] items-center rounded border px-1 text-[11px] font-semibold leading-none transition-colors @[320px]:px-1.5"
                 style={{
                   borderColor: (tile.ocr_active ?? true) ? "var(--accent)" : "var(--line)",
                   color: (tile.ocr_active ?? true) ? "var(--accent)" : "var(--muted)",
-                  background: (tile.ocr_active ?? true) ? "var(--accent-bg)" : "transparent",
+                  background: (tile.ocr_active ?? true) ? "var(--selected)" : "transparent",
                   opacity: (tile.ocr_active ?? true) ? 1 : 0.55,
                   textDecoration: (tile.ocr_active ?? true) ? "none" : "line-through",
                 }}
@@ -1280,7 +1308,7 @@ const TraderTileInner: React.FC<Props> = ({
             type="button"
             onClick={() => api.toggleTileOverlay(tile.channel_id, !tile.overlay_enabled).catch((e) => onNotifyError?.(e.message))}
             aria-pressed={showOverlay}
-            className="pp-icon-btn"
+            className="pp-icon-btn hidden @[380px]:inline-flex"
             title={bi(lang, "一鍵開/關此格 AI 追蹤評估疊加畫面", "Toggle AI tracking HUD overlay for this tile")}
           >
             {showOverlay ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
@@ -1291,7 +1319,7 @@ const TraderTileInner: React.FC<Props> = ({
               type="button"
               onClick={() => setShowFaceScope((v) => !v)}
               aria-pressed={showFaceScope}
-              className="pp-icon-btn hidden @[300px]:inline-flex"
+              className="pp-icon-btn hidden @[460px]:inline-flex"
               title={bi(lang, "開/關 3× 主播人臉放大鏡＋音高/改口聲學面板", "Toggle 3× Face-Cam Magnifier & Voice Pitch/Disfluency Scope")}
             >
               <ScanFace className="h-3.5 w-3.5" />
@@ -1303,7 +1331,7 @@ const TraderTileInner: React.FC<Props> = ({
               type="button"
               onClick={slowMoActive ? exitSlowMoReplay : triggerSlowMoReplay}
               aria-pressed={slowMoActive}
-              className="pp-icon-btn hidden @[365px]:inline-flex"
+              className="pp-icon-btn hidden @[500px]:inline-flex"
               title={
                 slowMoActive
                   ? bi(lang, "結束慢鏡並返回即時直播", "Exit 0.5× replay and return to live edge")
@@ -1314,44 +1342,121 @@ const TraderTileInner: React.FC<Props> = ({
             </button>
           )}
 
-          {!isCompact && isLive && (
+          {/* Compact Tile Actions Overflow Menu (keeps tile header uncluttered while exposing ROI / Pin / Restart on all tile sizes) */}
+          <div ref={tileMenuRef} className="relative">
             <button
               type="button"
-              onClick={() => setCalibratingMode((m) => (m === null ? "webcam" : m === "webcam" ? "dom" : null))}
-              aria-pressed={calibratingMode !== null}
-              className="pp-icon-btn hidden @[430px]:inline-flex"
-              title={bi(lang, "手動拖曳校準鏡頭/DOM區域（Esc 取消）", "Drag to calibrate Webcam / DOM ROI (Esc to cancel)")}
+              onClick={() => setTileMenuOpen((v) => !v)}
+              aria-pressed={tileMenuOpen}
+              aria-expanded={tileMenuOpen}
+              aria-label={bi(lang, "更多直播格操作", "More tile actions")}
+              className="pp-icon-btn"
+              title={bi(lang, "更多操作（放大鏡、慢鏡、ROI 校準、釘選、重啟）", "More actions (Face Scope, Slow-Mo, ROI, Pin, Restart)")}
             >
-              <Crosshair className="h-3.5 w-3.5" />
+              <MoreHorizontal className="h-3.5 w-3.5" />
             </button>
-          )}
 
-          {!isCompact && (
-            <button
-              type="button"
-              onClick={() => api.pinSlot(tile.channel_id, !tile.pinned).catch((e) => onNotifyError?.(e.message))}
-              aria-pressed={tile.pinned}
-              className="pp-icon-btn hidden @[465px]:inline-flex"
-              title={bi(lang, "釘選置頂大框", "Pin tile to top hero slot")}
-            >
-              <Pin className="h-3.5 w-3.5" />
-            </button>
-          )}
-
-          {!isCompact && isLive && (
-            <button
-              type="button"
-              onClick={() => api.restartSlot(tile.channel_id).catch((e) => onNotifyError?.(e.message))}
-              className="pp-icon-btn hidden @[500px]:inline-flex"
-              title={bi(
-                lang,
-                `獨立重啟此格 Worker (PID ${tile.worker.pid || "-"} · ${tile.worker.rss_mb}MB)`,
-                `Restart isolated worker (PID ${tile.worker.pid || "-"} · ${tile.worker.rss_mb}MB)`
-              )}
-            >
-              <RefreshCw className="h-3 w-3" />
-            </button>
-          )}
+            {tileMenuOpen && (
+              <div
+                className="absolute right-0 top-7 z-40 flex w-48 flex-col gap-1 rounded-md border p-1.5 text-[12px]"
+                style={{ background: "var(--paper)", borderColor: "var(--line)", boxShadow: "var(--float)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSolo(tile.channel_id);
+                    setTileMenuOpen(false);
+                  }}
+                  aria-pressed={isSolo}
+                  className="pp-btn w-full justify-start @[320px]:hidden"
+                >
+                  <Headphones className="h-3.5 w-3.5" />
+                  {isSolo ? bi(lang, "取消獨聽", "Exit Solo") : bi(lang, "獨聽此台", "Solo Audio")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    api.toggleTileOverlay(tile.channel_id, !tile.overlay_enabled).catch((e) => onNotifyError?.(e.message));
+                    setTileMenuOpen(false);
+                  }}
+                  aria-pressed={showOverlay}
+                  className="pp-btn w-full justify-start"
+                >
+                  {showOverlay ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                  {bi(lang, `追蹤疊加：${showOverlay ? "開" : "關"}`, `Tracking HUD: ${showOverlay ? "ON" : "OFF"}`)}
+                </button>
+                {isLive && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowFaceScope((v) => !v);
+                      setTileMenuOpen(false);
+                    }}
+                    aria-pressed={showFaceScope}
+                    className="pp-btn w-full justify-start"
+                  >
+                    <ScanFace className="h-3.5 w-3.5" />
+                    {bi(lang, "3× 人臉放大鏡", "3× Face Scope")}
+                  </button>
+                )}
+                {isLive && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (slowMoActive) exitSlowMoReplay();
+                      else triggerSlowMoReplay();
+                      setTileMenuOpen(false);
+                    }}
+                    aria-pressed={slowMoActive}
+                    className="pp-btn w-full justify-start"
+                  >
+                    {slowMoActive ? <Radio className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                    {slowMoActive ? bi(lang, "返回即時直播", "Back to Live") : bi(lang, "0.5× 慢鏡重播 6s", "0.5× Replay 6s")}
+                  </button>
+                )}
+                {isLive && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCalibratingMode((m) => (m === null ? "webcam" : m === "webcam" ? "dom" : null));
+                      setTileMenuOpen(false);
+                    }}
+                    aria-pressed={calibratingMode !== null}
+                    className="pp-btn w-full justify-start"
+                  >
+                    <Crosshair className="h-3.5 w-3.5" />
+                    {bi(lang, "校準鏡頭 / DOM", "Calibrate ROI")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    api.pinSlot(tile.channel_id, !tile.pinned).catch((e) => onNotifyError?.(e.message));
+                    setTileMenuOpen(false);
+                  }}
+                  aria-pressed={tile.pinned}
+                  className="pp-btn w-full justify-start"
+                >
+                  <Pin className="h-3.5 w-3.5" />
+                  {tile.pinned ? bi(lang, "取消置頂大框", "Unpin Hero") : bi(lang, "釘選置頂大框", "Pin to Hero")}
+                </button>
+                {isLive && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      api.restartSlot(tile.channel_id).catch((e) => onNotifyError?.(e.message));
+                      setTileMenuOpen(false);
+                    }}
+                    className="pp-btn w-full justify-start"
+                    title={`PID ${tile.worker.pid || "-"} · ${tile.worker.rss_mb}MB`}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    {bi(lang, "獨立重啟 Worker", "Restart Worker")}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1381,7 +1486,7 @@ const TraderTileInner: React.FC<Props> = ({
                 <div className="mb-1.5 h-4 w-4 animate-spin rounded-full border-2 border-neutral-400 border-t-transparent" />
                 <span>{bi(lang, "連接獨立隔離串流中...", "Connecting isolated stream...")}</span>
                 {tile.worker.error && (
-                  <span className="mt-1 max-w-[90%] truncate text-[10px] text-red-400">
+                  <span className="mt-1 max-w-[90%] truncate text-[11px] text-red-400">
                     {tServerText(lang, tile.worker.error)}
                   </span>
                 )}
@@ -1389,14 +1494,15 @@ const TraderTileInner: React.FC<Props> = ({
             )}
             <TrackingOverlay2D tile={tile} lang={lang} enabled={showOverlay} videoRef={videoRef} />
 
-            {/* Clean Broadcast Timecode + True Playback FPS Pill (compact on narrow tiles so chart header stays clear) */}
-            <div className="pp-mono pointer-events-none absolute left-1.5 top-1.5 z-20 flex items-center gap-1 rounded bg-black/75 px-1 py-0.5 text-[9px] font-medium text-neutral-100 ring-1 ring-white/15 @[460px]:gap-1.5 @[460px]:px-1.5 @[460px]:text-[10px]">
-              <span className="hidden @[460px]:inline">{streamDateTimeText}</span>
-              <span className="@[460px]:hidden">{streamShortTimeText}</span>
+            {/* Clean Broadcast Timecode + True Playback FPS Pill (avoids overlapping red lag strip on narrow tiles) */}
+            <div className="pp-mono pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1.5 rounded bg-black/75 px-2 py-0.5 text-[11px] font-medium text-neutral-100 ring-1 ring-white/15">
+              <span className="hidden @[500px]:inline">{streamDateTimeText}</span>
+              <span className="@[500px]:hidden">{streamShortTimeText}</span>
               {slowMoActive ? (
                 <span style={{ color: "#67e8f9" }}>0.5×</span>
               ) : totalLag !== null ? (
                 <span
+                  className={isLagging ? "hidden @[380px]:inline" : undefined}
                   style={{
                     color:
                       tile.latency.state === "lagging"
@@ -1406,15 +1512,16 @@ const TraderTileInner: React.FC<Props> = ({
                         : "#56d79b",
                   }}
                 >
-                  -{totalLag.toFixed(1)}s{isSimDrift ? bi(lang, "(模擬)", "(sim)") : ""}
+                  -{totalLag.toFixed(1)}s{isSimDrift ? bi(lang, "(模)", "(sim)") : ""}
                 </span>
               ) : (
-                <span className="text-neutral-400">
+                <span className={isLagging ? "hidden text-neutral-300 @[380px]:inline" : "text-neutral-300"}>
                   {bi(lang, `緩${clientLag.toFixed(1)}s`, `Buf ${clientLag.toFixed(1)}s`)}
                 </span>
               )}
               {!slowMoActive && playbackMetrics && playbackMetrics.renderedFps > 0 && (
                 <span
+                  className={isLagging ? "hidden @[420px]:inline" : undefined}
                   style={{
                     color:
                       playbackMetrics.droppedPct >= 6 || playbackMetrics.renderedFps < 22
@@ -1432,12 +1539,12 @@ const TraderTileInner: React.FC<Props> = ({
 
             {/* Active 0.5x Slow-Mo Instant Replay Banner */}
             {slowMoActive && (
-              <div className="pp-mono absolute bottom-2 left-2 z-20 flex items-center gap-1.5 rounded bg-cyan-950/95 px-2 py-0.5 text-[10px] font-semibold text-cyan-100 ring-1 ring-cyan-400/60">
+              <div className="pp-mono absolute bottom-2 left-2 z-20 flex items-center gap-1.5 rounded bg-cyan-950/95 px-2.5 py-1 text-[11px] font-semibold text-cyan-100 ring-1 ring-cyan-400/60">
                 <span>0.5× {bi(lang, "慢鏡回放中", "SLOW-MO REPLAY")} · -{clientLag.toFixed(1)}s</span>
                 <button
                   type="button"
                   onClick={exitSlowMoReplay}
-                  className="rounded bg-cyan-300 px-1.5 py-px text-[9.5px] font-bold text-cyan-950 hover:bg-white"
+                  className="rounded bg-cyan-300 px-2 py-0.5 text-[11px] font-bold text-cyan-950 hover:bg-white"
                 >
                   {bi(lang, "返回直播", "Back to Live")}
                 </button>
@@ -1446,13 +1553,13 @@ const TraderTileInner: React.FC<Props> = ({
 
             {/* Frozen Frame / Stalled Video Watchdog Pill */}
             {streamStalled && !tile.worker.circuit_open && (
-              <div className="absolute bottom-2 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded bg-amber-900/95 px-2.5 py-1 text-[10.5px] font-semibold text-amber-100 ring-1 ring-amber-400/50">
-                <AlertTriangle className="h-3 w-3 shrink-0" />
+              <div className="absolute bottom-2 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded bg-amber-900/95 px-2.5 py-1 text-[11.5px] font-semibold text-amber-100 ring-1 ring-amber-400/50">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 <span>{bi(lang, "影格停滯 >5s", "Frame stalled >5s")}</span>
                 <button
                   type="button"
                   onClick={() => setReconnectEpoch((e) => e + 1)}
-                  className="rounded bg-white px-1.5 py-px text-[10px] font-semibold text-amber-950"
+                  className="rounded bg-white px-2 py-0.5 text-[11px] font-semibold text-amber-950"
                 >
                   {bi(lang, "重連播放器", "Reconnect")}
                 </button>
@@ -1471,7 +1578,7 @@ const TraderTileInner: React.FC<Props> = ({
                   }
                   setAutoplayBlocked(false);
                 }}
-                className="absolute bottom-2 right-2 z-20 rounded bg-black/80 px-2 py-0.5 text-[10px] font-semibold text-white ring-1 ring-white/25"
+                className="absolute bottom-2 right-2 z-20 rounded bg-black/80 px-2.5 py-1 text-[11px] font-semibold text-white ring-1 ring-white/25"
               >
                 {bi(lang, "瀏覽器限制自動出聲 · 點此解除靜音", "Browser blocked autoplay audio · Click to unmute")}
               </button>
@@ -1479,20 +1586,20 @@ const TraderTileInner: React.FC<Props> = ({
 
             {/* Ad Break Pause Pill (Twitch/HLS stitched commercial detected) */}
             {tile.ad_break && (
-              <div className="pointer-events-none absolute left-1/2 top-1.5 z-20 -translate-x-1/2 rounded bg-amber-900/90 px-2 py-0.5 text-[10px] font-semibold text-amber-100 ring-1 ring-amber-400/50">
+              <div className="pointer-events-none absolute left-1/2 top-2 z-20 -translate-x-1/2 rounded bg-amber-900/90 px-2.5 py-0.5 text-[11px] font-semibold text-amber-100 ring-1 ring-amber-400/50">
                 {bi(lang, "廣告插播中 · 暫停 AI 追蹤", "Ad break · AI tracking paused")}
               </div>
             )}
 
             {/* Lagging Alert Strip */}
             {isLagging && (
-              <div className="absolute right-1.5 top-1.5 z-20 flex items-center gap-1.5 rounded bg-red-900/95 px-2 py-0.5 text-[10.5px] font-semibold text-white ring-1 ring-red-400/50">
+              <div className="absolute right-2 top-2 z-20 flex items-center gap-1.5 rounded bg-red-900/95 px-2 py-0.5 text-[11px] font-semibold text-white ring-1 ring-red-400/50">
                 <AlertTriangle className="h-3 w-3 shrink-0" />
                 <span>{bi(lang, "落後", "Lag")} {(totalLag ?? clientLag).toFixed(1)}s</span>
                 <button
                   type="button"
                   onClick={handleInstantSync}
-                  className="ml-0.5 rounded bg-white px-1.5 py-px text-[10px] font-semibold text-red-900 hover:bg-neutral-100"
+                  className="ml-0.5 rounded bg-white px-1.5 py-0.5 text-[11px] font-semibold text-red-900 hover:bg-neutral-100"
                 >
                   {bi(lang, "追上", "Sync")}
                 </button>
@@ -1503,10 +1610,10 @@ const TraderTileInner: React.FC<Props> = ({
             {tile.worker.circuit_open && (
               <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 bg-black/90 p-3 text-center text-white">
                 <AlertTriangle className="h-5 w-5 text-red-400" />
-                <div className="text-xs font-semibold">
+                <div className="text-[13px] font-semibold">
                   {bi(lang, "此台已觸發隔離保護（其餘頻道不受影響）", "Isolated worker faulted (other channels unaffected)")}
                 </div>
-                <div className="text-[10.5px] text-neutral-400">{tServerText(lang, tile.worker.error)}</div>
+                <div className="text-[11.5px] text-neutral-300">{tServerText(lang, tile.worker.error)}</div>
                 <button
                   type="button"
                   onClick={() => api.restartSlot(tile.channel_id).catch((e) => onNotifyError?.(e.message))}
@@ -1519,7 +1626,7 @@ const TraderTileInner: React.FC<Props> = ({
 
             {/* ROI Calibration Guide */}
             {calibratingMode && (
-              <div className="absolute inset-x-2 top-2 z-30 flex items-center justify-between gap-2 rounded bg-amber-700/95 px-2 py-1 text-[11px] font-semibold text-white">
+              <div className="absolute inset-x-2 top-2 z-30 flex items-center justify-between gap-2 rounded bg-amber-700/95 px-2.5 py-1 text-[11.5px] font-semibold text-white">
                 <span>
                   {bi(
                     lang,
@@ -1530,7 +1637,7 @@ const TraderTileInner: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={() => setCalibratingMode(null)}
-                  className="rounded bg-black/30 px-1.5 py-px text-[10px]"
+                  className="rounded bg-black/30 px-2 py-0.5 text-[11px]"
                 >
                   {bi(lang, "取消", "Cancel")}
                 </button>
@@ -1545,26 +1652,26 @@ const TraderTileInner: React.FC<Props> = ({
           </>
         ) : (
           <div
-            className="flex h-full flex-col items-center justify-center gap-1 p-3 text-center"
+            className="flex h-full flex-col items-center justify-center gap-1.5 p-3 text-center"
             style={{ background: "var(--bg)" }}
           >
             <span
-              className="rounded px-2 py-0.5 text-[11px] font-medium"
+              className="rounded px-2.5 py-0.5 text-[12px] font-medium"
               style={{ background: "var(--bar)", color: "var(--muted)", border: "1px solid var(--rule)" }}
             >
               {bi(lang, "未開直播", "Offline")}
             </span>
             {tile.is_upcoming && tile.upcoming_countdown_s !== null ? (
-              <div className="pp-mono text-[11px] font-semibold" style={{ color: "var(--accent)" }}>
+              <div className="pp-mono text-[12px] font-semibold" style={{ color: "var(--accent)" }}>
                 {bi(lang, `已建房 · 倒數 ${fmtCountdown(tile.upcoming_countdown_s, lang)}`, `Scheduled · Starts in ${fmtCountdown(tile.upcoming_countdown_s, lang)}`)}
               </div>
             ) : tile.schedule_next_local ? (
-              <div className="pp-mono text-[10.5px]" style={{ color: "var(--soft)" }}>
+              <div className="pp-mono text-[11.5px]" style={{ color: "var(--soft)" }}>
                 {bi(lang, "預計", "Est.")} {tile.schedule_next_local} ({tile.schedule_next_et})
               </div>
             ) : null}
             {tile.live_title && (
-              <div className="max-w-[90%] truncate text-[10px]" style={{ color: "var(--muted)" }}>
+              <div className="max-w-[90%] truncate text-[11.5px]" style={{ color: "var(--muted)" }}>
                 {tServerText(lang, tile.live_title)}
               </div>
             )}
@@ -1572,15 +1679,16 @@ const TraderTileInner: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Bottom Tight 2-Line Telemetry Bar */}
+      {/* Structured Telemetry Footer (Clear 3-Tier Hierarchy: Position/P&L -> AI Observation -> Quote) */}
       <div
-        className="flex flex-col gap-1 border-t px-2 py-1.5 text-[11.5px]"
+        className="flex flex-col gap-1.5 border-t px-2.5 py-2 text-[12px]"
         style={{ background: "var(--paper)", borderColor: "var(--rule)" }}
       >
-        <div className="flex items-center justify-between gap-1.5">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+        {/* Tier 1: Primary Instrument, Direction, Size & P&L */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
             <span
-              className="pp-mono shrink-0 rounded px-1.5 py-px text-[11px] font-semibold"
+              className="pp-mono shrink-0 rounded px-1.5 py-0.5 text-[12px] font-bold leading-none"
               style={{
                 background: tile.instrument === "！" ? "var(--conflict-bg)" : "var(--bar)",
                 color: tile.instrument === "！" ? "var(--conflict)" : "var(--ink)",
@@ -1596,21 +1704,25 @@ const TraderTileInner: React.FC<Props> = ({
             >
               {displayInstrument === "！" && lang === "en" ? "!" : displayInstrument}
             </span>
-            <span className="shrink-0 font-semibold" style={{ color: dirColor }}>
+            <span className="shrink-0 text-[12.5px] font-bold" style={{ color: dirColor }}>
               {dirText}
             </span>
-            <span
-              className="pp-mono shrink-0 text-[10.5px]"
-              style={{ color: tile.position_size === "！" ? "var(--conflict)" : "var(--soft)" }}
-            >
-              {!isCompact && (
-                <span className="hidden @[340px]:inline">{bi(lang, "倉位 ", "Size ")}</span>
-              )}
-              {tile.position_size === "！" && lang === "en" ? "!" : tile.position_size}
-            </span>
+            {!(tile.direction === "！" && tile.position_size === "！") && (
+              <span
+                className="pp-mono shrink-0 text-[12px] font-medium"
+                style={{ color: tile.position_size === "！" ? "var(--conflict)" : "var(--ink)" }}
+              >
+                {!isCompact && (
+                  <span className="hidden text-[11px] font-normal @[360px]:inline" style={{ color: "var(--muted)" }}>
+                    {bi(lang, "倉位 ", "Size ")}
+                  </span>
+                )}
+                {tile.position_size === "！" && lang === "en" ? "!" : tile.position_size}
+              </span>
+            )}
             {tile.daily_pnl_text && (
               <span
-                className="pp-mono shrink-0 text-[10.5px] font-semibold"
+                className="pp-mono shrink-0 text-[12.5px] font-bold"
                 style={{ color: pnlColor(tile.daily_pnl_text) }}
                 title={bi(lang, "當日盈虧", "Daily P&L")}
               >
@@ -1619,11 +1731,11 @@ const TraderTileInner: React.FC<Props> = ({
             )}
             {!isCompact && tile.unrealized_pnl_text && tile.unrealized_pnl_text !== tile.daily_pnl_text && (
               <span
-                className="pp-mono hidden shrink-0 text-[10px] @[360px]:inline"
+                className="pp-mono hidden shrink-0 text-[11.5px] @[380px]:inline"
                 style={{ color: pnlColor(tile.unrealized_pnl_text) }}
                 title={bi(lang, "未實現浮動盈虧", "Unrealized open P&L")}
               >
-                {bi(lang, "浮", "Open ")}{tile.unrealized_pnl_text}
+                {bi(lang, "浮 ", "Open ")}{tile.unrealized_pnl_text}
               </span>
             )}
             {tile.positions &&
@@ -1633,7 +1745,7 @@ const TraderTileInner: React.FC<Props> = ({
                 .map(([sym, pos]) => (
                   <span
                     key={sym}
-                    className="pp-mono hidden shrink-0 rounded px-1 py-px text-[9.5px] font-medium @[420px]:inline"
+                    className="pp-mono hidden shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium leading-none @[440px]:inline"
                     style={{
                       background: pos.direction === "LONG" ? "var(--up-bg)" : "var(--down-bg)",
                       color: pos.direction === "LONG" ? "var(--up)" : "var(--down)",
@@ -1648,7 +1760,8 @@ const TraderTileInner: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => setShowDetails((v) => !v)}
-            className="shrink-0 rounded px-1.5 py-px text-[10px] font-semibold"
+            aria-expanded={showDetails}
+            className="shrink-0 rounded px-2 py-0.5 text-[11px] font-semibold leading-snug"
             style={{ background: st.badgeBg, color: st.badgeColor }}
             title={bi(lang, "展開/收合追蹤依據、OCR 與手動更正", "Toggle tracking evidence, OCR & manual override")}
           >
@@ -1656,15 +1769,16 @@ const TraderTileInner: React.FC<Props> = ({
           </button>
         </div>
 
+        {/* Tier 2a: Key Chart Levels (Entry / SL / TP / Timeframe) */}
         {isLive && (tile.entry_price != null || tile.stop_loss != null || tile.take_profit != null || tile.chart_timeframe || tile.chart_visual_bias) && (
-          <div className="pp-mono flex flex-wrap items-center gap-1.5 text-[10px]" style={{ color: "var(--soft)" }}>
+          <div className="pp-mono flex flex-wrap items-center gap-2 text-[11.5px]" style={{ color: "var(--soft)" }}>
             {tile.chart_timeframe && (
-              <span className="rounded px-1 py-px" style={{ background: "var(--bar)", border: "1px solid var(--rule)" }}>
+              <span className="rounded px-1.5 py-0.5 text-[11px] leading-none" style={{ background: "var(--bar)", border: "1px solid var(--rule)" }}>
                 {tile.chart_timeframe}
               </span>
             )}
             {tile.entry_price != null && (
-              <span style={{ color: "var(--ink)" }} title={bi(lang, "圖表進場價 Entry Price", "Chart Entry Price")}>
+              <span className="font-semibold" style={{ color: "var(--ink)" }} title={bi(lang, "圖表進場價 Entry Price", "Chart Entry Price")}>
                 @{tile.entry_price}
               </span>
             )}
@@ -1685,7 +1799,7 @@ const TraderTileInner: React.FC<Props> = ({
             )}
             {tile.chart_visual_bias && tile.status === "WATCHING" && (
               <span
-                className="rounded px-1 py-px"
+                className="rounded px-1.5 py-0.5 text-[11px] leading-none"
                 style={{
                   background: tile.chart_visual_bias === "LONG" ? "var(--up-bg)" : "var(--down-bg)",
                   color: tile.chart_visual_bias === "LONG" ? "var(--up)" : "var(--down)",
@@ -1698,8 +1812,9 @@ const TraderTileInner: React.FC<Props> = ({
           </div>
         )}
 
+        {/* Tier 2b: Congruence & Action Observation */}
         {isLive && (
-          <div className="flex items-center justify-between gap-1.5 text-[10.5px]">
+          <div className="flex items-center justify-between gap-2 text-[11.5px] leading-snug">
             <span
               className="truncate font-medium"
               style={{ color: congColor }}
@@ -1717,7 +1832,7 @@ const TraderTileInner: React.FC<Props> = ({
                     ? "var(--warn)"
                     : tile.action.state === "！"
                     ? "var(--conflict)"
-                    : "var(--soft)",
+                    : "var(--muted)",
               }}
               title={tile.action.signals.map((s) => tServerText(lang, s)).join(" · ")}
             >
@@ -1726,8 +1841,9 @@ const TraderTileInner: React.FC<Props> = ({
           </div>
         )}
 
+        {/* Tier 2c: Multi-Host Bar */}
         {isLive && tile.sub_hosts && tile.sub_hosts.length >= 2 && (
-          <div className="flex flex-wrap items-center gap-1 border-t pt-1 text-[10px]" style={{ borderColor: "var(--rule)" }}>
+          <div className="flex flex-wrap items-center gap-1.5 border-t pt-1.5 text-[11px]" style={{ borderColor: "var(--rule)" }}>
             <span className="font-semibold" style={{ color: "var(--muted)" }}>
               {bi(lang, "同屏主持", "Hosts")} ({tile.sub_hosts.length})
             </span>
@@ -1745,7 +1861,7 @@ const TraderTileInner: React.FC<Props> = ({
               return (
                 <span
                   key={sh.slot_id}
-                  className="pp-mono inline-flex items-center gap-1 rounded px-1.5 py-px"
+                  className="pp-mono inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
                   style={{
                     background: inPos
                       ? sh.direction === "LONG"
@@ -1781,7 +1897,7 @@ const TraderTileInner: React.FC<Props> = ({
                   </span>
                   {sh.speaking && sh.speaker_source === "av_lipsync" && (sh.lip_sync_score ?? 0) >= 0.2 && (
                     <span
-                      className="rounded px-1 text-[9px] font-semibold"
+                      className="rounded px-1 text-[11px] font-semibold"
                       style={{ background: "var(--up-bg)", color: "var(--up)" }}
                       title={bi(lang, "影音唇同步驗證發言中", "Audio-Visual Lip-Sync Verified Speaker")}
                     >
@@ -1790,7 +1906,7 @@ const TraderTileInner: React.FC<Props> = ({
                   )}
                   {sh.speaking && sh.speaker_source === "voiceprint" && (
                     <span
-                      className="rounded px-1 text-[9px] font-semibold"
+                      className="rounded px-1 text-[11px] font-semibold"
                       style={{ background: "var(--selected)", color: "var(--accent)" }}
                       title={bi(lang, "聲紋識別發言中", "Voiceprint Matched Speaker")}
                     >
@@ -1812,9 +1928,10 @@ const TraderTileInner: React.FC<Props> = ({
           </div>
         )}
 
+        {/* Tier 3: Latest Host Utterance */}
         {isLive && tile.last_utterance && (
           <div
-            className="truncate border-t pt-1 text-[10.5px]"
+            className="truncate border-t pt-1.5 text-[12px] leading-snug"
             style={{ borderColor: "var(--rule)", color: "var(--soft)" }}
             title={lang === "en" ? tile.last_utterance.replace(/^\[旁白\/來賓\]/, "[Guest/VO]") : tile.last_utterance}
           >
@@ -1836,12 +1953,12 @@ const TraderTileInner: React.FC<Props> = ({
 
         {showDetails && (
           <div
-            className="mt-0.5 space-y-1.5 rounded border p-1.5 text-[10.5px]"
+            className="mt-1 space-y-2 rounded-md border p-2.5 text-[12px] leading-relaxed"
             style={{ background: "var(--bg)", borderColor: "var(--line)", color: "var(--soft)" }}
           >
             {tile.conflicts.length > 0 && (
               <div
-                className="rounded p-1.5"
+                className="rounded p-2"
                 style={{ background: "var(--conflict-bg)", color: "var(--conflict)" }}
               >
                 <div className="font-semibold">
@@ -1855,19 +1972,23 @@ const TraderTileInner: React.FC<Props> = ({
               </div>
             )}
             <div>
-              {bi(lang, "臉部/聲學觀察：", "Face / Voice Signals: ")}
+              <span className="font-semibold" style={{ color: "var(--ink)" }}>
+                {bi(lang, "臉部/聲學觀察：", "Face / Voice Signals: ")}
+              </span>
               {tile.congruence.evidence_chips.map((c) => tServerText(lang, c)).join(" · ") || "—"}
             </div>
             <div>
-              {bi(lang, "動作依據：", "Action Evidence: ")}
+              <span className="font-semibold" style={{ color: "var(--ink)" }}>
+                {bi(lang, "動作依據：", "Action Evidence: ")}
+              </span>
               {tile.action.signals.map((s) => tServerText(lang, s)).join(" · ") || "—"}
             </div>
             {((tile.overlay.facs_aus && tile.overlay.facs_aus.length > 0) ||
               (tile.overlay.motion_metrics && Object.keys(tile.overlay.motion_metrics).length > 0)) && (
-              <div className="pp-mono flex flex-wrap items-center gap-1.5 text-[10px]">
+              <div className="pp-mono flex flex-wrap items-center gap-2 text-[11.5px]">
                 {tile.overlay.facs_aus && tile.overlay.facs_aus.length > 0 && (
                   <span
-                    className="rounded px-1 py-px"
+                    className="rounded px-1.5 py-0.5"
                     style={{ background: "var(--bar)", color: "var(--warn)", border: "1px solid var(--rule)" }}
                     title={bi(lang, "標準 FACS 臉部動作單元", "Standardized FACS Action Units")}
                   >
@@ -1904,13 +2025,13 @@ const TraderTileInner: React.FC<Props> = ({
               </div>
             )}
             {tile.overlay.ocr_snippet && (
-              <div className="pp-mono truncate text-[10px]" title={tile.overlay.ocr_snippet}>
+              <div className="pp-mono truncate text-[11.5px]" title={tile.overlay.ocr_snippet}>
                 {bi(lang, "OCR 原文：", "OCR Snippet: ")}{tile.overlay.ocr_snippet}
               </div>
             )}
             {tile.vlm_last_summary && (
               <div
-                className="rounded border px-1.5 py-1 text-[10px]"
+                className="rounded border px-2 py-1.5 text-[11.5px]"
                 style={{ background: "var(--paper)", borderColor: "var(--rule)", color: "var(--ink)" }}
               >
                 <span className="font-semibold" style={{ color: "var(--accent)" }}>
@@ -1922,8 +2043,8 @@ const TraderTileInner: React.FC<Props> = ({
 
             {/* 1-Click Live Manual Override + Cam Kind Override */}
             {isLive && (
-              <div className="flex flex-wrap items-center gap-1 border-t pt-1.5" style={{ borderColor: "var(--rule)" }}>
-                <span className="text-[10px] font-semibold" style={{ color: "var(--muted)" }}>
+              <div className="flex flex-wrap items-center gap-1.5 border-t pt-2" style={{ borderColor: "var(--rule)" }}>
+                <span className="text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
                   {bi(lang, "鏡頭模式：", "Cam Mode:")}
                 </span>
                 {(
@@ -1942,7 +2063,7 @@ const TraderTileInner: React.FC<Props> = ({
                       type="button"
                       aria-pressed={active}
                       onClick={() => api.setSlotCamKind(tile.channel_id, k).catch((e) => onNotifyError?.(e.message))}
-                      className="pp-btn h-[19px] px-1.5 text-[10px]"
+                      className="pp-btn h-[24px] px-2 text-[11px]"
                     >
                       {lbl}
                     </button>
@@ -1952,15 +2073,15 @@ const TraderTileInner: React.FC<Props> = ({
             )}
 
             {isLive && (
-              <div className="flex flex-wrap items-center gap-1 border-t pt-1.5" style={{ borderColor: "var(--rule)" }}>
-                <span className="text-[10px] font-semibold" style={{ color: "var(--muted)" }}>
+              <div className="flex flex-wrap items-center gap-1.5 border-t pt-2" style={{ borderColor: "var(--rule)" }}>
+                <span className="text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
                   {bi(lang, "手動更正：", "Override:")}
                 </span>
                 <button
                   type="button"
                   disabled={overrideBusy}
                   onClick={() => handleManualOverride("LONG")}
-                  className="pp-btn h-[19px] px-1.5 text-[10px]"
+                  className="pp-btn h-[24px] px-2 text-[11px]"
                   style={{ color: "var(--up)" }}
                 >
                   {bi(lang, "標做多", "Set LONG")}
@@ -1969,7 +2090,7 @@ const TraderTileInner: React.FC<Props> = ({
                   type="button"
                   disabled={overrideBusy}
                   onClick={() => handleManualOverride("SHORT")}
-                  className="pp-btn h-[19px] px-1.5 text-[10px]"
+                  className="pp-btn h-[24px] px-2 text-[11px]"
                   style={{ color: "var(--down)" }}
                 >
                   {bi(lang, "標做空", "Set SHORT")}
@@ -1978,14 +2099,14 @@ const TraderTileInner: React.FC<Props> = ({
                   type="button"
                   disabled={overrideBusy}
                   onClick={() => handleManualOverride("FLAT")}
-                  className="pp-btn h-[19px] px-1.5 text-[10px]"
+                  className="pp-btn h-[24px] px-2 text-[11px]"
                 >
                   {bi(lang, "標空倉/清！", "Set FLAT / Clear !")}
                 </button>
               </div>
             )}
 
-            <div className="pp-mono flex flex-wrap items-center justify-between gap-2 text-[10px]" style={{ color: "var(--muted)" }}>
+            <div className="pp-mono flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-[11px]" style={{ borderColor: "var(--rule)", color: "var(--muted)" }}>
               <span>
                 PID {tile.worker.pid || "-"} · {tile.worker.rss_mb} MB · {tile.worker.cv_fps} fps
                 {tile.ingest_engine && tile.ingest_engine !== "init"
@@ -1993,7 +2114,7 @@ const TraderTileInner: React.FC<Props> = ({
                   : ""}
                 {tile.platform_detected && tile.platform_detected !== "unknown" ? ` · ${tile.platform_detected}` : ""}
               </span>
-              <span className="flex flex-wrap items-center gap-1">
+              <span className="flex flex-wrap items-center gap-1.5">
                 {isLive && (
                   <button
                     type="button"
@@ -2003,7 +2124,7 @@ const TraderTileInner: React.FC<Props> = ({
                         (settings.ai.cli_tool === "grok" || settings.ai.cli_tool === "llama-cli"))
                     }
                     onClick={handleVlmInspect}
-                    className="pp-btn h-[18px] px-1.5 text-[10px]"
+                    className="pp-btn h-[24px] px-2 text-[11px]"
                     title={
                       settings.ai?.provider === "cli" &&
                       (settings.ai.cli_tool === "grok" || settings.ai.cli_tool === "llama-cli")
@@ -2011,7 +2132,7 @@ const TraderTileInner: React.FC<Props> = ({
                         : bi(lang, "送出目前畫面給視覺 AI 模型深度識別進場價/SL/TP/手數", "Send current video frame to vision AI to read Entry / SL / TP / Size")
                     }
                   >
-                    <Sparkles className="h-2.5 w-2.5" />
+                    <Sparkles className="h-3 w-3" />
                     {vlmBusy ? bi(lang, "識圖中…", "Scanning…") : bi(lang, "AI識圖", "VLM Scan")}
                   </button>
                 )}
@@ -2019,7 +2140,7 @@ const TraderTileInner: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={() => setCalibratingMode((m) => (m === null ? "webcam" : m === "webcam" ? "dom" : null))}
-                    className="pp-btn h-[18px] px-1.5 text-[10px]"
+                    className="pp-btn h-[24px] px-2 text-[11px]"
                   >
                     {bi(lang, "校準ROI", "ROI")}
                   </button>
@@ -2028,7 +2149,7 @@ const TraderTileInner: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={handleResetRoi}
-                    className="pp-btn h-[18px] px-1.5 text-[10px]"
+                    className="pp-btn h-[24px] px-2 text-[11px]"
                   >
                     {bi(lang, "重設ROI", "Reset ROI")}
                   </button>
@@ -2036,7 +2157,7 @@ const TraderTileInner: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={() => api.pinSlot(tile.channel_id, !tile.pinned).catch((e) => onNotifyError?.(e.message))}
-                  className="pp-btn h-[18px] px-1.5 text-[10px]"
+                  className="pp-btn h-[24px] px-2 text-[11px]"
                 >
                   {tile.pinned ? bi(lang, "取消釘選", "Unpin") : bi(lang, "釘選", "Pin")}
                 </button>
@@ -2044,7 +2165,7 @@ const TraderTileInner: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={() => api.restartSlot(tile.channel_id).catch((e) => onNotifyError?.(e.message))}
-                    className="pp-btn h-[18px] px-1.5 text-[10px]"
+                    className="pp-btn h-[24px] px-2 text-[11px]"
                   >
                     {bi(lang, "重啟", "Restart")}
                   </button>

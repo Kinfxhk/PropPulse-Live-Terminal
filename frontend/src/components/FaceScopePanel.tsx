@@ -267,9 +267,9 @@ export const FaceScopePanel: React.FC<Props> = ({
             className="mx-auto aspect-[216/136] w-full max-w-[216px] rounded border object-cover @[440px]:mx-0 @[440px]:h-[136px] @[440px]:w-[216px]"
             style={{ borderColor: "var(--rule)", background: "#0b0d10" }}
           />
-        <div className="flex items-center justify-between gap-1 text-[9.5px]">
+        <div className="flex items-center justify-between gap-1 text-[11px]">
           <span
-            className="pp-mono truncate rounded px-1 py-px font-semibold"
+            className="pp-mono truncate rounded px-1.5 py-0.5 font-semibold"
             style={{
               background: listening ? "var(--warn-bg)" : "var(--up-bg)",
               color: listening ? "var(--warn)" : "var(--up)",
@@ -283,21 +283,21 @@ export const FaceScopePanel: React.FC<Props> = ({
             <button
               type="button"
               onClick={onExitSlowMo}
-              className="pp-mono inline-flex items-center gap-0.5 rounded px-1.5 py-px font-semibold"
+              className="pp-mono inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold"
               style={{ background: "var(--up-bg)", color: "var(--up)" }}
             >
-              <Radio className="h-2.5 w-2.5" />
+              <Radio className="h-3 w-3" />
               {bi(lang, "回直播", "Live")}
             </button>
           ) : (
             <button
               type="button"
               onClick={onTriggerSlowMo}
-              className="pp-mono inline-flex items-center gap-0.5 rounded px-1.5 py-px font-semibold"
+              className="pp-mono inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold"
               style={{ background: "var(--bar)", color: "var(--ink)", border: "1px solid var(--rule)" }}
               title={bi(lang, "0.5× 慢鏡重播剛才 6 秒緩衝畫面", "0.5× slow-motion replay of the last 6s MSE buffer")}
             >
-              <RotateCcw className="h-2.5 w-2.5" />
+              <RotateCcw className="h-3 w-3" />
               0.5× 6s
             </button>
           )}
@@ -305,17 +305,17 @@ export const FaceScopePanel: React.FC<Props> = ({
       </div>
 
       {/* Right: Broadcast Voice Pitch, dBFS VU, Cadence & Disfluency Inspector */}
-      <div className="flex min-w-0 flex-col justify-between gap-1 text-[10px]">
-        <div className="flex items-baseline justify-between gap-2 border-b pb-1" style={{ borderColor: "var(--rule)" }}>
+      <div className="flex min-w-0 flex-col justify-between gap-1.5 text-[11.5px]">
+        <div className="flex items-baseline justify-between gap-2 border-b pb-1.5" style={{ borderColor: "var(--rule)" }}>
           <div>
-            <div className="text-[9px] font-semibold uppercase tracking-wider" style={{ color: "var(--muted)" }}>
+            <div className="text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
               {bi(lang, "聲線音高 / 基線", "Voice Pitch vs. Baseline")}
             </div>
             {listening ? (
               <div className="pp-mono text-[13px] font-bold" style={{ color: "var(--warn)" }}>
                 {bi(lang, "聆聽中（保護基線）", "LISTENING")}
                 {baseF0 != null && (
-                  <span className="ml-1.5 text-[10px] font-normal" style={{ color: "var(--muted)" }}>
+                  <span className="ml-1.5 text-[11px] font-normal" style={{ color: "var(--muted)" }}>
                     {bi(lang, `中位 ${baseF0} Hz`, `med ${baseF0} Hz`)}
                   </span>
                 )}
@@ -327,7 +327,7 @@ export const FaceScopePanel: React.FC<Props> = ({
                 </span>
                 {deltaPct != null && baseF0 != null && (
                   <span
-                    className="text-[10px] font-semibold"
+                    className="text-[11px] font-semibold"
                     style={{
                       color: Math.abs(deltaPct) >= 15 ? "var(--warn)" : "var(--soft)",
                     }}
@@ -340,7 +340,7 @@ export const FaceScopePanel: React.FC<Props> = ({
             )}
           </div>
           <div className="text-right">
-            <div className="pp-mono text-[9.5px]" style={{ color: "var(--muted)" }}>
+            <div className="pp-mono text-[11px]" style={{ color: "var(--muted)" }}>
               {typeof dbfs === "number" ? `${dbfs.toFixed(0)} dBFS` : "— dBFS"}
             </div>
             <div className="mt-0.5 flex items-center gap-[2px]">
@@ -365,7 +365,7 @@ export const FaceScopePanel: React.FC<Props> = ({
         </div>
 
         {/* Cadence & Disfluency Grid */}
-        <div className="pp-mono grid grid-cols-2 gap-x-2.5 gap-y-1 text-[10px]">
+        <div className="pp-mono grid grid-cols-2 gap-x-3 gap-y-1 text-[11.5px]">
           <div className="flex items-center justify-between">
             <span style={{ color: "var(--muted)" }}>{bi(lang, "語速", "Speech Rate")}</span>
             <span className="font-semibold" style={{ color: "var(--ink)" }}>
@@ -407,7 +407,7 @@ export const FaceScopePanel: React.FC<Props> = ({
 
         {/* Real Playback Health + Honest Non-Lie-Proof Disclaimer */}
         <div
-          className="flex flex-wrap items-center justify-between gap-1 border-t pt-1 text-[9.5px]"
+          className="flex flex-wrap items-center justify-between gap-1 border-t pt-1.5 text-[11px]"
           style={{ borderColor: "var(--rule)", color: "var(--muted)" }}
         >
           <span className="pp-mono">
