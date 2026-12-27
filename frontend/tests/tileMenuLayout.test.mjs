@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   computeTileMenuLayout,
   estimateTileMenuHeight,
+  intersectRects,
   isAnchorScrollEvent,
   isAnchorVisibleInClip,
   shouldShowHeaderSolo,
@@ -51,17 +52,62 @@ assert.equal(isAnchorScrollEvent(article, anchor, popup, roots), true, "Article 
 assert.equal(isAnchorScrollEvent(win, anchor, popup, roots), true, "Window scroll affects anchor");
 assert.equal(isAnchorScrollEvent(doc, anchor, popup, roots), true, "Document scroll affects anchor");
 
-// 3. Anchor visibility inside viewport & scroll-container clipping rect (e.g. tile header scrolled behind topbar)
+// 3. Anchor visibility inside viewport & scroll-container clipping rect (e.g. tile header scrolled behind topbar or narrow tile clip)
 const clipMain = { top: 75, bottom: 900, left: 0, right: 1064, width: 1064, height: 825 };
 assert.equal(
   isAnchorVisibleInClip({ top: 90, bottom: 114, left: 300, right: 324, width: 24, height: 24 }, clipMain),
   true,
   "Fully visible anchor inside <main>"
 );
+// 3a. Narrow live tile where <article overflow-hidden / contain:paint> partially clips `⋯` horizontally (0.5px..7px visible)
+const clipNarrowTile = { top: 82, bottom: 320, left: 380, right: 522, width: 142, height: 238 };
+for (const visibleW of [7, 4, 2, 1, 0.5]) {
+  const left = clipNarrowTile.right - visibleW;
+  assert.equal(
+    isAnchorVisibleInClip(
+      { top: 86, bottom: 110, left, right: left + 24, width: 24, height: 24 },
+      clipNarrowTile
+    ),
+    true,
+    `Partially clipped narrow-tile anchor (${visibleW}px visible) must stay open`
+  );
+}
+// 3b. Partially scrolled anchor near top/bottom edge of <main> remains usable while still clickable
+assert.equal(
+  isAnchorVisibleInClip({ top: 55, bottom: 79, left: 300, right: 324, width: 24, height: 24 }, clipMain),
+  true,
+  "Anchor partially scrolled near sticky topbar (4px visible) must stay open"
+);
+assert.equal(
+  isAnchorVisibleInClip({ top: 896, bottom: 920, left: 300, right: 324, width: 24, height: 24 }, clipMain),
+  true,
+  "Anchor partially clipped at bottom edge (4px visible) must stay open"
+);
+// 3c. Completely clipped / completely off-screen anchors MUST close
+assert.equal(
+  isAnchorVisibleInClip({ top: 86, bottom: 110, left: 522, right: 546, width: 24, height: 24 }, clipNarrowTile),
+  false,
+  "Anchor completely clipped past narrow tile right edge (0px visible) must report invisible"
+);
+assert.equal(
+  isAnchorVisibleInClip({ top: 51, bottom: 75, left: 300, right: 324, width: 24, height: 24 }, clipMain),
+  false,
+  "Anchor flush behind sticky header (0px visible) must report invisible"
+);
+assert.equal(
+  isAnchorVisibleInClip({ top: 51.2, bottom: 75.2, left: 300, right: 324, width: 24, height: 24 }, clipMain),
+  false,
+  "Sub-half-pixel rounding sliver (0.2px) behind sticky header must report invisible"
+);
 assert.equal(
   isAnchorVisibleInClip({ top: 40, bottom: 64, left: 300, right: 324, width: 24, height: 24 }, clipMain),
   false,
   "Anchor scrolled behind sticky header must report invisible"
+);
+assert.equal(
+  isAnchorVisibleInClip({ top: 900, bottom: 924, left: 300, right: 324, width: 24, height: 24 }, clipMain),
+  false,
+  "Anchor flush below bottom of viewport (0px visible) must report invisible"
 );
 assert.equal(
   isAnchorVisibleInClip({ top: 905, bottom: 929, left: 300, right: 324, width: 24, height: 24 }, clipMain),
@@ -138,5 +184,20 @@ const narrowLeft = computeTileMenuLayout({
 });
 assert.equal(narrowLeft.left, 8);
 assert.ok(narrowLeft.left + 192 <= 360 - 8);
+
+// 4f. Partially clipped anchor aligns menu right edge flush with tile clip edge & stays clamped in viewport
+const clippedAnchor = { top: 86, bottom: 110, left: 518, right: 542, width: 24, height: 24 };
+const visibleClippedAnchor = intersectRects(clippedAnchor, clipNarrowTile);
+assert.equal(visibleClippedAnchor.width, 4);
+const clippedLayout = computeTileMenuLayout({
+  anchorRect: visibleClippedAnchor,
+  viewportWidth: 1024,
+  viewportHeight: 768,
+  menuHeight: menuH,
+});
+assert.equal(clippedLayout.placement, "bottom");
+assert.equal(clippedLayout.top, 114);
+assert.equal(clippedLayout.left, clipNarrowTile.right - 192);
+assert.ok(clippedLayout.left >= 8 && clippedLayout.left + 192 <= 1024 - 8);
 
 console.log("FRONTEND_TILE_MENU_LAYOUT_TESTS_OK (all 4 suites passed)");

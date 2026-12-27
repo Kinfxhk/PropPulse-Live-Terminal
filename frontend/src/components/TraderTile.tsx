@@ -33,6 +33,7 @@ import {
   estimateTileMenuHeight,
   getAnchorClipRect,
   getElementContentWidth,
+  intersectRects,
   isAnchorScrollEvent,
   isAnchorVisibleInClip,
   shouldShowHeaderSolo,
@@ -257,6 +258,7 @@ const TraderTileInner: React.FC<Props> = ({
       return;
     }
 
+    const visibleAnchorRect = intersectRects(rect, clipRect);
     const popup = tileMenuPopupRef.current;
     const itemCount = (!showInlineSolo ? 1 : 0) + 2 + (isLive ? 4 : 0);
     const estHeight = estimateTileMenuHeight(itemCount);
@@ -267,7 +269,7 @@ const TraderTileInner: React.FC<Props> = ({
     const menuWidth = popup && popup.offsetWidth > 0 ? popup.offsetWidth : TILE_MENU_DEFAULT_WIDTH;
 
     const next = computeTileMenuLayout({
-      anchorRect: rect,
+      anchorRect: visibleAnchorRect,
       viewportWidth,
       viewportHeight,
       menuHeight,

@@ -2,6 +2,7 @@ export const TILE_SOLO_INLINE_MIN_WIDTH = 320;
 export const TILE_MENU_MARGIN = 8;
 export const TILE_MENU_GAP = 4;
 export const TILE_MENU_DEFAULT_WIDTH = 192;
+export const TILE_MENU_MIN_VISIBLE_PX = 0.5;
 
 export interface RectLike {
   top: number;
@@ -61,12 +62,18 @@ export function intersectRects(a: RectLike, b: RectLike): RectLike {
   };
 }
 
+/**
+ * Returns true while `anchorRect` still has a visible intersection inside `clipRect`.
+ * Partially clipped triggers (e.g. a narrow live tile's `⋯` button clipped by `<article overflow-hidden>`
+ * or partially scrolled near `<main>`'s edge) remain open; only completely clipped/off-screen anchors
+ * (visible width or height < TILE_MENU_MIN_VISIBLE_PX) return false.
+ */
 export function isAnchorVisibleInClip(anchorRect: RectLike, clipRect: RectLike): boolean {
   if (anchorRect.width <= 0 || anchorRect.height <= 0) return false;
   if (clipRect.width <= 0 || clipRect.height <= 0) return false;
   const visible = intersectRects(anchorRect, clipRect);
-  const minVisibleW = Math.min(8, anchorRect.width * 0.5);
-  const minVisibleH = Math.min(8, anchorRect.height * 0.5);
+  const minVisibleW = Math.min(TILE_MENU_MIN_VISIBLE_PX, anchorRect.width);
+  const minVisibleH = Math.min(TILE_MENU_MIN_VISIBLE_PX, anchorRect.height);
   return visible.width >= minVisibleW && visible.height >= minVisibleH;
 }
 
