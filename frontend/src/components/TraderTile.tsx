@@ -28,6 +28,17 @@ import {
   type StallTrackerState,
   type WsFmp4QueueState,
 } from "../playbackHealth";
+import {
+  computeTileMenuLayout,
+  estimateTileMenuHeight,
+  getAnchorClipRect,
+  getElementContentWidth,
+  isAnchorScrollEvent,
+  isAnchorVisibleInClip,
+  shouldShowHeaderSolo,
+  TILE_MENU_DEFAULT_WIDTH,
+  type TileMenuLayout,
+} from "../tileMenuLayout";
 import { FaceScopePanel } from "./FaceScopePanel";
 import { TrackingOverlay2D } from "./TrackingOverlay2D";
 
@@ -143,14 +154,19 @@ const TraderTileInner: React.FC<Props> = ({
   const [showDetails, setShowDetails] = useState(false);
   const [showFaceScope, setShowFaceScope] = useState(false);
   const [tileMenuOpen, setTileMenuOpen] = useState(false);
-  const [tileMenuLayout, setTileMenuLayout] = useState<{
-    top?: number;
-    bottom?: number;
-    right: number;
-    showSolo: boolean;
-  } | null>(null);
+  const [tileMenuLayout, setTileMenuLayout] = useState<TileMenuLayout | null>(null);
+  const [showInlineSolo, setShowInlineSolo] = useState(true);
+  const articleRef = useRef<HTMLElement | null>(null);
   const tileMenuRef = useRef<HTMLDivElement | null>(null);
   const tileMenuPopupRef = useRef<HTMLDivElement | null>(null);
+
+  const setArticleRef = useCallback(
+    (el: HTMLElement | null) => {
+      articleRef.current = el;
+      registerTileEl(tile.channel_id, el as HTMLDivElement | null);
+    },
+    [registerTileEl, tile.channel_id]
+  );
   const [slowMoActive, setSlowMoActive] = useState(false);
   const [playbackMetrics, setPlaybackMetrics] = useState<PlaybackMetrics | undefined>(undefined);
   const [overrideBusy, setOverrideBusy] = useState(false);
@@ -199,30 +215,76 @@ const TraderTileInner: React.FC<Props> = ({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [calibratingMode]);
 
+  // Single-source-of-truth tile width observer for the 320px Solo breakpoint (header vs overflow menu never disagree)
+  useLayoutEffect(() => {
+    const el = articleRef.current;
+    if (!el) return;
+    const syncInlineSolo = (inlineWidth: number) => {
+      if (inlineWidth <= 0) return;
+      setShowInlineSolo(shouldShowHeaderSolo(inlineWidth));
+    };
+    syncInlineSolo(getElementContentWidth(el));
+    if (typeof ResizeObserver === "undefined") {
+      const onWinResize = () => syncInlineSolo(getElementContentWidth(el));
+      window.addEventListener("resize", onWinResize);
+      return () => window.removeEventListener("resize", onWinResize);
+    }
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const box = Array.isArray(entry.contentBoxSize) ? entry.contentBoxSize[0] : entry.contentBoxSize;
+      const width =
+        box && typeof box.inlineSize === "number" ? box.inlineSize : entry.contentRect.width;
+      syncInlineSolo(width);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   // Compute viewport-safe fixed coordinates for portaled per-tile actions menu (never clipped by <article overflow-hidden / contain: paint>)
   const updateTileMenuLayout = useCallback(() => {
     const anchor = tileMenuRef.current;
-    if (!anchor) return;
-    const rect = anchor.getBoundingClientRect();
-    const articleWidth = anchor.closest("article")?.getBoundingClientRect().width ?? 999;
-    const showSolo = articleWidth < 320;
-    const itemCount = (showSolo ? 1 : 0) + 2 + (isLive ? 4 : 0);
-    const estHeight = itemCount * 32 + 12;
-    const right = Math.max(8, Math.min(window.innerWidth - 200, window.innerWidth - rect.right));
-    if (rect.bottom + 4 + estHeight > window.innerHeight - 8 && rect.top > estHeight) {
-      setTileMenuLayout({
-        bottom: Math.max(8, window.innerHeight - rect.top + 4),
-        right,
-        showSolo,
-      });
-    } else {
-      setTileMenuLayout({
-        top: Math.max(8, rect.bottom + 4),
-        right,
-        showSolo,
-      });
+    if (!anchor || !anchor.isConnected) {
+      setTileMenuOpen(false);
+      return;
     }
-  }, [isLive]);
+    const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
+    const viewportHeight = document.documentElement.clientHeight || window.innerHeight;
+    const rect = anchor.getBoundingClientRect();
+    const clipRect = getAnchorClipRect(anchor, viewportWidth, viewportHeight);
+    if (!isAnchorVisibleInClip(rect, clipRect)) {
+      setTileMenuOpen(false);
+      return;
+    }
+
+    const popup = tileMenuPopupRef.current;
+    const itemCount = (!showInlineSolo ? 1 : 0) + 2 + (isLive ? 4 : 0);
+    const estHeight = estimateTileMenuHeight(itemCount);
+    const measuredNaturalHeight = popup
+      ? popup.scrollHeight + (popup.offsetHeight - popup.clientHeight)
+      : 0;
+    const menuHeight = measuredNaturalHeight > 0 ? measuredNaturalHeight : estHeight;
+    const menuWidth = popup && popup.offsetWidth > 0 ? popup.offsetWidth : TILE_MENU_DEFAULT_WIDTH;
+
+    const next = computeTileMenuLayout({
+      anchorRect: rect,
+      viewportWidth,
+      viewportHeight,
+      menuHeight,
+      menuWidth,
+    });
+
+    setTileMenuLayout((prev) =>
+      prev &&
+      prev.top === next.top &&
+      prev.left === next.left &&
+      prev.maxHeight === next.maxHeight &&
+      prev.maxWidth === next.maxWidth &&
+      prev.placement === next.placement
+        ? prev
+        : next
+    );
+  }, [isLive, showInlineSolo]);
 
   useLayoutEffect(() => {
     if (!tileMenuOpen) {
@@ -232,7 +294,19 @@ const TraderTileInner: React.FC<Props> = ({
     updateTileMenuLayout();
   }, [tileMenuOpen, updateTileMenuLayout]);
 
-  // Close per-tile actions menu on Escape, outside click, or grid scroll
+  // Refine layout immediately once the portaled popup mounts so real rendered height/width are clamped before paint
+  const tileMenuPopupMounted = tileMenuOpen && tileMenuLayout !== null;
+  useLayoutEffect(() => {
+    if (!tileMenuPopupMounted) return;
+    updateTileMenuLayout();
+    const popup = tileMenuPopupRef.current;
+    if (!popup || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => updateTileMenuLayout());
+    ro.observe(popup);
+    return () => ro.disconnect();
+  }, [tileMenuPopupMounted, updateTileMenuLayout]);
+
+  // Keep portaled tile menu anchored through grid scroll/reflow, ignore unrelated panel scrolling, close on Escape/outside/off-screen
   useEffect(() => {
     if (!tileMenuOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -253,17 +327,54 @@ const TraderTileInner: React.FC<Props> = ({
       }
     };
     const onScroll = (e: Event) => {
-      if (tileMenuPopupRef.current && tileMenuPopupRef.current.contains(e.target as Node)) {
+      if (!isAnchorScrollEvent(e.target, tileMenuRef.current, tileMenuPopupRef.current)) {
         return;
       }
-      setTileMenuOpen(false);
+      updateTileMenuLayout();
     };
     const onResize = () => updateTileMenuLayout();
     window.addEventListener("keydown", onKey, true);
     document.addEventListener("mousedown", onPointerDown);
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", onResize);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => updateTileMenuLayout());
+      const articleEl = articleRef.current;
+      if (articleEl) {
+        ro.observe(articleEl);
+        if (articleEl.parentElement) ro.observe(articleEl.parentElement);
+        const scrollHost = articleEl.closest("main");
+        if (scrollHost && scrollHost !== articleEl.parentElement) {
+          ro.observe(scrollHost);
+        }
+      }
+    }
+
+    let rafId = 0;
+    let lastPosKey = "";
+    const trackAnchorReflow = () => {
+      const anchor = tileMenuRef.current;
+      if (!anchor || !anchor.isConnected) {
+        setTileMenuOpen(false);
+        return;
+      }
+      const r = anchor.getBoundingClientRect();
+      const vw = document.documentElement.clientWidth || window.innerWidth;
+      const vh = document.documentElement.clientHeight || window.innerHeight;
+      const posKey = `${Math.round(r.top * 2)}:${Math.round(r.left * 2)}:${Math.round(r.right * 2)}:${Math.round(r.bottom * 2)}:${vw}x${vh}`;
+      if (posKey !== lastPosKey) {
+        lastPosKey = posKey;
+        updateTileMenuLayout();
+      }
+      rafId = window.requestAnimationFrame(trackAnchorReflow);
+    };
+    rafId = window.requestAnimationFrame(trackAnchorReflow);
+
     return () => {
+      window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
       window.removeEventListener("keydown", onKey, true);
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("scroll", onScroll, true);
@@ -1095,7 +1206,7 @@ const TraderTileInner: React.FC<Props> = ({
 
   return (
     <article
-      ref={(el) => registerTileEl(tile.channel_id, el as HTMLDivElement | null)}
+      ref={setArticleRef}
       className={`${bentoSpan} @container relative flex flex-col overflow-hidden rounded-md border transition-shadow`}
       style={{
         background: "var(--paper)",
@@ -1292,19 +1403,22 @@ const TraderTileInner: React.FC<Props> = ({
             {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
           </button>
 
-          <button
-            type="button"
-            onClick={() => onSolo(tile.channel_id)}
-            aria-pressed={isSolo}
-            className="pp-icon-btn hidden @[320px]:inline-flex"
-            title={
-              isSolo
-                ? bi(lang, "取消獨聽（全部靜音）", "Exit solo (mute all)")
-                : bi(lang, "獨聽此台 (Solo Audio，其餘靜音但 AI 仍聽全部 12 台)", "Solo audio (mute others; AI keeps transcribing all tiles)")
-            }
-          >
-            <Headphones className="h-3.5 w-3.5" />
-          </button>
+          {showInlineSolo && (
+            <button
+              type="button"
+              onClick={() => onSolo(tile.channel_id)}
+              aria-pressed={isSolo}
+              aria-label={isSolo ? bi(lang, "取消獨聽", "Exit Solo") : bi(lang, "獨聽此台", "Solo Audio")}
+              className="pp-icon-btn"
+              title={
+                isSolo
+                  ? bi(lang, "取消獨聽（全部靜音）", "Exit solo (mute all)")
+                  : bi(lang, "獨聽此台 (Solo Audio，其餘靜音但 AI 仍聽全部 12 台)", "Solo audio (mute others; AI keeps transcribing all tiles)")
+              }
+            >
+              <Headphones className="h-3.5 w-3.5" />
+            </button>
+          )}
 
           {isLive && (
             <>
@@ -1421,17 +1535,18 @@ const TraderTileInner: React.FC<Props> = ({
                   ref={tileMenuPopupRef}
                   role="menu"
                   aria-label={bi(lang, "直播格操作選單", "Tile actions menu")}
-                  className="fixed z-[60] flex max-h-[calc(100vh-16px)] w-48 flex-col gap-1 overflow-y-auto rounded-md border p-1.5 text-[12px]"
+                  className="fixed z-[60] flex w-48 flex-col gap-1 overflow-y-auto rounded-md border p-1.5 text-[12px]"
                   style={{
                     top: tileMenuLayout.top,
-                    bottom: tileMenuLayout.bottom,
-                    right: tileMenuLayout.right,
+                    left: tileMenuLayout.left,
+                    maxHeight: tileMenuLayout.maxHeight,
+                    maxWidth: tileMenuLayout.maxWidth,
                     background: "var(--paper)",
                     borderColor: "var(--line)",
                     boxShadow: "var(--float)",
                   }}
                 >
-                  {tileMenuLayout.showSolo && (
+                  {!showInlineSolo && (
                     <button
                       type="button"
                       onClick={() => {
