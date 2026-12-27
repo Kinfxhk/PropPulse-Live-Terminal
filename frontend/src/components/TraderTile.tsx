@@ -1,4 +1,5 @@
-import React, { memo, useCallback, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Crosshair,
@@ -142,7 +143,14 @@ const TraderTileInner: React.FC<Props> = ({
   const [showDetails, setShowDetails] = useState(false);
   const [showFaceScope, setShowFaceScope] = useState(false);
   const [tileMenuOpen, setTileMenuOpen] = useState(false);
+  const [tileMenuLayout, setTileMenuLayout] = useState<{
+    top?: number;
+    bottom?: number;
+    right: number;
+    showSolo: boolean;
+  } | null>(null);
   const tileMenuRef = useRef<HTMLDivElement | null>(null);
+  const tileMenuPopupRef = useRef<HTMLDivElement | null>(null);
   const [slowMoActive, setSlowMoActive] = useState(false);
   const [playbackMetrics, setPlaybackMetrics] = useState<PlaybackMetrics | undefined>(undefined);
   const [overrideBusy, setOverrideBusy] = useState(false);
@@ -191,7 +199,40 @@ const TraderTileInner: React.FC<Props> = ({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [calibratingMode]);
 
-  // Close per-tile actions menu on Escape or outside click
+  // Compute viewport-safe fixed coordinates for portaled per-tile actions menu (never clipped by <article overflow-hidden / contain: paint>)
+  const updateTileMenuLayout = useCallback(() => {
+    const anchor = tileMenuRef.current;
+    if (!anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    const articleWidth = anchor.closest("article")?.getBoundingClientRect().width ?? 999;
+    const showSolo = articleWidth < 320;
+    const itemCount = (showSolo ? 1 : 0) + 2 + (isLive ? 4 : 0);
+    const estHeight = itemCount * 32 + 12;
+    const right = Math.max(8, Math.min(window.innerWidth - 200, window.innerWidth - rect.right));
+    if (rect.bottom + 4 + estHeight > window.innerHeight - 8 && rect.top > estHeight) {
+      setTileMenuLayout({
+        bottom: Math.max(8, window.innerHeight - rect.top + 4),
+        right,
+        showSolo,
+      });
+    } else {
+      setTileMenuLayout({
+        top: Math.max(8, rect.bottom + 4),
+        right,
+        showSolo,
+      });
+    }
+  }, [isLive]);
+
+  useLayoutEffect(() => {
+    if (!tileMenuOpen) {
+      setTileMenuLayout(null);
+      return;
+    }
+    updateTileMenuLayout();
+  }, [tileMenuOpen, updateTileMenuLayout]);
+
+  // Close per-tile actions menu on Escape, outside click, or grid scroll
   useEffect(() => {
     if (!tileMenuOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -202,17 +243,33 @@ const TraderTileInner: React.FC<Props> = ({
       }
     };
     const onPointerDown = (e: MouseEvent) => {
-      if (tileMenuRef.current && !tileMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        tileMenuRef.current &&
+        !tileMenuRef.current.contains(target) &&
+        (!tileMenuPopupRef.current || !tileMenuPopupRef.current.contains(target))
+      ) {
         setTileMenuOpen(false);
       }
     };
+    const onScroll = (e: Event) => {
+      if (tileMenuPopupRef.current && tileMenuPopupRef.current.contains(e.target as Node)) {
+        return;
+      }
+      setTileMenuOpen(false);
+    };
+    const onResize = () => updateTileMenuLayout();
     window.addEventListener("keydown", onKey, true);
     document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
     return () => {
       window.removeEventListener("keydown", onKey, true);
       document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
     };
-  }, [tileMenuOpen]);
+  }, [tileMenuOpen, updateTileMenuLayout]);
 
   // Connect HTML5 <video> via binary WebSocket -> MSE (with ManagedMediaSource, backoff reconnect & clean teardown)
   useEffect(() => {
@@ -1356,106 +1413,122 @@ const TraderTileInner: React.FC<Props> = ({
               <MoreHorizontal className="h-3.5 w-3.5" />
             </button>
 
-            {tileMenuOpen && (
-              <div
-                className="absolute right-0 top-7 z-40 flex w-48 flex-col gap-1 rounded-md border p-1.5 text-[12px]"
-                style={{ background: "var(--paper)", borderColor: "var(--line)", boxShadow: "var(--float)" }}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSolo(tile.channel_id);
-                    setTileMenuOpen(false);
+            {tileMenuOpen &&
+              tileMenuLayout &&
+              typeof document !== "undefined" &&
+              createPortal(
+                <div
+                  ref={tileMenuPopupRef}
+                  role="menu"
+                  aria-label={bi(lang, "直播格操作選單", "Tile actions menu")}
+                  className="fixed z-[60] flex max-h-[calc(100vh-16px)] w-48 flex-col gap-1 overflow-y-auto rounded-md border p-1.5 text-[12px]"
+                  style={{
+                    top: tileMenuLayout.top,
+                    bottom: tileMenuLayout.bottom,
+                    right: tileMenuLayout.right,
+                    background: "var(--paper)",
+                    borderColor: "var(--line)",
+                    boxShadow: "var(--float)",
                   }}
-                  aria-pressed={isSolo}
-                  className="pp-btn w-full justify-start @[320px]:hidden"
                 >
-                  <Headphones className="h-3.5 w-3.5" />
-                  {isSolo ? bi(lang, "取消獨聽", "Exit Solo") : bi(lang, "獨聽此台", "Solo Audio")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    api.toggleTileOverlay(tile.channel_id, !tile.overlay_enabled).catch((e) => onNotifyError?.(e.message));
-                    setTileMenuOpen(false);
-                  }}
-                  aria-pressed={showOverlay}
-                  className="pp-btn w-full justify-start"
-                >
-                  {showOverlay ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                  {bi(lang, `追蹤疊加：${showOverlay ? "開" : "關"}`, `Tracking HUD: ${showOverlay ? "ON" : "OFF"}`)}
-                </button>
-                {isLive && (
+                  {tileMenuLayout.showSolo && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSolo(tile.channel_id);
+                        setTileMenuOpen(false);
+                      }}
+                      aria-pressed={isSolo}
+                      className="pp-btn w-full justify-start"
+                    >
+                      <Headphones className="h-3.5 w-3.5" />
+                      {isSolo ? bi(lang, "取消獨聽", "Exit Solo") : bi(lang, "獨聽此台", "Solo Audio")}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
-                      setShowFaceScope((v) => !v);
+                      api.toggleTileOverlay(tile.channel_id, !tile.overlay_enabled).catch((e) => onNotifyError?.(e.message));
                       setTileMenuOpen(false);
                     }}
-                    aria-pressed={showFaceScope}
+                    aria-pressed={showOverlay}
                     className="pp-btn w-full justify-start"
                   >
-                    <ScanFace className="h-3.5 w-3.5" />
-                    {bi(lang, "3× 人臉放大鏡", "3× Face Scope")}
+                    {showOverlay ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                    {bi(lang, `追蹤疊加：${showOverlay ? "開" : "關"}`, `Tracking HUD: ${showOverlay ? "ON" : "OFF"}`)}
                   </button>
-                )}
-                {isLive && (
+                  {isLive && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowFaceScope((v) => !v);
+                        setTileMenuOpen(false);
+                      }}
+                      aria-pressed={showFaceScope}
+                      className="pp-btn w-full justify-start"
+                    >
+                      <ScanFace className="h-3.5 w-3.5" />
+                      {bi(lang, "3× 人臉放大鏡", "3× Face Scope")}
+                    </button>
+                  )}
+                  {isLive && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (slowMoActive) exitSlowMoReplay();
+                        else triggerSlowMoReplay();
+                        setTileMenuOpen(false);
+                      }}
+                      aria-pressed={slowMoActive}
+                      className="pp-btn w-full justify-start"
+                    >
+                      {slowMoActive ? <Radio className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" />}
+                      {slowMoActive ? bi(lang, "返回即時直播", "Back to Live") : bi(lang, "0.5× 慢鏡重播 6s", "0.5× Replay 6s")}
+                    </button>
+                  )}
+                  {isLive && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCalibratingMode((m) => (m === null ? "webcam" : m === "webcam" ? "dom" : null));
+                        setTileMenuOpen(false);
+                      }}
+                      aria-pressed={calibratingMode !== null}
+                      className="pp-btn w-full justify-start"
+                    >
+                      <Crosshair className="h-3.5 w-3.5" />
+                      {bi(lang, "校準鏡頭 / DOM", "Calibrate ROI")}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
-                      if (slowMoActive) exitSlowMoReplay();
-                      else triggerSlowMoReplay();
+                      api.pinSlot(tile.channel_id, !tile.pinned).catch((e) => onNotifyError?.(e.message));
                       setTileMenuOpen(false);
                     }}
-                    aria-pressed={slowMoActive}
+                    aria-pressed={tile.pinned}
                     className="pp-btn w-full justify-start"
                   >
-                    {slowMoActive ? <Radio className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" />}
-                    {slowMoActive ? bi(lang, "返回即時直播", "Back to Live") : bi(lang, "0.5× 慢鏡重播 6s", "0.5× Replay 6s")}
+                    <Pin className="h-3.5 w-3.5" />
+                    {tile.pinned ? bi(lang, "取消置頂大框", "Unpin Hero") : bi(lang, "釘選置頂大框", "Pin to Hero")}
                   </button>
-                )}
-                {isLive && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCalibratingMode((m) => (m === null ? "webcam" : m === "webcam" ? "dom" : null));
-                      setTileMenuOpen(false);
-                    }}
-                    aria-pressed={calibratingMode !== null}
-                    className="pp-btn w-full justify-start"
-                  >
-                    <Crosshair className="h-3.5 w-3.5" />
-                    {bi(lang, "校準鏡頭 / DOM", "Calibrate ROI")}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    api.pinSlot(tile.channel_id, !tile.pinned).catch((e) => onNotifyError?.(e.message));
-                    setTileMenuOpen(false);
-                  }}
-                  aria-pressed={tile.pinned}
-                  className="pp-btn w-full justify-start"
-                >
-                  <Pin className="h-3.5 w-3.5" />
-                  {tile.pinned ? bi(lang, "取消置頂大框", "Unpin Hero") : bi(lang, "釘選置頂大框", "Pin to Hero")}
-                </button>
-                {isLive && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      api.restartSlot(tile.channel_id).catch((e) => onNotifyError?.(e.message));
-                      setTileMenuOpen(false);
-                    }}
-                    className="pp-btn w-full justify-start"
-                    title={`PID ${tile.worker.pid || "-"} · ${tile.worker.rss_mb}MB`}
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    {bi(lang, "獨立重啟 Worker", "Restart Worker")}
-                  </button>
-                )}
-              </div>
-            )}
+                  {isLive && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        api.restartSlot(tile.channel_id).catch((e) => onNotifyError?.(e.message));
+                        setTileMenuOpen(false);
+                      }}
+                      className="pp-btn w-full justify-start"
+                      title={`PID ${tile.worker.pid || "-"} · ${tile.worker.rss_mb}MB`}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      {bi(lang, "獨立重啟 Worker", "Restart Worker")}
+                    </button>
+                  )}
+                </div>,
+                document.body
+              )}
           </div>
         </div>
       </div>
@@ -1681,14 +1754,14 @@ const TraderTileInner: React.FC<Props> = ({
 
       {/* Structured Telemetry Footer (Clear 3-Tier Hierarchy: Position/P&L -> AI Observation -> Quote) */}
       <div
-        className="flex flex-col gap-1.5 border-t px-2.5 py-2 text-[12px]"
+        className="flex flex-col gap-1.5 border-t px-2 py-2 text-[12px] @[360px]:px-2.5"
         style={{ background: "var(--paper)", borderColor: "var(--rule)" }}
       >
-        {/* Tier 1: Primary Instrument, Direction, Size & P&L */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+        {/* Tier 1: Primary Instrument, Direction, Size & P&L (flex-wrap prevents silent mid-digit P&L clipping on compact tiles) */}
+        <div className="flex items-center justify-between gap-1 @[380px]:gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1 gap-y-1 @[360px]:gap-x-1.5 @[420px]:gap-x-2">
             <span
-              className="pp-mono shrink-0 rounded px-1.5 py-0.5 text-[12px] font-bold leading-none"
+              className="pp-mono max-w-[116px] shrink-0 truncate rounded px-1.5 py-0.5 text-[12px] font-bold leading-none @[420px]:max-w-none"
               style={{
                 background: tile.instrument === "！" ? "var(--conflict-bg)" : "var(--bar)",
                 color: tile.instrument === "！" ? "var(--conflict)" : "var(--ink)",
@@ -1704,12 +1777,16 @@ const TraderTileInner: React.FC<Props> = ({
             >
               {displayInstrument === "！" && lang === "en" ? "!" : displayInstrument}
             </span>
-            <span className="shrink-0 text-[12.5px] font-bold" style={{ color: dirColor }}>
+            <span className="shrink-0 whitespace-nowrap text-[12.5px] font-bold" style={{ color: dirColor }}>
               {dirText}
             </span>
             {!(tile.direction === "！" && tile.position_size === "！") && (
               <span
-                className="pp-mono shrink-0 text-[12px] font-medium"
+                className={
+                  tile.position_size === "FLAT"
+                    ? "pp-mono hidden shrink-0 whitespace-nowrap text-[12px] font-medium @[340px]:inline"
+                    : "pp-mono shrink-0 whitespace-nowrap text-[12px] font-medium"
+                }
                 style={{ color: tile.position_size === "！" ? "var(--conflict)" : "var(--ink)" }}
               >
                 {!isCompact && (
@@ -1722,7 +1799,7 @@ const TraderTileInner: React.FC<Props> = ({
             )}
             {tile.daily_pnl_text && (
               <span
-                className="pp-mono shrink-0 text-[12.5px] font-bold"
+                className="pp-mono shrink-0 whitespace-nowrap text-[12.5px] font-bold"
                 style={{ color: pnlColor(tile.daily_pnl_text) }}
                 title={bi(lang, "當日盈虧", "Daily P&L")}
               >
@@ -1761,7 +1838,7 @@ const TraderTileInner: React.FC<Props> = ({
             type="button"
             onClick={() => setShowDetails((v) => !v)}
             aria-expanded={showDetails}
-            className="shrink-0 rounded px-2 py-0.5 text-[11px] font-semibold leading-snug"
+            className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold leading-snug @[360px]:px-2"
             style={{ background: st.badgeBg, color: st.badgeColor }}
             title={bi(lang, "展開/收合追蹤依據、OCR 與手動更正", "Toggle tracking evidence, OCR & manual override")}
           >

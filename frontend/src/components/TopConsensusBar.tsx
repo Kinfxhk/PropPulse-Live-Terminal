@@ -539,7 +539,7 @@ export const TopConsensusBar: React.FC<Props> = ({
       {/* Grouped Overflow / Desk Tools Popover (all viewports) */}
       {moreMenuOpen && (
         <div
-          className="absolute right-3 top-10 z-50 w-72 space-y-2.5 rounded-lg border p-2.5 text-xs"
+          className="absolute right-3 top-10 z-50 max-h-[calc(100vh-52px)] w-72 space-y-2.5 overflow-y-auto rounded-lg border p-2.5 text-xs"
           style={{ background: "var(--paper)", borderColor: "var(--line)", boxShadow: "var(--float)" }}
         >
           {/* Section 1: Display & Layout */}

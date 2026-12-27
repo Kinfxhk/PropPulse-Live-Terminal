@@ -183,7 +183,12 @@ const StructuredMessageBody: React.FC<{ content: string }> = ({ content }) => {
       blocks.push(
         <ul key={`ul-${startIdx}`} className="space-y-1.5 pl-1">
           {listItems.map((item, idx) => {
-            const hasConflict = item.includes("！偵測矛盾") || item.includes("！CONFLICT") || item.includes("！ ");
+            const hasConflict =
+              item.includes("！偵測矛盾") ||
+              item.includes("！CONFLICT") ||
+              item.includes("! CONFLICT") ||
+              item.includes("！ ") ||
+              /(?:^|\s)[！!]\s*CONFLICT\b/i.test(item);
             return (
               <li
                 key={idx}
@@ -256,7 +261,10 @@ const StructuredMessageBody: React.FC<{ content: string }> = ({ content }) => {
  */
 const StructuredCommentary: React.FC<{ text: string }> = ({ text }) => {
   const parts = text
-    .replace(/(動作觀察：|[！!]\s*衝突警示：|衝突警示：|Action:|[！!]\s*Conflict:|Conflict:)/g, "\u0000$1")
+    .replace(
+      /(動作觀察：|[！!]\s*衝突警示：|衝突警示：|Action:|[！!]\s*Conflict(?:\s+[Aa]lert)?:|Conflict(?:\s+[Aa]lert)?:)/g,
+      "\u0000$1"
+    )
     .split("\u0000")
     .map((s) => s.trim())
     .filter(Boolean);
@@ -272,8 +280,10 @@ const StructuredCommentary: React.FC<{ text: string }> = ({ text }) => {
   return (
     <div className="mt-1.5 space-y-1.5 text-[12px] leading-[1.6]" style={{ color: "var(--soft)" }}>
       {parts.map((part, idx) => {
-        const isConflictClause = /^(?:！\s*衝突警示：|衝突警示：|Conflict:)/.test(part);
-        const labelMatch = /^(動作觀察：|！\s*衝突警示：|衝突警示：|Action:|Conflict:)\s*(.*)$/.exec(part);
+        const isConflictClause = /^(?:[！!]\s*)?(?:衝突警示：|Conflict(?:\s+[Aa]lert)?:)/.test(part);
+        const labelMatch = /^(動作觀察：|(?:[！!]\s*)?衝突警示：|Action:|(?:[！!]\s*)?Conflict(?:\s+[Aa]lert)?:)\s*(.*)$/.exec(
+          part
+        );
         if (isConflictClause) {
           return (
             <div
