@@ -23,6 +23,7 @@ import tempfile
 import time
 import uuid
 from collections import deque
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +35,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import ClientDisconnect
+from websockets.exceptions import ConnectionClosed
 
 from backend.asr_hub import SharedASRHub
 from backend.discovery import (
@@ -377,9 +379,13 @@ class ChannelFMP4Buffer:
                 if is_kf:
                     self._gop_cache = [frag]
                     self._gop_cache_bytes = len(frag)
-                elif self._gop_cache and len(self._gop_cache) < 48 and (self._gop_cache_bytes + len(frag)) <= 10 * 1024 * 1024:
+                elif self._gop_cache:
                     self._gop_cache.append(frag)
                     self._gop_cache_bytes += len(frag)
+                if len(self._gop_cache) > 48 or self._gop_cache_bytes > 10 * 1024 * 1024:
+                    # A partial GOP leaves a gap before live media. Late joiners must wait for the next IDR.
+                    self._gop_cache.clear()
+                    self._gop_cache_bytes = 0
                 self._broadcast_fragment(self.init_version, frag, is_kf=is_kf)
 
     def _broadcast_fragment(self, init_ver: int, frag: bytes, *, is_kf: bool = False) -> None:
@@ -2276,17 +2282,18 @@ class AppState:
         msg = json.dumps(payload, ensure_ascii=False)
         clients = list(self.ws_clients)
 
-        async def _send_one(ws: WebSocket) -> WebSocket | None:
+        async def _send_one(ws: WebSocket) -> None:
             try:
                 await asyncio.wait_for(ws.send_text(msg), timeout=1.5)
-                return None
             except Exception:
-                return ws
+                # A discarded socket could still answer pings and keep the UI on a stale snapshot.
+                self.ws_clients.discard(ws)
+                try:
+                    await asyncio.wait_for(ws.close(code=1011), timeout=0.5)
+                except Exception:
+                    pass
 
-        results = await asyncio.gather(*(_send_one(ws) for ws in clients), return_exceptions=True)
-        for res in results:
-            if isinstance(res, WebSocket):
-                self.ws_clients.discard(res)
+        await asyncio.gather(*(_send_one(ws) for ws in clients))
 
     async def broadcast_state(self) -> None:
         if self.ws_clients:
@@ -3780,8 +3787,11 @@ async def internal_push_fmp4(channel_id: str, request: Request):
         raise HTTPException(404, "Unknown channel")
     buf = state.streams.setdefault(channel_id, ChannelFMP4Buffer())
     buf.reset()
+    epoch = buf.stream_epoch
     try:
         async for chunk in request.stream():
+            if buf.stream_epoch != epoch or state.streams.get(channel_id) is not buf:
+                break  # A restart or channel removal superseded this upload.
             if chunk:
                 buf.feed(chunk)
     except ClientDisconnect:
@@ -3910,7 +3920,7 @@ async def api_stream_fmp4(channel_id: str):
                         if frag_ver != buf.init_version or not buf.init_segment:
                             continue
                         yield buf.init_segment
-                        sent_ver = buf.init_version
+                        sent_ver = frag_ver
                     yield frag
                 except asyncio.TimeoutError:
                     break
@@ -3943,6 +3953,33 @@ async def ws_stream_fmp4(ws: WebSocket, channel_id: str):
         return
     await ws.accept()
     buf = state.streams.setdefault(channel_id, ChannelFMP4Buffer())
+
+    async def wait_for_disconnect() -> None:
+        while (await ws.receive())["type"] != "websocket.disconnect":
+            pass
+
+    # A stopped stream may never send another fragment to reveal a disconnected viewer.
+    tasks = (asyncio.create_task(_send_fmp4(ws, buf)), asyncio.create_task(wait_for_disconnect()))
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _send_fmp4(ws: WebSocket, buf: ChannelFMP4Buffer) -> None:
+    async def write(operation: Awaitable[None]) -> None:
+        # A viewer can leave before the receive task observes the disconnect.
+        try:
+            await operation
+        except (RuntimeError, OSError, ConnectionClosed) as exc:
+            raise WebSocketDisconnect(code=1006) from exc
+
     q: asyncio.Queue[tuple[int, bytes]] | None = None
     try:
         # Wait cleanly for valid ftyp+moov init segment before sending ANY moof+mdat fragments!
@@ -3950,32 +3987,25 @@ async def ws_stream_fmp4(ws: WebSocket, channel_id: str):
             try:
                 await asyncio.wait_for(buf._init_event.wait(), timeout=10.0)
             except asyncio.TimeoutError:
-                await ws.close(code=4408)
+                await write(ws.close(code=4408))
                 return
 
         sent_ver = buf.init_version
         init_seg = buf.init_segment
         gop_snap = buf.get_gop_snapshot()
         q = buf.subscribe()
-        await ws.send_bytes(init_seg)
+        await write(ws.send_bytes(init_seg))
         for gf in gop_snap:
-            await ws.send_bytes(gf)
+            await write(ws.send_bytes(gf))
         while True:
-            try:
-                frag_ver, frag = await asyncio.wait_for(q.get(), timeout=20.0)
-                if frag_ver != sent_ver:
-                    if frag_ver != buf.init_version or not buf.init_segment:
-                        continue
-                    # Worker restarted and produced a new init segment — resend cleanly before matching IDR fragments!
-                    await ws.send_bytes(buf.init_segment)
-                    sent_ver = buf.init_version
-                await ws.send_bytes(frag)
-            except asyncio.TimeoutError:
-                continue
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        pass
+            frag_ver, frag = await q.get()
+            if frag_ver != sent_ver:
+                if frag_ver != buf.init_version or not buf.init_segment:
+                    continue
+                # Worker restarted and produced a new init segment — resend cleanly before matching IDR fragments!
+                await write(ws.send_bytes(buf.init_segment))
+                sent_ver = frag_ver
+            await write(ws.send_bytes(frag))
     finally:
         if q is not None:
             buf.unsubscribe(q)
@@ -3991,7 +4021,7 @@ async def ws_telemetry(ws: WebSocket):
     state.ws_clients.add(ws)
     try:
         await ws.send_text(json.dumps(state.build_state_payload(), ensure_ascii=False))
-        while True:
+        while ws in state.ws_clients:
             raw = await ws.receive_text()
             try:
                 msg = json.loads(raw)
