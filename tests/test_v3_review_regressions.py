@@ -19,6 +19,7 @@ from unittest import mock
 
 import cv2
 import numpy as np
+from websockets.exceptions import ConnectionClosed
 
 from backend.chart_vision_engine import parse_chart_trade_fields
 from backend.discovery import scan_channel
@@ -935,6 +936,35 @@ class TestStreamRelay(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(relay, 1)
                 self.assertFalse(self.buf._subscribers)
                 self.assertFalse(self.buf._sub_awaiting_kf)
+
+    async def test_video_disconnect_during_send_releases_subscription(self):
+        self.buf.feed(self.box(b"moov"))
+        for error in (RuntimeError("already closed"), ConnectionResetError(), ConnectionClosed(None, None)):
+            with self.subTest(error=type(error).__name__):
+                ws = mock.AsyncMock(spec=self.orch.WebSocket, headers={})
+                ws.receive.side_effect = asyncio.Queue().get
+                ws.send_bytes.side_effect = error
+                await asyncio.wait_for(self.orch.ws_stream_fmp4(ws, "desk"), 1)
+                ws.send_bytes.assert_awaited_once_with(self.buf.init_segment)
+                self.assertFalse(self.buf._subscribers)
+                self.assertFalse(self.buf._sub_awaiting_kf)
+
+    async def test_video_disconnect_during_init_timeout_close(self):
+        ws = mock.AsyncMock(spec=self.orch.WebSocket, headers={})
+        ws.receive.side_effect = asyncio.Queue().get
+        ws.close.side_effect = RuntimeError("already closed")
+        with mock.patch.object(self.buf._init_event, "wait", side_effect=asyncio.TimeoutError):
+            await asyncio.wait_for(self.orch.ws_stream_fmp4(ws, "desk"), 1)
+        ws.close.assert_awaited_once_with(code=4408)
+        self.assertFalse(self.buf._subscribers)
+
+    async def test_video_relay_propagates_buffer_errors(self):
+        self.buf.feed(self.box(b"moov"))
+        ws = mock.AsyncMock(spec=self.orch.WebSocket, headers={})
+        ws.receive.side_effect = asyncio.Queue().get
+        with mock.patch.object(self.buf, "subscribe", side_effect=RuntimeError("buffer failure")):
+            with self.assertRaisesRegex(RuntimeError, "buffer failure"):
+                await asyncio.wait_for(self.orch.ws_stream_fmp4(ws, "desk"), 1)
 
     async def test_superseded_upload_cannot_feed_restarted_stream(self):
         fresh = self.box(b"ftyp") + self.box(b"moov", b"fresh")

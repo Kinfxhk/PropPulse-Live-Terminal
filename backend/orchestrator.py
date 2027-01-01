@@ -23,6 +23,7 @@ import tempfile
 import time
 import uuid
 from collections import deque
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +35,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import ClientDisconnect
+from websockets.exceptions import ConnectionClosed
 
 from backend.asr_hub import SharedASRHub
 from backend.discovery import (
@@ -3971,6 +3973,13 @@ async def ws_stream_fmp4(ws: WebSocket, channel_id: str):
 
 
 async def _send_fmp4(ws: WebSocket, buf: ChannelFMP4Buffer) -> None:
+    async def write(operation: Awaitable[None]) -> None:
+        # A viewer can leave before the receive task observes the disconnect.
+        try:
+            await operation
+        except (RuntimeError, OSError, ConnectionClosed) as exc:
+            raise WebSocketDisconnect(code=1006) from exc
+
     q: asyncio.Queue[tuple[int, bytes]] | None = None
     try:
         # Wait cleanly for valid ftyp+moov init segment before sending ANY moof+mdat fragments!
@@ -3978,25 +3987,25 @@ async def _send_fmp4(ws: WebSocket, buf: ChannelFMP4Buffer) -> None:
             try:
                 await asyncio.wait_for(buf._init_event.wait(), timeout=10.0)
             except asyncio.TimeoutError:
-                await ws.close(code=4408)
+                await write(ws.close(code=4408))
                 return
 
         sent_ver = buf.init_version
         init_seg = buf.init_segment
         gop_snap = buf.get_gop_snapshot()
         q = buf.subscribe()
-        await ws.send_bytes(init_seg)
+        await write(ws.send_bytes(init_seg))
         for gf in gop_snap:
-            await ws.send_bytes(gf)
+            await write(ws.send_bytes(gf))
         while True:
             frag_ver, frag = await q.get()
             if frag_ver != sent_ver:
                 if frag_ver != buf.init_version or not buf.init_segment:
                     continue
                 # Worker restarted and produced a new init segment — resend cleanly before matching IDR fragments!
-                await ws.send_bytes(buf.init_segment)
+                await write(ws.send_bytes(buf.init_segment))
                 sent_ver = frag_ver
-            await ws.send_bytes(frag)
+            await write(ws.send_bytes(frag))
     finally:
         if q is not None:
             buf.unsubscribe(q)
