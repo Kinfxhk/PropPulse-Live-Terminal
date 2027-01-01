@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import struct
 import sys
 import tempfile
 import unittest
@@ -901,6 +902,123 @@ class TestV3ReviewRegressions(unittest.TestCase):
             finally:
                 orch_mod.state = orig_global
                 s.store.close()
+
+
+class TestStreamRelay(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from backend import orchestrator
+
+        self.orch = orchestrator
+        self.buf = orchestrator.ChannelFMP4Buffer()
+        streams = mock.patch.dict(orchestrator.state.streams, {"desk": self.buf})
+        streams.start()
+        self.addCleanup(streams.stop)
+
+    @staticmethod
+    def box(kind, data=b""):
+        return struct.pack(">I4s", len(data) + 8, kind) + data
+
+    async def test_idle_video_disconnect_releases_subscription(self):
+        for initialized in (False, True):
+            with self.subTest(initialized=initialized):
+                if initialized:
+                    self.buf.feed(self.box(b"moov"))
+                incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+                ws = self.orch.WebSocket({"type": "websocket", "headers": []}, incoming.get, outgoing.put)
+                incoming.put_nowait({"type": "websocket.connect"})
+                relay = asyncio.create_task(self.orch.ws_stream_fmp4(ws, "desk"))
+                self.assertEqual((await asyncio.wait_for(outgoing.get(), 1))["type"], "websocket.accept")
+                if initialized:
+                    self.assertEqual((await asyncio.wait_for(outgoing.get(), 1))["bytes"], self.buf.init_segment)
+                    self.assertEqual(len(self.buf._subscribers), 1)
+                incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+                await asyncio.wait_for(relay, 1)
+                self.assertFalse(self.buf._subscribers)
+                self.assertFalse(self.buf._sub_awaiting_kf)
+
+    async def test_superseded_upload_cannot_feed_restarted_stream(self):
+        fresh = self.box(b"ftyp") + self.box(b"moov", b"fresh")
+        stale = self.box(b"ftyp") + self.box(b"moov", b"stale")
+
+        async def chunks():
+            yield stale
+            self.buf.reset()
+            self.buf.feed(fresh)
+            yield stale
+
+        req = mock.Mock(headers={"x-proppulse-internal": self.orch.INTERNAL_SECRET}, stream=chunks)
+        with mock.patch.dict(self.orch.state.tiles, {"desk": mock.Mock()}):
+            await self.orch.internal_push_fmp4("desk", req)
+        self.assertEqual(self.buf.init_segment, fresh)
+        self.assertEqual(self.buf.init_version, 2)
+
+    async def test_init_version_matches_bytes_delivered_during_rapid_restarts(self):
+        inits = [self.box(b"ftyp") + self.box(b"moov", bytes([i])) for i in range(3)]
+        frag = self.box(b"moof") + self.box(b"mdat")
+        self.buf.feed(inits[0])
+        response = await self.orch.api_stream_fmp4("desk")
+        stream = response.body_iterator
+        self.addAsyncCleanup(stream.aclose)
+        self.assertEqual(await anext(stream), inits[0])
+        self.buf.feed(inits[1] + frag)
+        self.assertEqual(await anext(stream), inits[1])
+        # A second restart occurs while the previous init is still being written.
+        self.buf.feed(inits[2] + frag)
+        self.assertEqual(await anext(stream), frag)
+        self.assertEqual(await anext(stream), inits[2])
+        self.assertEqual(await anext(stream), frag)
+
+    async def test_websocket_restart_while_sending_init(self):
+        inits = [self.box(b"ftyp") + self.box(b"moov", bytes([i])) for i in range(3)]
+        frag = self.box(b"moof") + self.box(b"mdat")
+        incoming = asyncio.Queue()
+        sent = []
+
+        async def send(message):
+            if message["type"] == "websocket.send":
+                sent.append(message["bytes"])
+                if sent[-1] == inits[0]:
+                    self.buf.feed(inits[1] + frag)
+                elif sent[-1] == inits[1]:
+                    self.buf.feed(inits[2] + frag)
+                elif sent.count(frag) == 2:
+                    raise self.orch.WebSocketDisconnect()
+
+        self.buf.feed(inits[0])
+        ws = self.orch.WebSocket({"type": "websocket", "headers": []}, incoming.get, send)
+        incoming.put_nowait({"type": "websocket.connect"})
+        await asyncio.wait_for(self.orch.ws_stream_fmp4(ws, "desk"), 1)
+        self.assertEqual(sent, [inits[0], inits[1], frag, inits[2], frag])
+        self.assertFalse(self.buf._subscribers)
+
+    def test_gop_overflow_holds_new_subscribers_until_keyframe(self):
+        def fragment(flags):
+            tfhd = self.box(b"tfhd", struct.pack(">III", 0x20, 1, flags))
+            return self.box(b"moof", self.box(b"traf", tfhd)) + self.box(b"mdat")
+
+        key, delta = fragment(0), fragment(0x10000)
+        self.buf.feed(self.box(b"moov") + key + delta * 47)
+        self.assertEqual(len(self.buf.get_gop_snapshot()), 48)
+        existing = self.buf.subscribe()
+        self.buf.feed(delta)
+        late = self.buf.subscribe()
+        self.assertEqual(len(self.buf.get_gop_snapshot()), 0)
+        self.buf.feed(delta)
+        self.assertEqual(existing.qsize(), 2)
+        self.assertTrue(late.empty())
+        self.buf.feed(key)
+        self.assertEqual(late.get_nowait(), (1, key))
+        self.assertEqual(self.buf.get_gop_snapshot(), [key])
+
+    async def test_failed_broadcast_closes_stale_telemetry_socket(self):
+        failed, healthy = (mock.AsyncMock(spec=self.orch.WebSocket) for _ in range(2))
+        failed.send_text.side_effect = asyncio.TimeoutError
+        with mock.patch.object(self.orch.state, "ws_clients", {failed, healthy}):
+            await self.orch.state.broadcast_payload({"type": "state_snapshot"})
+            self.assertEqual(self.orch.state.ws_clients, {healthy})
+        failed.close.assert_awaited_once()
+        healthy.send_text.assert_awaited_once()
+        healthy.close.assert_not_awaited()
 
 
 if __name__ == "__main__":

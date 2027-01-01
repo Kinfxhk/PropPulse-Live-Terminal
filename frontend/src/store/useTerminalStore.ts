@@ -40,6 +40,16 @@ interface TerminalStore {
 function tileChanged(prev: TileState | undefined, next: TileState): boolean {
   if (!prev) return true;
   if (
+    prev.active_host_name !== next.active_host_name ||
+    prev.active_host_id !== next.active_host_id ||
+    prev.active_stream_url !== next.active_stream_url ||
+    prev.active_platform !== next.active_platform ||
+    prev.live_title !== next.live_title ||
+    prev.is_live !== next.is_live ||
+    prev.is_replay_test !== next.is_replay_test ||
+    prev.source_kind !== next.source_kind ||
+    prev.is_sim_or_replay !== next.is_sim_or_replay ||
+    prev.account_type !== next.account_type ||
     prev.status !== next.status ||
     prev.status_light !== next.status_light ||
     prev.direction !== next.direction ||
